@@ -94,13 +94,13 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let dispatch_call = match (window_ident, cx_ident) {
         (Some(w), Some(c)) => quote! {
-            hot_ui::dispatch::try_eval_with_window(&__HOT_META, __hot_args, #w, #c)
+            hot_ui::dispatch::try_eval_with_window_cached(&__HOT_META, __hot_entry, __hot_args, #w, #c)
         },
         (None, Some(c)) => quote! {
-            hot_ui::dispatch::try_eval_cx_only(&__HOT_META, __hot_args, #c)
+            hot_ui::dispatch::try_eval_cx_only_cached(&__HOT_META, __hot_entry, __hot_args, #c)
         },
         (None, None) => quote! {
-            hot_ui::dispatch::try_eval_pure(&__HOT_META, __hot_args)
+            hot_ui::dispatch::try_eval_pure_cached(&__HOT_META, __hot_entry, __hot_args)
         },
         (Some(_), None) => {
             return syn::Error::new_spanned(
@@ -139,12 +139,19 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
             __HOT_REGISTERED.call_once(|| {
                 let _ = hot_ui::HotRegistry::global().resolve_meta(&__HOT_META);
             });
+            ::std::thread_local! {
+                static __HOT_CACHE: hot_ui::dispatch::HotFnCache = const {
+                    hot_ui::dispatch::HotFnCache::new()
+                };
+            }
 
-            if hot_ui::HotRegistry::global().generation() > 0 {
+            if let ::std::option::Option::Some(__hot_entry) =
+                __HOT_CACHE.with(|__c| __c.lookup(&__HOT_META))
+            {
                 #[allow(unused_imports)]
                 use hot_ui::value::spec::{ViaAsRefStr as _, ViaHotValue as _, ViaOpaque as _};
                 let __hot_args = vec![ #(#hot_arg_exprs),* ];
-                if let Some(__hot_el) = #dispatch_call {
+                if let ::std::option::Option::Some(__hot_el) = #dispatch_call {
                     return __hot_el;
                 }
             }

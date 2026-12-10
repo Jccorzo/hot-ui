@@ -181,6 +181,7 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 .get_or_init(|| ::std::sync::RwLock::new(::std::vec::Vec::new()));
             if let ::std::result::Result::Ok(mut g) = lock.write() {
                 g.push(transition);
+                __HOT_GPUI_SETUP_VER.fetch_add(1, ::std::sync::atomic::Ordering::Release);
             }
         }
 
@@ -262,12 +263,13 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub struct GpuiBackend {
             host: ::std::rc::Rc<hot_ui::HostTable<Self>>,
+            transitions: ::std::rc::Rc<[HotNodeTransition]>,
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         impl GpuiBackend {
             /// Returns the thread-local backend instance (rebuilt automatically whenever new host
-            /// setups are registered).
+            /// setups or node transitions are registered).
             pub fn current() -> Self {
                 ::std::thread_local! {
                     static BACKEND_CELL: ::std::cell::RefCell<(u64, ::std::option::Option<GpuiBackend>)> =
@@ -285,8 +287,13 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                                 }
                             }
                         }
+                        let transitions: ::std::vec::Vec<HotNodeTransition> = __HOT_GPUI_TRANSITIONS
+                            .get()
+                            .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+                            .unwrap_or_default();
                         let backend = GpuiBackend {
                             host: ::std::rc::Rc::new(table),
+                            transitions: ::std::rc::Rc::from(transitions.into_boxed_slice()),
                         };
                         *guard = (ver, ::std::option::Option::Some(backend.clone()));
                         backend
@@ -1312,22 +1319,17 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 }
 
                 // Allow registered transition hooks (e.g. `bind_gpui_kit!`'s `.test_support()`
-                // and `.overflow_y_scrollbar()`) to intercept `Div` / `StatefulDiv`.
-                let (node, args) = if !matches!(node, BuiltNode::Custom(_)) {
+                // and `.overflow_y_scrollbar()`) to intercept `Div` / `StatefulDiv` without
+                // acquiring a global lock or cloning hooks per method call.
+                let (node, args) = if !matches!(node, BuiltNode::Custom(_)) && !self.transitions.is_empty() {
                     let mut cur_node = node;
                     let mut cur_args = args;
-                    if let ::std::option::Option::Some(lock) = __HOT_GPUI_TRANSITIONS.get() {
-                        let hooks = lock
-                            .read()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        for hook in hooks {
-                            match hook(cur_node, method, cur_args, ctx)? {
-                                ::std::result::Result::Ok(res) => return ::std::result::Result::Ok(res),
-                                ::std::result::Result::Err((n, a)) => {
-                                    cur_node = n;
-                                    cur_args = a;
-                                }
+                    for hook in self.transitions.iter() {
+                        match hook(cur_node, method, cur_args, ctx)? {
+                            ::std::result::Result::Ok(res) => return ::std::result::Result::Ok(res),
+                            ::std::result::Result::Err((n, a)) => {
+                                cur_node = n;
+                                cur_args = a;
                             }
                         }
                     }

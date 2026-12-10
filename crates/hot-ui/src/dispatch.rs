@@ -3,7 +3,9 @@
 //! `unsafe`.
 
 use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[cfg(feature = "dev")]
@@ -11,9 +13,65 @@ use crate::backend::Ctx;
 use crate::backend::{RtVal, UiBackend};
 #[cfg(feature = "dev")]
 use crate::callback::ErasedCallback;
+use crate::ir::HotFnIr;
 use crate::registry::{HotFnMeta, HotRegistry};
 use crate::slots::HotSlots;
 use crate::value::HotVal;
+
+/// Cached active + optional previous LKG IR pair for one `#[hot_ui]` function.
+#[doc(hidden)]
+#[derive(Clone)]
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
+pub struct HotFnEntry {
+    active: Arc<HotFnIr>,
+    prev_lkg: Option<Arc<HotFnIr>>,
+}
+
+/// Per-callsite thread-local cache keyed by [`HotRegistry::cache_epoch`].
+///
+/// Eliminates registry read locks, path lookups, and prop serialization on non-reloaded functions
+/// even after other files in the workspace have been hot-reloaded.
+#[doc(hidden)]
+pub struct HotFnCache {
+    inner: RefCell<(u64, Option<HotFnEntry>)>,
+}
+
+impl Default for HotFnCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HotFnCache {
+    /// Creates an empty per-callsite cache.
+    pub const fn new() -> Self {
+        Self {
+            inner: RefCell::new((0, None)),
+        }
+    }
+
+    /// Returns the cached active IR for `meta`, refreshing from [`HotRegistry`] only when
+    /// `cache_epoch` changes.
+    #[inline]
+    pub fn lookup(&self, meta: &HotFnMeta) -> Option<HotFnEntry> {
+        let reg = HotRegistry::global();
+        if reg.generation() == 0 {
+            return None;
+        }
+        let epoch = reg.cache_epoch();
+        {
+            let guard = self.inner.borrow();
+            if guard.0 == epoch {
+                return guard.1.clone();
+            }
+        }
+        let entry = reg
+            .lookup_with_lkg(meta)
+            .map(|(active, prev_lkg)| HotFnEntry { active, prev_lkg });
+        *self.inner.borrow_mut() = (epoch, entry.clone());
+        entry
+    }
+}
 
 /// One argument passed from a `#[hot_ui]` wrapper into the registered backend runner.
 pub enum HotArg<'a, E> {
@@ -30,22 +88,56 @@ pub enum HotArg<'a, E> {
 }
 
 /// Type-erased runner for `(W, C, E)` when a `#[hot_ui]` function takes both `&mut W` and `&mut C`.
-pub type RunnerWithWindow<W, C, E> =
-    Arc<dyn Fn(&HotFnMeta, Vec<HotArg<'_, E>>, &mut W, &mut C) -> Option<E> + Send + Sync>;
+pub type RunnerWithWindow<W, C, E> = Arc<
+    dyn Fn(&HotFnMeta, Option<HotFnEntry>, Vec<HotArg<'_, E>>, &mut W, &mut C) -> Option<E>
+        + Send
+        + Sync,
+>;
 
 /// Type-erased runner for `(C, E)` when a `#[hot_ui]` function takes `&mut C` without `&mut W`.
-pub type RunnerCxOnly<C, E> =
-    Arc<dyn Fn(&HotFnMeta, Vec<HotArg<'_, E>>, &mut C) -> Option<E> + Send + Sync>;
+pub type RunnerCxOnly<C, E> = Arc<
+    dyn Fn(&HotFnMeta, Option<HotFnEntry>, Vec<HotArg<'_, E>>, &mut C) -> Option<E> + Send + Sync,
+>;
 
 /// Type-erased runner for pure `(E)` functions taking neither window nor context (unit tests).
-pub type RunnerPure<E> = Arc<dyn Fn(&HotFnMeta, Vec<HotArg<'_, E>>) -> Option<E> + Send + Sync>;
+pub type RunnerPure<E> =
+    Arc<dyn Fn(&HotFnMeta, Option<HotFnEntry>, Vec<HotArg<'_, E>>) -> Option<E> + Send + Sync>;
 
 type RunnerKey = (TypeId, TypeId, TypeId);
+type ErasedRunner = Arc<dyn Any + Send + Sync>;
+type LocalRunnerCache = (u64, Vec<(RunnerKey, ErasedRunner)>);
 
-static RUNNERS: OnceLock<RwLock<HashMap<RunnerKey, Arc<dyn Any + Send + Sync>>>> = OnceLock::new();
+static RUNNERS: OnceLock<RwLock<HashMap<RunnerKey, ErasedRunner>>> = OnceLock::new();
+static RUNNERS_VER: AtomicU64 = AtomicU64::new(1);
 
-fn runners() -> &'static RwLock<HashMap<RunnerKey, Arc<dyn Any + Send + Sync>>> {
+fn runners() -> &'static RwLock<HashMap<RunnerKey, ErasedRunner>> {
     RUNNERS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn lookup_runner_cached<T: 'static + Clone>(key: RunnerKey) -> Option<T> {
+    thread_local! {
+        static LOCAL_RUNNERS: RefCell<LocalRunnerCache> =
+            const { RefCell::new((0, Vec::new())) };
+    }
+    let ver = RUNNERS_VER.load(Ordering::Acquire);
+    LOCAL_RUNNERS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 != ver {
+            guard.1.clear();
+            if let Ok(map) = runners().read() {
+                for (&k, v) in map.iter() {
+                    guard.1.push((k, v.clone()));
+                }
+            }
+            guard.0 = ver;
+        }
+        guard
+            .1
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.downcast_ref::<T>())
+            .cloned()
+    })
 }
 
 /// Registers the backend runner for `(W, C, E)` (both with-window and cx-only call shapes).
@@ -55,9 +147,9 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
     // 1. Runner with (&mut W, &mut C).
     let f1 = factory.clone();
     let with_win: RunnerWithWindow<B::Window, B::Cx, B::Element> =
-        Arc::new(move |meta, args, window, cx| {
+        Arc::new(move |meta, entry, args, window, cx| {
             let backend = f1();
-            run_with_backend(&backend, meta, args, Some(window), cx)
+            run_with_backend_entry(&backend, meta, entry, args, Some(window), cx)
         });
     let key1 = (
         TypeId::of::<B::Window>(),
@@ -67,9 +159,9 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
 
     // 2. Runner with (&mut C) only (no &mut Window parameter in the #[hot_ui] fn).
     let f2 = factory;
-    let cx_only: RunnerCxOnly<B::Cx, B::Element> = Arc::new(move |meta, args, cx| {
+    let cx_only: RunnerCxOnly<B::Cx, B::Element> = Arc::new(move |meta, entry, args, cx| {
         let backend = f2();
-        run_with_backend(&backend, meta, args, None, cx)
+        run_with_backend_entry(&backend, meta, entry, args, None, cx)
     });
     let key2 = (
         TypeId::of::<()>(),
@@ -80,6 +172,7 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
     if let Ok(mut map) = runners().write() {
         map.insert(key1, Arc::new(with_win));
         map.insert(key2, Arc::new(cx_only));
+        RUNNERS_VER.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -88,10 +181,10 @@ pub fn register_pure_runner<B: UiBackend<Window = (), Cx = ()>>(
     make_backend: impl Fn() -> B + Send + Sync + 'static,
 ) {
     let factory = Arc::new(make_backend);
-    let pure: RunnerPure<B::Element> = Arc::new(move |meta, args| {
+    let pure: RunnerPure<B::Element> = Arc::new(move |meta, entry, args| {
         let backend = factory();
         let mut cx = ();
-        run_with_backend(&backend, meta, args, None, &mut cx)
+        run_with_backend_entry(&backend, meta, entry, args, None, &mut cx)
     });
     let key = (
         TypeId::of::<()>(),
@@ -100,6 +193,7 @@ pub fn register_pure_runner<B: UiBackend<Window = (), Cx = ()>>(
     );
     if let Ok(mut map) = runners().write() {
         map.insert(key, Arc::new(pure));
+        RUNNERS_VER.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -116,13 +210,22 @@ pub fn try_eval_with_window<W: 'static, C: 'static, E: 'static>(
         return None;
     }
     let key = (TypeId::of::<W>(), TypeId::of::<C>(), TypeId::of::<E>());
-    let runner = runners()
-        .read()
-        .ok()?
-        .get(&key)?
-        .downcast_ref::<RunnerWithWindow<W, C, E>>()?
-        .clone();
-    runner(meta, args, window, cx)
+    let runner = lookup_runner_cached::<RunnerWithWindow<W, C, E>>(key)?;
+    runner(meta, None, args, window, cx)
+}
+
+/// Cached entry point emitted by `#[hot_ui]` when the active IR was resolved via [`HotFnCache`].
+#[doc(hidden)]
+pub fn try_eval_with_window_cached<W: 'static, C: 'static, E: 'static>(
+    meta: &HotFnMeta,
+    entry: HotFnEntry,
+    args: Vec<HotArg<'_, E>>,
+    window: &mut W,
+    cx: &mut C,
+) -> Option<E> {
+    let key = (TypeId::of::<W>(), TypeId::of::<C>(), TypeId::of::<E>());
+    let runner = lookup_runner_cached::<RunnerWithWindow<W, C, E>>(key)?;
+    runner(meta, Some(entry), args, window, cx)
 }
 
 /// Entry point emitted by `#[hot_ui]` for functions taking `&mut C` (without `&mut W`).
@@ -137,13 +240,21 @@ pub fn try_eval_cx_only<C: 'static, E: 'static>(
         return None;
     }
     let key = (TypeId::of::<()>(), TypeId::of::<C>(), TypeId::of::<E>());
-    let runner = runners()
-        .read()
-        .ok()?
-        .get(&key)?
-        .downcast_ref::<RunnerCxOnly<C, E>>()?
-        .clone();
-    runner(meta, args, cx)
+    let runner = lookup_runner_cached::<RunnerCxOnly<C, E>>(key)?;
+    runner(meta, None, args, cx)
+}
+
+/// Cached entry point emitted by `#[hot_ui]` for functions taking `&mut C` only.
+#[doc(hidden)]
+pub fn try_eval_cx_only_cached<C: 'static, E: 'static>(
+    meta: &HotFnMeta,
+    entry: HotFnEntry,
+    args: Vec<HotArg<'_, E>>,
+    cx: &mut C,
+) -> Option<E> {
+    let key = (TypeId::of::<()>(), TypeId::of::<C>(), TypeId::of::<E>());
+    let runner = lookup_runner_cached::<RunnerCxOnly<C, E>>(key)?;
+    runner(meta, Some(entry), args, cx)
 }
 
 /// Entry point emitted by `#[hot_ui]` for pure functions taking neither window nor context.
@@ -154,13 +265,20 @@ pub fn try_eval_pure<E: 'static>(meta: &HotFnMeta, args: Vec<HotArg<'_, E>>) -> 
         return None;
     }
     let key = (TypeId::of::<()>(), TypeId::of::<()>(), TypeId::of::<E>());
-    let runner = runners()
-        .read()
-        .ok()?
-        .get(&key)?
-        .downcast_ref::<RunnerPure<E>>()?
-        .clone();
-    runner(meta, args)
+    let runner = lookup_runner_cached::<RunnerPure<E>>(key)?;
+    runner(meta, None, args)
+}
+
+/// Cached entry point emitted by `#[hot_ui]` for pure functions.
+#[doc(hidden)]
+pub fn try_eval_pure_cached<E: 'static>(
+    meta: &HotFnMeta,
+    entry: HotFnEntry,
+    args: Vec<HotArg<'_, E>>,
+) -> Option<E> {
+    let key = (TypeId::of::<()>(), TypeId::of::<()>(), TypeId::of::<E>());
+    let runner = lookup_runner_cached::<RunnerPure<E>>(key)?;
+    runner(meta, Some(entry), args)
 }
 
 /// Executes a `#[hot_ui]` function through `backend` with Last-Known-Good fault recovery.
@@ -169,11 +287,26 @@ pub fn run_with_backend<B: UiBackend>(
     backend: &B,
     meta: &HotFnMeta,
     args: Vec<HotArg<'_, B::Element>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Option<B::Element> {
+    run_with_backend_entry(backend, meta, None, args, window, cx)
+}
+
+#[cfg(feature = "dev")]
+fn run_with_backend_entry<B: UiBackend>(
+    backend: &B,
+    meta: &HotFnMeta,
+    entry: Option<HotFnEntry>,
+    args: Vec<HotArg<'_, B::Element>>,
     mut window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Option<B::Element> {
     let reg = HotRegistry::global();
-    let ir = reg.lookup(meta)?;
+    let (ir, prev_lkg) = match entry {
+        Some(e) => (e.active, e.prev_lkg),
+        None => reg.lookup_with_lkg(meta)?,
+    };
 
     let mut slots_ref: Option<&mut HotSlots<B::Element>> = None;
     let mut rt_args: Vec<RtVal<B>> = Vec::with_capacity(args.len());
@@ -196,8 +329,12 @@ pub fn run_with_backend<B: UiBackend>(
         }
     }
 
-    // Clone args beforehand so an LKG retry can reuse them if the active IR fails at runtime.
-    let retry_args: Option<Vec<RtVal<B>>> = rt_args.iter().map(RtVal::try_clone).collect();
+    // Only clone args upfront when a previous LKG IR actually exists for runtime retry.
+    let retry_args: Option<Vec<RtVal<B>>> = if prev_lkg.is_some() {
+        rt_args.iter().map(RtVal::try_clone).collect()
+    } else {
+        None
+    };
     let slots_before = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
 
     match crate::eval::eval_fn(
@@ -214,7 +351,7 @@ pub fn run_with_backend<B: UiBackend>(
             let slots_after = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
             // If a previous LKG IR exists, try rendering it (safe even if slots were touched,
             // because the interpreter's `slots.take` never panics).
-            if let (Some(prev_ir), Some(args_copy)) = (reg.lookup_previous_lkg(meta), retry_args) {
+            if let (Some(prev_ir), Some(args_copy)) = (prev_lkg, retry_args) {
                 if let Ok(el) = crate::eval::eval_fn(
                     backend,
                     &prev_ir,
@@ -246,6 +383,18 @@ pub fn run_with_backend<B: UiBackend>(
 pub fn run_with_backend<B: UiBackend>(
     _backend: &B,
     _meta: &HotFnMeta,
+    _args: Vec<HotArg<'_, B::Element>>,
+    _window: Option<&mut B::Window>,
+    _cx: &mut B::Cx,
+) -> Option<B::Element> {
+    None
+}
+
+#[cfg(not(feature = "dev"))]
+fn run_with_backend_entry<B: UiBackend>(
+    _backend: &B,
+    _meta: &HotFnMeta,
+    _entry: Option<HotFnEntry>,
     _args: Vec<HotArg<'_, B::Element>>,
     _window: Option<&mut B::Window>,
     _cx: &mut B::Cx,

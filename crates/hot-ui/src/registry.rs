@@ -285,6 +285,8 @@ struct RegistryInner {
     registered_paths: HashMap<(&'static str, &'static str), PathBuf>,
     /// All canonical files that have ever been registered or loaded.
     known_files: HashSet<PathBuf>,
+    /// Canonical files that currently hold at least one active `#[hot_ui]` function.
+    active_files: HashSet<PathBuf>,
     /// Latest diagnostic (cleared when a reload succeeds cleanly).
     latest_diagnostic: Option<HotDiagnostic>,
     /// Last stderr diagnostic key printed, so 60fps repaints don't spam the console.
@@ -296,6 +298,7 @@ struct RegistryInner {
 /// Process-wide store of parsed `#[hot_ui]` IRs, LKG backups, and diagnostics.
 pub struct HotRegistry {
     generation_fast: AtomicU64,
+    cache_epoch: AtomicU64,
     inner: RwLock<RegistryInner>,
 }
 
@@ -306,6 +309,7 @@ impl HotRegistry {
     pub fn global() -> &'static HotRegistry {
         GLOBAL.get_or_init(|| HotRegistry {
             generation_fast: AtomicU64::new(0),
+            cache_epoch: AtomicU64::new(1),
             inner: RwLock::new(RegistryInner::default()),
         })
     }
@@ -314,6 +318,14 @@ impl HotRegistry {
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation_fast.load(Ordering::Relaxed)
+    }
+
+    /// Monotonically increasing cache epoch (bumped on every reload and `reset_for_test`,
+    /// never reset to zero), used by per-callsite TLS caches to avoid stale hits across resets.
+    #[inline]
+    #[doc(hidden)]
+    pub fn cache_epoch(&self) -> u64 {
+        self.cache_epoch.load(Ordering::Acquire)
     }
 
     /// Current status snapshot for HUD pills and diagnostics.
@@ -375,17 +387,56 @@ impl HotRegistry {
     /// Returns `None` while `generation == 0` or before `meta`'s file has been reloaded, letting
     /// the caller run the compiled `__hot_cold_<fn>` body at native speed.
     pub fn lookup(&self, meta: &HotFnMeta) -> Option<Arc<HotFnIr>> {
-        let g = self.inner.read().ok()?;
-        if g.generation == 0 {
+        self.lookup_with_lkg(meta).map(|(ir, _)| ir)
+    }
+
+    /// Looks up both the active IR and optional previous Last-Known-Good IR for `meta` in a
+    /// single read lock when `meta`'s path is already resolved.
+    pub fn lookup_with_lkg(
+        &self,
+        meta: &HotFnMeta,
+    ) -> Option<(Arc<HotFnIr>, Option<Arc<HotFnIr>>)> {
+        if self.generation() == 0 {
             return None;
         }
         let cache_key = (meta.manifest_dir, meta.file_macro);
-        let path = g.registered_paths.get(&cache_key).cloned();
-        drop(g);
-
-        let path = path.or_else(|| self.resolve_meta(meta))?;
+        {
+            let g = self.inner.read().ok()?;
+            if let Some(path) = g.registered_paths.get(&cache_key) {
+                if !g.active_files.contains(path) {
+                    return None;
+                }
+                let list = g.by_name.get(meta.name)?;
+                let active = list
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, ir)| ir.clone())?;
+                let prev = if g.previous_lkg.is_empty() {
+                    None
+                } else {
+                    g.previous_lkg
+                        .get(&(path.clone(), meta.name.to_string()))
+                        .cloned()
+                };
+                return Some((active, prev));
+            }
+        }
+        let path = self.resolve_meta(meta)?;
         let g = self.inner.read().ok()?;
-        g.active.get(&(path, meta.name.to_string())).cloned()
+        if !g.active_files.contains(&path) {
+            return None;
+        }
+        let list = g.by_name.get(meta.name)?;
+        let active = list
+            .iter()
+            .find(|(p, _)| p == &path)
+            .map(|(_, ir)| ir.clone())?;
+        let prev = if g.previous_lkg.is_empty() {
+            None
+        } else {
+            g.previous_lkg.get(&(path, meta.name.to_string())).cloned()
+        };
+        Some((active, prev))
     }
 
     /// Looks up the previous Last-Known-Good IR for `meta` (used if the newest IR fails at
@@ -398,13 +449,10 @@ impl HotRegistry {
 
     /// Looks up a sibling `#[hot_ui]` function by name (preferring the same file as `caller_file`).
     pub fn lookup_sibling(&self, caller_file: &Path, name: &str) -> Option<Arc<HotFnIr>> {
-        let g = self.inner.read().ok()?;
-        if g.generation == 0 {
+        if self.generation() == 0 {
             return None;
         }
-        if let Some(ir) = g.active.get(&(caller_file.to_path_buf(), name.to_string())) {
-            return Some(ir.clone());
-        }
+        let g = self.inner.read().ok()?;
         let list = g.by_name.get(name)?;
         if list.len() == 1 {
             return Some(list[0].1.clone());
@@ -487,11 +535,13 @@ impl HotRegistry {
             g.generation = 0;
             g.last_reload_ms = 0.0;
             g.active.clear();
+            g.active_files.clear();
             g.previous_lkg.clear();
             g.by_name.clear();
             g.latest_diagnostic = None;
             g.last_logged_error = None;
         }
+        self.cache_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(feature = "dev")]
@@ -521,6 +571,20 @@ impl HotRegistry {
         source: &str,
         emit_wake: bool,
     ) -> Result<u64, HotDiagnostic> {
+        // Fast skip for regular `.rs` files that contain no `#[hot_ui]` attribute and have no
+        // previously loaded hot functions (avoids running `syn::parse_file` on multi-thousand-line
+        // non-hot files on save).
+        if !source.contains("hot_ui") {
+            let had_active = self
+                .inner
+                .read()
+                .ok()
+                .is_some_and(|g| g.active_files.contains(path));
+            if !had_active {
+                return Ok(self.generation());
+            }
+        }
+
         let started = Instant::now();
         let (fns, fn_errors) = match crate::lower::lower_file(path, source) {
             Ok(pair) => pair,
@@ -545,6 +609,7 @@ impl HotRegistry {
             let mut g = self.inner.write().expect("hot-ui registry lock poisoned");
             g.known_files.insert(path.to_path_buf());
             if !fns.is_empty() {
+                g.active_files.insert(path.to_path_buf());
                 g.generation = g.generation.wrapping_add(1);
                 g.last_reload_ms = elapsed_ms;
                 self.generation_fast.store(g.generation, Ordering::Release);
@@ -571,7 +636,10 @@ impl HotRegistry {
                 g.latest_diagnostic = None;
                 g.last_logged_error = None;
             }
-            g.generation
+            let current_gen = g.generation;
+            drop(g);
+            self.cache_epoch.fetch_add(1, Ordering::Release);
+            current_gen
         };
 
         if let Some(err) = first_err {
@@ -633,6 +701,7 @@ mod tests {
     fn lkg_survives_syntax_error_and_reports_diagnostic() {
         let reg = HotRegistry {
             generation_fast: AtomicU64::new(0),
+            cache_epoch: AtomicU64::new(1),
             inner: RwLock::new(RegistryInner::default()),
         };
         let path = PathBuf::from("/virtual/lkg_test.rs");

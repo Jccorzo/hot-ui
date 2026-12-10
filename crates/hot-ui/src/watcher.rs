@@ -6,6 +6,7 @@
 //! reparsing `#[hot_ui]` functions, and firing [`HotWakeEvent`]s to wake unfocused UI windows.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -55,10 +56,15 @@ impl WatchConfig {
     }
 }
 
+struct ExtraFiles {
+    paths: HashSet<PathBuf>,
+    file_names: HashSet<OsString>,
+}
+
 struct WatcherState {
     watcher: RecommendedWatcher,
-    watched_dirs: HashSet<PathBuf>,
-    extra_files: std::sync::Arc<Mutex<HashSet<PathBuf>>>,
+    watched_dirs: HashSet<(PathBuf, bool)>,
+    extra_files: std::sync::Arc<Mutex<ExtraFiles>>,
 }
 
 static WATCHER: OnceLock<Mutex<Option<WatcherState>>> = OnceLock::new();
@@ -75,7 +81,10 @@ pub fn start_watching(config: WatchConfig) -> Result<(), String> {
 
     if guard.is_none() {
         let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
-        let extra_files = std::sync::Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let extra_files = std::sync::Arc::new(Mutex::new(ExtraFiles {
+            paths: HashSet::new(),
+            file_names: HashSet::new(),
+        }));
         let extra_for_thread = extra_files.clone();
 
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -110,7 +119,7 @@ pub fn start_watching(config: WatchConfig) -> Result<(), String> {
 
     for dir in config.source_dirs {
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if canonical.is_dir() && state.watched_dirs.insert(canonical.clone()) {
+        if canonical.is_dir() && state.watched_dirs.insert((canonical.clone(), true)) {
             let _ = state.watcher.watch(&canonical, RecursiveMode::Recursive);
         }
     }
@@ -118,16 +127,21 @@ pub fn start_watching(config: WatchConfig) -> Result<(), String> {
     for file in config.extra_files {
         let normalized = normalize_watch_target(&file);
         if let Ok(mut extras) = state.extra_files.lock() {
-            extras.insert(normalized.clone());
+            if let Some(name) = normalized.file_name() {
+                extras.file_names.insert(name.to_os_string());
+            }
+            extras.paths.insert(normalized.clone());
         }
-        // Watch the nearest existing ancestor directory (usually the immediate parent) so the
-        // file can be created later or atomically renamed without losing the watch.
+        // Watch the nearest existing ancestor directory non-recursively so atomic renames are
+        // caught cleanly without recursively watching tool state directories or repo `target/` trees.
         if let Some(dir) = nearest_existing_dir(&normalized) {
             let canonical_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            if state.watched_dirs.insert(canonical_dir.clone()) {
+            if !state.watched_dirs.contains(&(canonical_dir.clone(), true))
+                && state.watched_dirs.insert((canonical_dir.clone(), false))
+            {
                 let _ = state
                     .watcher
-                    .watch(&canonical_dir, RecursiveMode::Recursive);
+                    .watch(&canonical_dir, RecursiveMode::NonRecursive);
             }
         }
     }
@@ -163,10 +177,7 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn debounce_loop(
-    rx: mpsc::Receiver<Vec<PathBuf>>,
-    extra_files: std::sync::Arc<Mutex<HashSet<PathBuf>>>,
-) {
+fn debounce_loop(rx: mpsc::Receiver<Vec<PathBuf>>, extra_files: std::sync::Arc<Mutex<ExtraFiles>>) {
     let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
     let tick = Duration::from_millis(5);
 
@@ -201,7 +212,7 @@ fn debounce_loop(
 fn enqueue_paths(
     pending: &mut HashMap<PathBuf, Instant>,
     paths: Vec<PathBuf>,
-    extra_files: &std::sync::Arc<Mutex<HashSet<PathBuf>>>,
+    extra_files: &std::sync::Arc<Mutex<ExtraFiles>>,
 ) {
     let now = Instant::now();
     let extras = extra_files.lock().ok();
@@ -210,12 +221,22 @@ fn enqueue_paths(
             continue;
         }
         let is_rs = raw.extension().and_then(|e| e.to_str()) == Some("rs");
-        let is_extra = extras.as_ref().is_some_and(|set| {
-            let norm = normalize_watch_target(&raw);
-            set.iter().any(|target| paths_match_watch(target, &norm))
+        let maybe_extra = extras.as_ref().is_some_and(|set| {
+            raw.file_name()
+                .is_some_and(|name| set.file_names.contains(name))
         });
+        if !is_rs && !maybe_extra {
+            continue;
+        }
+        let norm = normalize_watch_target(&raw);
+        let is_extra = maybe_extra
+            && extras.as_ref().is_some_and(|set| {
+                set.paths
+                    .iter()
+                    .any(|target| paths_match_watch(target, &norm))
+            });
         if is_rs || is_extra {
-            pending.insert(normalize_watch_target(&raw), now);
+            pending.insert(norm, now);
         }
     }
 }
@@ -246,14 +267,15 @@ fn paths_match_watch(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn process_changed_path(path: &Path, extra_files: &std::sync::Arc<Mutex<HashSet<PathBuf>>>) {
+fn process_changed_path(path: &Path, extra_files: &std::sync::Arc<Mutex<ExtraFiles>>) {
     if !path.is_file() {
         return;
     }
-    let is_extra = extra_files
-        .lock()
-        .ok()
-        .is_some_and(|set| set.iter().any(|target| paths_match_watch(target, path)));
+    let is_extra = extra_files.lock().ok().is_some_and(|set| {
+        set.paths
+            .iter()
+            .any(|target| paths_match_watch(target, path))
+    });
     if is_extra {
         HotRegistry::global().notify_wake(HotWakeEvent::ExtraFileChanged {
             path: path.to_path_buf(),

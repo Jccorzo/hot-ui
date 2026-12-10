@@ -434,6 +434,9 @@ impl<B: UiBackend> HostTable<B> {
 
     /// The function registered at `path` (or at its last segment).
     pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
+        if let [single] = path {
+            return self.fns.get(single).cloned();
+        }
         let joined = path.join("::");
         self.fns
             .get(&joined)

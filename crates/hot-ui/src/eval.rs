@@ -807,9 +807,27 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                 }
             }
 
-            // 3. Sibling `#[hot_ui]` function loaded in HotRegistry.
-            if let Some(sibling) = HotRegistry::global().lookup_sibling(&self.file, last) {
-                return self.invoke_sibling(&sibling, args, span);
+            // 3. Sibling `#[hot_ui]` function loaded in HotRegistry (skip for ubiquitous
+            //    core layout/geometry constructors to avoid acquiring the registry read lock).
+            let is_core_ctor = segs.len() == 1
+                && matches!(
+                    last,
+                    "div"
+                        | "v_flex"
+                        | "h_flex"
+                        | "px"
+                        | "rems"
+                        | "relative"
+                        | "rgb"
+                        | "rgba"
+                        | "hsla"
+                        | "size"
+                        | "point"
+                );
+            if !is_core_ctor {
+                if let Some(sibling) = HotRegistry::global().lookup_sibling(&self.file, last) {
+                    return self.invoke_sibling(&sibling, args, span);
+                }
             }
 
             // 4. Enum tuple-variant constructor (`Action::Select(3)`, `MyVariant(x)`).
