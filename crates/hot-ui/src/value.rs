@@ -1,0 +1,832 @@
+//! The values an interpreted view sees: [`HotVal`], the traits that convert Rust values to and
+//! from it ([`HotValue`], [`HotAction`]), and the opaque carrier for host values the interpreter
+//! only passes along ([`OpaqueVal`]).
+
+use std::any::Any;
+use std::fmt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// A value of an interpreted view: plain data, or a host value carried through opaquely.
+///
+/// Structs and enums keep their type name and field names, so interpreted code can read
+/// `props.title`, match `Mode::Hub`, and build `Action::Select(3)` for a callback.
+#[derive(Clone, Default)]
+pub enum HotVal {
+    /// `()`, also the value of a statement.
+    #[default]
+    Unit,
+    /// A `bool`.
+    Bool(bool),
+    /// Any integer type, widened.
+    Int(i64),
+    /// `f32` or `f64`, widened.
+    Float(f64),
+    /// A `char`.
+    Char(char),
+    /// `String`, `&str`, `SharedString` and anything else read as text.
+    Str(Rc<str>),
+    /// A `Vec`, slice or array.
+    List(Vec<HotVal>),
+    /// A tuple.
+    Tuple(Vec<HotVal>),
+    /// An `Option`.
+    Opt(Option<Box<HotVal>>),
+    /// A struct with named fields (a tuple struct names them `0`, `1`, ...).
+    Struct {
+        /// The type's name, without its path.
+        name: Rc<str>,
+        /// Fields in declaration order.
+        fields: Vec<(Rc<str>, HotVal)>,
+    },
+    /// An enum value.
+    Enum {
+        /// The enum's name, without its path (may be empty when only the variant is known).
+        ty: Rc<str>,
+        /// The variant's name.
+        variant: Rc<str>,
+        /// The variant's payload.
+        fields: EnumFields,
+    },
+    /// A host value the interpreter does not look into (a color, a length, an icon), passed
+    /// back to the host when a host method or function needs it.
+    Opaque(OpaqueVal),
+}
+
+/// The payload of an enum variant.
+#[derive(Clone, Default, PartialEq)]
+pub enum EnumFields {
+    /// `Variant`
+    #[default]
+    Unit,
+    /// `Variant(a, b)`
+    Tuple(Vec<HotVal>),
+    /// `Variant { a, b }`
+    Named(Vec<(Rc<str>, HotVal)>),
+}
+
+impl HotVal {
+    /// A string value.
+    pub fn str(s: impl AsRef<str>) -> Self {
+        HotVal::Str(Rc::from(s.as_ref()))
+    }
+
+    /// `Some(v)`.
+    pub fn some(v: HotVal) -> Self {
+        HotVal::Opt(Some(Box::new(v)))
+    }
+
+    /// `None`.
+    pub fn none() -> Self {
+        HotVal::Opt(None)
+    }
+
+    /// A unit enum variant.
+    pub fn unit_variant(ty: &str, variant: &str) -> Self {
+        HotVal::Enum {
+            ty: Rc::from(ty),
+            variant: Rc::from(variant),
+            fields: EnumFields::Unit,
+        }
+    }
+
+    /// An opaque host value.
+    pub fn opaque<T: Any + Clone>(v: T) -> Self {
+        HotVal::Opaque(OpaqueVal::new(v))
+    }
+
+    /// The text of a `Str`, `None` otherwise.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            HotVal::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The value of a `Bool`.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            HotVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The value of an `Int` (or a `Float` with no fraction).
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            HotVal::Int(i) => Some(*i),
+            HotVal::Float(f) if f.fract() == 0.0 => Some(*f as i64),
+            _ => None,
+        }
+    }
+
+    /// The value of a `Float` or an `Int`.
+    pub fn as_float(&self) -> Option<f64> {
+        match self {
+            HotVal::Float(f) => Some(*f),
+            HotVal::Int(i) => Some(*i as f64),
+            _ => None,
+        }
+    }
+
+    /// A host value of type `T`, when this is one.
+    pub fn downcast_opaque<T: Any>(&self) -> Option<&T> {
+        match self {
+            HotVal::Opaque(o) => o.downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
+    /// A field of a struct, or a named field of an enum variant.
+    pub fn field(&self, name: &str) -> Option<&HotVal> {
+        match self {
+            HotVal::Struct { fields, .. }
+            | HotVal::Enum {
+                fields: EnumFields::Named(fields),
+                ..
+            } => fields.iter().find(|(n, _)| &**n == name).map(|(_, v)| v),
+            HotVal::Tuple(items)
+            | HotVal::Enum {
+                fields: EnumFields::Tuple(items),
+                ..
+            } => name.parse::<usize>().ok().and_then(|i| items.get(i)),
+            _ => None,
+        }
+    }
+
+    /// A mutable field of a struct (or tuple element).
+    pub fn field_mut(&mut self, name: &str) -> Option<&mut HotVal> {
+        match self {
+            HotVal::Struct { fields, .. }
+            | HotVal::Enum {
+                fields: EnumFields::Named(fields),
+                ..
+            } => fields
+                .iter_mut()
+                .find(|(n, _)| &**n == name)
+                .map(|(_, v)| v),
+            HotVal::Tuple(items)
+            | HotVal::Enum {
+                fields: EnumFields::Tuple(items),
+                ..
+            } => name.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            _ => None,
+        }
+    }
+
+    /// A short name of the value's kind, for messages.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            HotVal::Unit => "()",
+            HotVal::Bool(_) => "bool",
+            HotVal::Int(_) => "integer",
+            HotVal::Float(_) => "float",
+            HotVal::Char(_) => "char",
+            HotVal::Str(_) => "string",
+            HotVal::List(_) => "list",
+            HotVal::Tuple(_) => "tuple",
+            HotVal::Opt(_) => "Option",
+            HotVal::Struct { .. } => "struct",
+            HotVal::Enum { .. } => "enum",
+            HotVal::Opaque(_) => "host value",
+        }
+    }
+
+    /// The text `{}` prints.
+    pub fn display(&self) -> String {
+        match self {
+            HotVal::Unit => "()".into(),
+            HotVal::Bool(b) => b.to_string(),
+            HotVal::Int(i) => i.to_string(),
+            HotVal::Float(f) => {
+                if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e16 {
+                    format!("{f:.0}")
+                } else {
+                    f.to_string()
+                }
+            }
+            HotVal::Char(c) => c.to_string(),
+            HotVal::Str(s) => s.to_string(),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
+impl fmt::Debug for HotVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HotVal::Unit => write!(f, "()"),
+            HotVal::Bool(b) => write!(f, "{b}"),
+            HotVal::Int(i) => write!(f, "{i}"),
+            HotVal::Float(x) => write!(f, "{x:?}"),
+            HotVal::Char(c) => write!(f, "{c:?}"),
+            HotVal::Str(s) => write!(f, "{:?}", &**s),
+            HotVal::List(items) => f.debug_list().entries(items).finish(),
+            HotVal::Tuple(items) => {
+                let mut t = f.debug_tuple("");
+                for i in items {
+                    t.field(i);
+                }
+                t.finish()
+            }
+            HotVal::Opt(None) => write!(f, "None"),
+            HotVal::Opt(Some(v)) => f.debug_tuple("Some").field(v).finish(),
+            HotVal::Struct { name, fields } => {
+                let mut s = f.debug_struct(name);
+                for (n, v) in fields {
+                    s.field(n, v);
+                }
+                s.finish()
+            }
+            HotVal::Enum {
+                variant, fields, ..
+            } => match fields {
+                EnumFields::Unit => write!(f, "{variant}"),
+                EnumFields::Tuple(items) => {
+                    let mut t = f.debug_tuple(variant);
+                    for i in items {
+                        t.field(i);
+                    }
+                    t.finish()
+                }
+                EnumFields::Named(named) => {
+                    let mut s = f.debug_struct(variant);
+                    for (n, v) in named {
+                        s.field(n, v);
+                    }
+                    s.finish()
+                }
+            },
+            HotVal::Opaque(o) => write!(f, "<{}>", o.type_name()),
+        }
+    }
+}
+
+impl PartialEq for HotVal {
+    fn eq(&self, other: &Self) -> bool {
+        use HotVal::*;
+        match (self, other) {
+            (Unit, Unit) => true,
+            (Bool(a), Bool(b)) => a == b,
+            (Int(a), Int(b)) => a == b,
+            (Float(a), Float(b)) => a == b,
+            (Int(a), Float(b)) | (Float(b), Int(a)) => (*a as f64) == *b,
+            (Char(a), Char(b)) => a == b,
+            (Str(a), Str(b)) => a == b,
+            (List(a), List(b)) | (Tuple(a), Tuple(b)) => a == b,
+            (Opt(a), Opt(b)) => a == b,
+            (
+                Struct {
+                    name: n1,
+                    fields: f1,
+                },
+                Struct {
+                    name: n2,
+                    fields: f2,
+                },
+            ) => n1 == n2 && f1 == f2,
+            (
+                Enum {
+                    ty: t1,
+                    variant: v1,
+                    fields: f1,
+                },
+                Enum {
+                    ty: t2,
+                    variant: v2,
+                    fields: f2,
+                },
+            ) => (t1.is_empty() || t2.is_empty() || t1 == t2) && v1 == v2 && f1 == f2,
+            (Opaque(a), Opaque(b)) => a.same(b),
+            _ => false,
+        }
+    }
+}
+
+impl PartialOrd for HotVal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        use HotVal::*;
+        match (self, other) {
+            (Int(a), Int(b)) => a.partial_cmp(b),
+            (Float(_) | Int(_), Float(_) | Int(_)) => {
+                self.as_float()?.partial_cmp(&other.as_float()?)
+            }
+            (Str(a), Str(b)) => a.partial_cmp(b),
+            (Char(a), Char(b)) => a.partial_cmp(b),
+            (Bool(a), Bool(b)) => a.partial_cmp(b),
+            (List(a), List(b)) | (Tuple(a), Tuple(b)) => a.partial_cmp(b),
+            (Opt(a), Opt(b)) => a.partial_cmp(b),
+            _ => None,
+        }
+    }
+}
+
+/// A host value carried through the interpreter without being looked into: an `Rc<dyn Any>`
+/// with the value's type name for messages.
+#[derive(Clone)]
+pub struct OpaqueVal {
+    value: Rc<dyn Any>,
+    type_name: &'static str,
+    clone_fn: fn(&dyn Any) -> Rc<dyn Any>,
+}
+
+impl OpaqueVal {
+    /// Wraps a host value.
+    pub fn new<T: Any + Clone>(v: T) -> Self {
+        fn clone_it<T: Any + Clone>(v: &dyn Any) -> Rc<dyn Any> {
+            Rc::new(
+                v.downcast_ref::<T>()
+                    .expect("an opaque value clones as its own type")
+                    .clone(),
+            )
+        }
+        OpaqueVal {
+            value: Rc::new(v),
+            type_name: std::any::type_name::<T>(),
+            clone_fn: clone_it::<T>,
+        }
+    }
+
+    /// The value, when it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        self.value.downcast_ref::<T>()
+    }
+
+    /// An owned copy of the value, when it is a `T`.
+    pub fn downcast<T: Any + Clone>(&self) -> Option<T> {
+        self.downcast_ref::<T>().cloned()
+    }
+
+    /// The `TypeId` of the value inside.
+    pub fn value_type_id(&self) -> std::any::TypeId {
+        (*self.value).type_id()
+    }
+
+    /// The full Rust type name of the value.
+    pub fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+
+    /// The type name without its module path (`gpui::Hsla` is `Hsla`).
+    pub fn short_type_name(&self) -> &'static str {
+        let base = self.type_name.split('<').next().unwrap_or(self.type_name);
+        base.rsplit("::").next().unwrap_or(base)
+    }
+
+    /// Whether two opaque values are the same allocation.
+    pub fn same(&self, other: &OpaqueVal) -> bool {
+        Rc::ptr_eq(&self.value, &other.value)
+    }
+
+    /// A deep copy (a new allocation holding a clone of the value).
+    pub fn deep_clone(&self) -> OpaqueVal {
+        OpaqueVal {
+            value: (self.clone_fn)(&*self.value),
+            type_name: self.type_name,
+            clone_fn: self.clone_fn,
+        }
+    }
+}
+
+/// A Rust value an interpreted view can read: props structs, their fields, keyed state.
+///
+/// Implemented for the primitive types, strings, `Vec`, `Option`, tuples and smart pointers,
+/// and by `#[derive(HotValue)]` for structs and enums. Fields whose type does not implement it
+/// are carried as [`HotVal::Opaque`] by the derive (when they are `Clone`).
+pub trait HotValue {
+    /// The value as the interpreter sees it.
+    fn to_hot(&self) -> HotVal;
+
+    /// The Rust value back from an interpreted one (an action, keyed state read back).
+    fn from_hot(v: &HotVal) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        let _ = v;
+        None
+    }
+}
+
+/// An action enum a view emits through a [`crate::HotCallback`]: built by interpreted code as
+/// `Action::Variant(..)` and converted back to the Rust enum. `#[derive(HotAction)]` writes it.
+pub trait HotAction: Sized {
+    /// The Rust action from an interpreted value; `None` when the variant or a field does not fit.
+    fn from_hot_action(v: &HotVal) -> Option<Self>;
+
+    /// The interpreted value of the action.
+    fn to_hot_action(&self) -> HotVal;
+}
+
+macro_rules! int_value {
+    ($($t:ty),*) => {$(
+        impl HotValue for $t {
+            fn to_hot(&self) -> HotVal {
+                HotVal::Int(*self as i64)
+            }
+            fn from_hot(v: &HotVal) -> Option<Self> {
+                v.as_int().and_then(|i| <$t>::try_from(i).ok())
+            }
+        }
+    )*};
+}
+int_value!(i8, i16, i32, i64, isize, u8, u16, u32, usize);
+
+impl HotValue for u64 {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Int(*self as i64)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_int().map(|i| i as u64)
+    }
+}
+
+impl HotValue for f32 {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Float(*self as f64)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_float().map(|f| f as f32)
+    }
+}
+
+impl HotValue for f64 {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Float(*self)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_float()
+    }
+}
+
+impl HotValue for bool {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Bool(*self)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_bool()
+    }
+}
+
+impl HotValue for char {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Char(*self)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::Char(c) => Some(*c),
+            _ => None,
+        }
+    }
+}
+
+impl HotValue for () {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Unit
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        matches!(v, HotVal::Unit).then_some(())
+    }
+}
+
+impl HotValue for String {
+    fn to_hot(&self) -> HotVal {
+        HotVal::str(self)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::Str(s) => Some(s.to_string()),
+            HotVal::Char(c) => Some(c.to_string()),
+            _ => None,
+        }
+    }
+}
+
+impl HotValue for str {
+    fn to_hot(&self) -> HotVal {
+        HotVal::str(self)
+    }
+}
+
+impl HotValue for Rc<str> {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Str(self.clone())
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl HotValue for Arc<str> {
+    fn to_hot(&self) -> HotVal {
+        HotVal::str(&**self)
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_str().map(Arc::from)
+    }
+}
+
+impl HotValue for PathBuf {
+    fn to_hot(&self) -> HotVal {
+        HotVal::str(self.to_string_lossy())
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        v.as_str().map(PathBuf::from)
+    }
+}
+
+impl HotValue for HotVal {
+    fn to_hot(&self) -> HotVal {
+        self.clone()
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        Some(v.clone())
+    }
+}
+
+impl<T: HotValue + ?Sized> HotValue for &T {
+    fn to_hot(&self) -> HotVal {
+        (**self).to_hot()
+    }
+}
+
+impl<T: HotValue + ?Sized> HotValue for &mut T {
+    fn to_hot(&self) -> HotVal {
+        (**self).to_hot()
+    }
+}
+
+impl<T: HotValue> HotValue for Box<T> {
+    fn to_hot(&self) -> HotVal {
+        (**self).to_hot()
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        T::from_hot(v).map(Box::new)
+    }
+}
+
+impl<T: HotValue> HotValue for Rc<T> {
+    fn to_hot(&self) -> HotVal {
+        (**self).to_hot()
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        T::from_hot(v).map(Rc::new)
+    }
+}
+
+impl<T: HotValue> HotValue for Arc<T> {
+    fn to_hot(&self) -> HotVal {
+        (**self).to_hot()
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        T::from_hot(v).map(Arc::new)
+    }
+}
+
+impl<T: HotValue> HotValue for Option<T> {
+    fn to_hot(&self) -> HotVal {
+        HotVal::Opt(self.as_ref().map(|v| Box::new(v.to_hot())))
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::Opt(None) => Some(None),
+            HotVal::Opt(Some(inner)) => T::from_hot(inner).map(Some),
+            _ => None,
+        }
+    }
+}
+
+impl<T: HotValue> HotValue for Vec<T> {
+    fn to_hot(&self) -> HotVal {
+        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::List(items) => items.iter().map(T::from_hot).collect(),
+            _ => None,
+        }
+    }
+}
+
+impl<T: HotValue> HotValue for [T] {
+    fn to_hot(&self) -> HotVal {
+        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+    }
+}
+
+impl<T: HotValue, const N: usize> HotValue for [T; N] {
+    fn to_hot(&self) -> HotVal {
+        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+    }
+}
+
+macro_rules! tuple_value {
+    ($($name:ident $idx:tt),+) => {
+        impl<$($name: HotValue),+> HotValue for ($($name,)+) {
+            fn to_hot(&self) -> HotVal {
+                HotVal::Tuple(vec![$(self.$idx.to_hot()),+])
+            }
+            fn from_hot(v: &HotVal) -> Option<Self> {
+                match v {
+                    HotVal::Tuple(items) => Some(($($name::from_hot(items.get($idx)?)?,)+)),
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+tuple_value!(A 0);
+tuple_value!(A 0, B 1);
+tuple_value!(A 0, B 1, C 2);
+tuple_value!(A 0, B 1, C 2, D 3);
+tuple_value!(A 0, B 1, C 2, D 3, E 4);
+
+/// Autoref-specialization helpers `#[derive(HotValue)]` and `#[derive(HotAction)]` expand to:
+/// a field converts through [`HotValue`] when its type implements it, else through `AsRef<str>`
+/// (so `SharedString` and other string types read as text with no dependency on their crate),
+/// else as an [`OpaqueVal`] (any `Clone` type: colors, lengths, icons).
+#[doc(hidden)]
+pub mod spec {
+    use super::*;
+    use std::marker::PhantomData;
+
+    /// Wraps a field reference for the conversion.
+    pub struct HotWrap<'a, T: ?Sized>(pub &'a T);
+
+    /// First choice: the type implements [`HotValue`].
+    pub trait ViaHotValue {
+        /// The interpreted value.
+        fn __hot_to(&self) -> HotVal;
+    }
+    impl<T: HotValue + ?Sized> ViaHotValue for &&HotWrap<'_, T> {
+        fn __hot_to(&self) -> HotVal {
+            self.0.to_hot()
+        }
+    }
+
+    /// Second choice: the type reads as text.
+    pub trait ViaAsRefStr {
+        /// The interpreted value.
+        fn __hot_to(&self) -> HotVal;
+    }
+    impl<T: AsRef<str> + ?Sized> ViaAsRefStr for &HotWrap<'_, T> {
+        fn __hot_to(&self) -> HotVal {
+            HotVal::str(self.0.as_ref())
+        }
+    }
+
+    /// Last choice: an opaque host value.
+    pub trait ViaOpaque {
+        /// The interpreted value.
+        fn __hot_to(&self) -> HotVal;
+    }
+    impl<T: Any + Clone> ViaOpaque for HotWrap<'_, T> {
+        fn __hot_to(&self) -> HotVal {
+            HotVal::opaque(self.0.clone())
+        }
+    }
+
+    /// Names a field type for the conversion back from [`HotVal`].
+    pub struct HotTy<T>(pub PhantomData<T>);
+
+    impl<T> HotTy<T> {
+        /// The marker for `T`.
+        pub fn new() -> Self {
+            HotTy(PhantomData)
+        }
+    }
+
+    impl<T> Default for HotTy<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// First choice back: the type implements [`HotValue`].
+    pub trait FromViaHotValue<T> {
+        /// The Rust value.
+        fn __hot_from(&self, v: &HotVal) -> Option<T>;
+    }
+    impl<T: HotValue> FromViaHotValue<T> for &&HotTy<T> {
+        fn __hot_from(&self, v: &HotVal) -> Option<T> {
+            T::from_hot(v)
+        }
+    }
+
+    /// Second choice back: the type is built from text.
+    pub trait FromViaStr<T> {
+        /// The Rust value.
+        fn __hot_from(&self, v: &HotVal) -> Option<T>;
+    }
+    impl<T: From<String>> FromViaStr<T> for &HotTy<T> {
+        fn __hot_from(&self, v: &HotVal) -> Option<T> {
+            v.as_str().map(|s| T::from(s.to_string()))
+        }
+    }
+
+    /// Last choice back: the value is an opaque host value of the type.
+    pub trait FromViaOpaque<T> {
+        /// The Rust value.
+        fn __hot_from(&self, v: &HotVal) -> Option<T>;
+    }
+    impl<T: Any + Clone> FromViaOpaque<T> for HotTy<T> {
+        fn __hot_from(&self, v: &HotVal) -> Option<T> {
+            v.downcast_opaque::<T>().cloned()
+        }
+    }
+}
+
+/// The key of a piece of keyed local state an interpreted view keeps across frames and reloads
+/// (`window.use_keyed_state("clicks", cx, |_, _| 0)`), as a backend stores it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LocalStateHandle {
+    /// The key the view gave.
+    pub key: Rc<str>,
+}
+
+impl LocalStateHandle {
+    /// The handle for `key`.
+    pub fn new(key: &str) -> Self {
+        LocalStateHandle { key: Rc::from(key) }
+    }
+
+    /// The key a backend stores the state under: prefixed so interpreted state never shares a
+    /// slot (and a type) with the compiled function's own keyed state.
+    pub fn storage_key(&self) -> String {
+        format!("hot-ui:{}", self.key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spec::*;
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Color(u32);
+
+    struct Shared(String);
+    impl AsRef<str> for Shared {
+        fn as_ref(&self) -> &str {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn primitives_round_trip() {
+        assert_eq!(i32::from_hot(&5i32.to_hot()), Some(5));
+        assert_eq!(f32::from_hot(&1.5f32.to_hot()), Some(1.5));
+        assert_eq!(
+            Option::<String>::from_hot(&Some("a".to_string()).to_hot()),
+            Some(Some("a".to_string()))
+        );
+        assert_eq!(
+            Vec::<u8>::from_hot(&vec![1u8, 2].to_hot()),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            <(bool, i64)>::from_hot(&(true, 3i64).to_hot()),
+            Some((true, 3))
+        );
+        assert_eq!(u8::from_hot(&HotVal::Int(300)), None);
+    }
+
+    #[test]
+    #[allow(clippy::needless_borrow)]
+    fn autoref_specialization_picks_the_best_conversion() {
+        let n = 4i32;
+        assert_eq!((&&&HotWrap(&n)).__hot_to(), HotVal::Int(4));
+        let s = Shared("hi".into());
+        assert_eq!((&&&HotWrap(&s)).__hot_to(), HotVal::str("hi"));
+        let c = Color(7);
+        let v = (&&&HotWrap(&c)).__hot_to();
+        assert_eq!(v.downcast_opaque::<Color>(), Some(&Color(7)));
+        assert!(v.type_name() == "host value");
+        let back: Option<Color> = (&&&HotTy::<Color>::new()).__hot_from(&v);
+        assert_eq!(back, Some(Color(7)));
+        let back: Option<i32> = (&&&HotTy::<i32>::new()).__hot_from(&HotVal::Int(2));
+        assert_eq!(back, Some(2));
+    }
+
+    #[test]
+    fn fields_and_display() {
+        let v = HotVal::Struct {
+            name: "P".into(),
+            fields: vec![
+                ("title".into(), HotVal::str("x")),
+                ("n".into(), HotVal::Int(2)),
+            ],
+        };
+        assert_eq!(v.field("title"), Some(&HotVal::str("x")));
+        assert_eq!(HotVal::Float(2.0).display(), "2");
+        assert_eq!(HotVal::Float(2.5).display(), "2.5");
+        assert_eq!(format!("{:?}", HotVal::some(HotVal::Int(1))), "Some(1)");
+        assert_eq!(
+            HotVal::unit_variant("Mode", "Hub"),
+            HotVal::unit_variant("", "Hub")
+        );
+    }
+}

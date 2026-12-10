@@ -1,0 +1,546 @@
+//! What a UI toolkit provides the interpreter: [`UiBackend`]. `hot_ui::bind_gpui!` writes one
+//! for GPUI in the consumer crate; tests use a small fake.
+//!
+//! The interpreter itself knows only data, closures, control flow and a few universal builder
+//! combinators (`when`, `when_some`, `map`); every element constructor, builder method, host
+//! function and conversion comes from the backend.
+
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::callback::ErasedCallback;
+use crate::registry::HotDiagnostic;
+use crate::value::{HotVal, LocalStateHandle, OpaqueVal};
+
+/// A UI toolkit as the interpreter drives it.
+pub trait UiBackend: Clone + 'static {
+    /// The toolkit's window (`gpui::Window`).
+    type Window: 'static;
+    /// The toolkit's app context (`gpui::App`).
+    type Cx: 'static;
+    /// An element under construction (`Div`, `Stateful<Div>`, a style refinement, a button).
+    type Node: 'static;
+    /// A finished element (`gpui::AnyElement`).
+    type Element: 'static;
+    /// A handle to a piece of keyed local state (`gpui::Entity<HotVal>`).
+    type State: Clone + 'static;
+
+    /// The host functions, methods and fields registered at run time (theme getters, icon
+    /// helpers): consulted before the backend's own tables.
+    fn host(&self) -> &HostTable<Self>;
+
+    /// Calls the function at `path` (`div`, `px`, `Button::new`, `SharedString::from`).
+    /// `Ok(None)` when the backend has no such function.
+    fn call_fn(
+        &self,
+        path: &[String],
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String>;
+
+    /// Calls `method` on an element under construction. An unknown method fails with a message
+    /// starting `unknown method`.
+    fn node_method(
+        &self,
+        node: Self::Node,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<RtVal<Self>, String>;
+
+    /// Calls `method` on a host value (an opaque value or an enum the host knows, such as an
+    /// icon). `Ok(None)` when the backend has no such method for the value.
+    fn value_method(
+        &self,
+        recv: &HotVal,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String>;
+
+    /// Calls `method` on the window (`Ok(None)`: unknown).
+    fn window_method(
+        &self,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        let _ = (method, args, ctx);
+        Ok(None)
+    }
+
+    /// Calls `method` on the app context (`Ok(None)`: unknown).
+    fn cx_method(
+        &self,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        let _ = (method, args, ctx);
+        Ok(None)
+    }
+
+    /// A field of an opaque host value.
+    fn opaque_field(&self, value: &OpaqueVal, field: &str) -> Option<HotVal> {
+        self.host().field(value, field)
+    }
+
+    /// The value of a path the backend defines (`Role::Button`, a constant). `None`: the path is
+    /// taken as an enum variant (`Mode::Hub`) by the interpreter.
+    fn path_value(&self, path: &[String]) -> Option<RtVal<Self>> {
+        let _ = path;
+        None
+    }
+
+    /// Turns a value into a finished element: a node, an element, a string, `Option` of one.
+    #[allow(clippy::wrong_self_convention)]
+    fn into_element(
+        &self,
+        value: RtVal<Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Self::Element, String>;
+
+    /// An element that shows nothing.
+    fn empty_element(&self, ctx: &mut Ctx<'_, Self>) -> Self::Element;
+
+    /// The keyed state for `key`, created with `init` the first time.
+    fn use_keyed_state(
+        &self,
+        key: &LocalStateHandle,
+        init: HotVal,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Self::State;
+
+    /// The current value of a keyed state.
+    fn read_state(&self, state: &Self::State, ctx: &mut Ctx<'_, Self>) -> HotVal;
+
+    /// Stores a keyed state's new value; `notify` repaints what shows it.
+    fn write_state(
+        &self,
+        state: &Self::State,
+        value: HotVal,
+        notify: bool,
+        ctx: &mut Ctx<'_, Self>,
+    );
+
+    /// The element shown in place of a view whose interpreted run failed.
+    fn error_element(&self, diag: &HotDiagnostic, ctx: &mut Ctx<'_, Self>) -> Self::Element;
+
+    /// Every method name the backend knows on nodes and values (for "did you mean" hints and to
+    /// check a reloaded file before it is used).
+    fn known_methods(&self) -> Vec<&'static str>;
+
+    /// Every function path the backend knows, joined with `::` (`div`, `Button::new`).
+    fn known_fns(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
+/// The window and app context of the run, borrowed for its duration.
+pub struct Ctx<'a, B: UiBackend> {
+    /// The window (present whenever the `#[hot_ui]` function takes `&mut Window` or inside a
+    /// window event callback).
+    pub window: Option<&'a mut B::Window>,
+    /// The app context.
+    pub cx: &'a mut B::Cx,
+    /// The backend.
+    pub backend: &'a B,
+}
+
+impl<'a, B: UiBackend> Ctx<'a, B> {
+    /// Calls an interpreted closure (a `.hover(|s| ..)` style closure, or an event handler) with
+    /// `args`, in this window and context.
+    pub fn call_closure(
+        &mut self,
+        closure: &HotClosure<B>,
+        args: Vec<RtVal<B>>,
+    ) -> Result<RtVal<B>, String> {
+        #[cfg(feature = "dev")]
+        {
+            crate::eval::call_closure(
+                self.backend,
+                closure,
+                args,
+                self.window.as_deref_mut(),
+                self.cx,
+            )
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            let _ = (closure, args);
+            Err("hot-ui: closures need the `dev` feature".into())
+        }
+    }
+}
+
+/// An interpreted closure: its parameters, body and captured values.
+pub struct HotClosure<B: UiBackend> {
+    #[cfg(feature = "dev")]
+    pub(crate) params: std::sync::Arc<Vec<crate::ir::PatIr>>,
+    #[cfg(feature = "dev")]
+    pub(crate) body: std::sync::Arc<crate::ir::ExprIr>,
+    #[cfg(feature = "dev")]
+    pub(crate) captured: std::cell::RefCell<Vec<(String, RtVal<B>)>>,
+    #[cfg(feature = "dev")]
+    pub(crate) file: std::sync::Arc<std::path::Path>,
+    #[cfg(not(feature = "dev"))]
+    pub(crate) _never: std::marker::PhantomData<B>,
+}
+
+impl<B: UiBackend> HotClosure<B> {
+    /// How many parameters the closure takes.
+    pub fn arity(&self) -> usize {
+        #[cfg(feature = "dev")]
+        {
+            self.params.len()
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            0
+        }
+    }
+}
+
+/// A value during an interpreted run: plain data, or something only the backend can hold
+/// (an element under construction, a finished element, a state handle), or a closure.
+pub enum RtVal<B: UiBackend> {
+    /// Plain data.
+    Data(HotVal),
+    /// A list whose items are not all plain data (elements built in a `.map`).
+    List(Vec<RtVal<B>>),
+    /// A tuple whose items are not all plain data.
+    Tuple(Vec<RtVal<B>>),
+    /// An `Option` holding something that is not plain data (`slots.try_take`).
+    Opt(Option<Box<RtVal<B>>>),
+    /// An element under construction.
+    Node(B::Node),
+    /// A finished element.
+    Element(B::Element),
+    /// A keyed state handle.
+    State(B::State),
+    /// An interpreted closure.
+    Closure(Rc<HotClosure<B>>),
+    /// A callback parameter.
+    Callback(ErasedCallback<B::Window, B::Cx>),
+    /// The window parameter.
+    Window,
+    /// The app context parameter.
+    Cx,
+    /// The slots parameter.
+    Slots,
+    /// A value moved out of its variable.
+    Moved,
+}
+
+impl<B: UiBackend> RtVal<B> {
+    /// A copy when the value can be copied (anything but nodes and elements).
+    pub fn try_clone(&self) -> Option<RtVal<B>> {
+        Some(match self {
+            RtVal::Data(v) => RtVal::Data(v.clone()),
+            RtVal::List(items) => {
+                RtVal::List(items.iter().map(RtVal::try_clone).collect::<Option<_>>()?)
+            }
+            RtVal::Tuple(items) => {
+                RtVal::Tuple(items.iter().map(RtVal::try_clone).collect::<Option<_>>()?)
+            }
+            RtVal::Opt(None) => RtVal::Opt(None),
+            RtVal::Opt(Some(v)) => RtVal::Opt(Some(Box::new(v.try_clone()?))),
+            RtVal::State(s) => RtVal::State(s.clone()),
+            RtVal::Closure(c) => RtVal::Closure(c.clone()),
+            RtVal::Callback(c) => RtVal::Callback(c.clone()),
+            RtVal::Window => RtVal::Window,
+            RtVal::Cx => RtVal::Cx,
+            RtVal::Slots => RtVal::Slots,
+            RtVal::Node(_) | RtVal::Element(_) | RtVal::Moved => return None,
+        })
+    }
+
+    /// The value as plain data, when it is plain data throughout.
+    pub fn into_hot(self) -> Result<HotVal, RtVal<B>> {
+        match self {
+            RtVal::Data(v) => Ok(v),
+            RtVal::List(items) => {
+                if items.iter().all(RtVal::is_data) {
+                    Ok(HotVal::List(
+                        items
+                            .into_iter()
+                            .map(|i| i.into_hot().ok().unwrap())
+                            .collect(),
+                    ))
+                } else {
+                    Err(RtVal::List(items))
+                }
+            }
+            RtVal::Tuple(items) => {
+                if items.iter().all(RtVal::is_data) {
+                    Ok(HotVal::Tuple(
+                        items
+                            .into_iter()
+                            .map(|i| i.into_hot().ok().unwrap())
+                            .collect(),
+                    ))
+                } else {
+                    Err(RtVal::Tuple(items))
+                }
+            }
+            RtVal::Opt(None) => Ok(HotVal::Opt(None)),
+            RtVal::Opt(Some(v)) => match v.into_hot() {
+                Ok(h) => Ok(HotVal::some(h)),
+                Err(v) => Err(RtVal::Opt(Some(Box::new(v)))),
+            },
+            other => Err(other),
+        }
+    }
+
+    /// The value as plain data, by reference.
+    pub fn as_hot(&self) -> Option<&HotVal> {
+        match self {
+            RtVal::Data(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is plain data throughout.
+    pub fn is_data(&self) -> bool {
+        match self {
+            RtVal::Data(_) => true,
+            RtVal::List(items) | RtVal::Tuple(items) => items.iter().all(RtVal::is_data),
+            RtVal::Opt(v) => v.as_ref().is_none_or(|v| v.is_data()),
+            _ => false,
+        }
+    }
+
+    /// A short name of the value's kind, for messages.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            RtVal::Data(v) => v.type_name(),
+            RtVal::List(_) => "list",
+            RtVal::Tuple(_) => "tuple",
+            RtVal::Opt(_) => "Option",
+            RtVal::Node(_) => "element builder",
+            RtVal::Element(_) => "element",
+            RtVal::State(_) => "keyed state",
+            RtVal::Closure(_) => "closure",
+            RtVal::Callback(_) => "callback",
+            RtVal::Window => "window",
+            RtVal::Cx => "app context",
+            RtVal::Slots => "slots",
+            RtVal::Moved => "moved value",
+        }
+    }
+
+    /// A string argument (`"label"`, `format!(..)`, `SharedString::from(..)`).
+    pub fn as_str(&self) -> Option<&str> {
+        self.as_hot().and_then(HotVal::as_str)
+    }
+
+    /// A float argument (`4.`, `4`).
+    pub fn as_f64(&self) -> Option<f64> {
+        self.as_hot().and_then(HotVal::as_float)
+    }
+
+    /// A bool argument.
+    pub fn as_bool(&self) -> Option<bool> {
+        self.as_hot().and_then(HotVal::as_bool)
+    }
+
+    /// An opaque host value argument of type `T`.
+    pub fn downcast<T: 'static + Clone>(&self) -> Option<T> {
+        self.as_hot()
+            .and_then(|v| v.downcast_opaque::<T>())
+            .cloned()
+    }
+}
+
+/// A host function registered at run time.
+pub type HostFn<B> = Rc<dyn Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<RtVal<B>, String>>;
+
+/// A host method registered at run time for values of one type (by the type's short name):
+/// `Ok(None)` when the method is not one of its methods.
+pub type HostMethod<B> =
+    Rc<dyn Fn(&HotVal, &str, Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<Option<RtVal<B>>, String>>;
+
+/// A field getter for opaque values of one Rust type.
+pub type HostField = Rc<dyn Fn(&OpaqueVal, &str) -> Option<HotVal>>;
+
+/// Functions, methods and fields a consumer registers for its own types (theme getters, icon
+/// helpers), so interpreted views can call them.
+pub struct HostTable<B: UiBackend> {
+    fns: HashMap<String, HostFn<B>>,
+    methods: HashMap<String, HostMethod<B>>,
+    method_names: Vec<&'static str>,
+    fields: HashMap<TypeId, HostField>,
+}
+
+impl<B: UiBackend> Default for HostTable<B> {
+    fn default() -> Self {
+        HostTable {
+            fns: HashMap::new(),
+            methods: HashMap::new(),
+            method_names: Vec::new(),
+            fields: HashMap::new(),
+        }
+    }
+}
+
+impl<B: UiBackend> HostTable<B> {
+    /// An empty table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a function under its path (`theme::palette`); it is also found by its last
+    /// segment (`palette`).
+    pub fn register_fn(
+        &mut self,
+        path: &str,
+        f: impl Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<RtVal<B>, String> + 'static,
+    ) {
+        let f: HostFn<B> = Rc::new(f);
+        if let Some(last) = path.rsplit("::").next() {
+            self.fns
+                .entry(last.to_string())
+                .or_insert_with(|| f.clone());
+        }
+        self.fns.insert(path.to_string(), f);
+    }
+
+    /// Registers the methods of values whose type (enum or opaque Rust type) is named
+    /// `type_name` (short name: `AppIcon`, `Hsla`), listing the method names for hints.
+    pub fn register_methods(
+        &mut self,
+        type_name: &str,
+        names: &[&'static str],
+        f: impl Fn(&HotVal, &str, Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<Option<RtVal<B>>, String>
+            + 'static,
+    ) {
+        self.methods.insert(type_name.to_string(), Rc::new(f));
+        self.method_names.extend_from_slice(names);
+    }
+
+    /// Registers a field getter for opaque values of type `T`.
+    pub fn register_fields<T: 'static>(
+        &mut self,
+        f: impl Fn(&T, &str) -> Option<HotVal> + 'static,
+    ) {
+        self.fields.insert(
+            TypeId::of::<T>(),
+            Rc::new(move |v: &OpaqueVal, name: &str| {
+                v.downcast_ref::<T>().and_then(|t| f(t, name))
+            }),
+        );
+    }
+
+    /// The function registered at `path` (or at its last segment).
+    pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
+        let joined = path.join("::");
+        self.fns
+            .get(&joined)
+            .or_else(|| path.last().and_then(|l| self.fns.get(l)))
+            .cloned()
+    }
+
+    /// Looks up the registered method dispatcher for `recv`'s type, if any.
+    pub fn method_for(&self, recv: &HotVal) -> Option<HostMethod<B>> {
+        let type_name: &str = match recv {
+            HotVal::Enum { ty, .. } => ty,
+            HotVal::Struct { name, .. } => name,
+            HotVal::Opaque(o) => o.short_type_name(),
+            _ => return None,
+        };
+        self.methods.get(type_name).cloned()
+    }
+
+    /// Calls a registered method on `recv`, when its type has registered methods.
+    pub fn call_method(
+        &self,
+        recv: &HotVal,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        ctx: &mut Ctx<'_, B>,
+    ) -> Result<Option<RtVal<B>>, String> {
+        match self.method_for(recv) {
+            Some(f) => f(recv, method, args, ctx),
+            None => Ok(None),
+        }
+    }
+
+    /// A registered field of an opaque value.
+    pub fn field(&self, value: &OpaqueVal, field: &str) -> Option<HotVal> {
+        self.fields
+            .get(&value.value_type_id())
+            .and_then(|f| f(value, field))
+    }
+
+    /// The registered method names.
+    pub fn method_names(&self) -> &[&'static str] {
+        &self.method_names
+    }
+
+    /// The registered function paths.
+    pub fn function_names(&self) -> Vec<String> {
+        self.fns.keys().cloned().collect()
+    }
+
+    /// Registers a custom widget plugin (`Widget::new(...)` and its builder methods).
+    pub fn register_widget(&mut self, plugin: impl WidgetPlugin<B> + 'static) {
+        let plugin = Rc::new(plugin);
+        let type_name = plugin.name();
+        let ctor_path = format!("{type_name}::new");
+        let p_ctor = plugin.clone();
+        self.fns.insert(
+            ctor_path,
+            Rc::new(move |args, ctx| p_ctor.construct(args, ctx)),
+        );
+        let p_meth = plugin.clone();
+        let methods = plugin.methods();
+        self.method_names.extend_from_slice(methods);
+        self.methods.insert(
+            type_name.to_string(),
+            Rc::new(move |recv, method, args, ctx| p_meth.call_method(recv, method, args, ctx)),
+        );
+    }
+}
+
+/// A custom widget type that `#[derive(HotWidget)]` exposes to interpreted views.
+///
+/// The trait is toolkit-agnostic: a consumer's `bind_gpui!()` bridge wraps any
+/// `HotWidget + IntoElement` into a [`WidgetPlugin`] so interpreted views can call
+/// `MyWidget::new(..).field(..)` and pass the widget to `.child(..)`.
+pub trait HotWidget: Sized + Clone + 'static {
+    /// Short Rust type name (e.g. `"StatusBadge"`).
+    fn widget_name() -> &'static str;
+
+    /// Builder method names supported by [`Self::apply_hot_method`].
+    fn widget_methods() -> &'static [&'static str];
+
+    /// Constructs the widget from positional constructor arguments (matching field order, or
+    /// `Default` values for omitted trailing fields when `#[hot_widget(default)]` is used).
+    fn from_hot_args(args: &[HotVal]) -> Result<Self, String>;
+
+    /// Applies one fluent builder method (`widget.foo(arg)`), mutating `self` in place.
+    /// Returns `Ok(true)` if the method was handled, `Ok(false)` if unknown.
+    fn apply_hot_method(&mut self, method: &str, args: &[HotVal]) -> Result<bool, String>;
+}
+
+/// Runtime bridge connecting a custom widget type to a [`UiBackend`].
+pub trait WidgetPlugin<B: UiBackend> {
+    /// Short widget type name (also used as the constructor prefix `Name::new`).
+    fn name(&self) -> &'static str;
+
+    /// Fluent method names exposed by this widget.
+    fn methods(&self) -> &'static [&'static str];
+
+    /// Handles `Name::new(args...)`.
+    fn construct(&self, args: Vec<RtVal<B>>, ctx: &mut Ctx<'_, B>) -> Result<RtVal<B>, String>;
+
+    /// Handles a builder method on a widget value (`Ok(None)` if not recognized).
+    fn call_method(
+        &self,
+        recv: &HotVal,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        ctx: &mut Ctx<'_, B>,
+    ) -> Result<Option<RtVal<B>>, String>;
+}

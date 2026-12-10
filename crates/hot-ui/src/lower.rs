@@ -1,0 +1,790 @@
+//! Reading `#[hot_ui]` functions from Rust source: `syn` parses the file, and each function
+//! marked `#[hot_ui]` (or `#[hot_ui::hot_ui]`) is lowered into [`HotFnIr`].
+
+use std::path::Path;
+
+use proc_macro2::Span as PmSpan;
+use syn::spanned::Spanned;
+
+use crate::ir::*;
+use crate::registry::HotDiagnostic;
+
+/// Every `#[hot_ui]` function in `source` (free functions, also inside inline modules).
+///
+/// A syntax error fails the whole file; a function the interpreter cannot run (a construct it
+/// does not support) fails with that function's diagnostic in the second list, and the others
+/// are still returned.
+pub fn lower_file(
+    path: &Path,
+    source: &str,
+) -> Result<(Vec<HotFnIr>, Vec<HotDiagnostic>), HotDiagnostic> {
+    let file = syn::parse_file(source).map_err(|e| {
+        let start = e.span().start();
+        HotDiagnostic {
+            file: path.to_path_buf(),
+            line: start.line as u32,
+            col: start.column as u32 + 1,
+            message: format!("syntax error: {e}"),
+            hint: None,
+        }
+    })?;
+    let mut fns = Vec::new();
+    let mut errors = Vec::new();
+    collect_items(path, &file.items, &mut fns, &mut errors);
+    Ok((fns, errors))
+}
+
+fn collect_items(
+    path: &Path,
+    items: &[syn::Item],
+    fns: &mut Vec<HotFnIr>,
+    errors: &mut Vec<HotDiagnostic>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) if has_hot_attr(&f.attrs) => match lower_fn(path, f) {
+                Ok(ir) => fns.push(ir),
+                Err(e) => errors.push(e),
+            },
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_items(path, inner, fns, errors);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether the attributes hold `#[hot_ui]` / `#[hot_ui::hot_ui]` / `#[hot_ui(...)]`.
+pub fn has_hot_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "hot_ui")
+    })
+}
+
+struct Lower<'a> {
+    path: &'a Path,
+}
+
+type LResult<T> = Result<T, HotDiagnostic>;
+
+fn span_of(s: PmSpan) -> Span {
+    let start = s.start();
+    Span {
+        line: start.line as u32,
+        col: start.column as u32 + 1,
+    }
+}
+
+impl Lower<'_> {
+    fn err<T>(&self, s: PmSpan, message: impl Into<String>) -> LResult<T> {
+        let sp = span_of(s);
+        Err(HotDiagnostic {
+            file: self.path.to_path_buf(),
+            line: sp.line,
+            col: sp.col,
+            message: message.into(),
+            hint: None,
+        })
+    }
+
+    fn expr(&self, e: &syn::Expr) -> LResult<ExprIr> {
+        let span = span_of(e.span());
+        let kind =
+            match e {
+                syn::Expr::Lit(l) => ExprKind::Lit(self.lit(&l.lit)?),
+                syn::Expr::Path(p) => {
+                    if p.qself.is_some() {
+                        return self.err(
+                            e.span(),
+                            "qualified paths (`<T as Trait>::x`) are not supported",
+                        );
+                    }
+                    ExprKind::Path(path_segments(&p.path))
+                }
+                syn::Expr::Call(c) => ExprKind::Call {
+                    func: Box::new(self.expr(&c.func)?),
+                    args: c
+                        .args
+                        .iter()
+                        .map(|a| self.expr(a))
+                        .collect::<LResult<_>>()?,
+                },
+                syn::Expr::MethodCall(m) => ExprKind::MethodCall {
+                    recv: Box::new(self.expr(&m.receiver)?),
+                    method: m.method.to_string(),
+                    args: m
+                        .args
+                        .iter()
+                        .map(|a| self.expr(a))
+                        .collect::<LResult<_>>()?,
+                    turbofish: m.turbofish.as_ref().map(tokens_text),
+                },
+                syn::Expr::Field(f) => ExprKind::Field {
+                    base: Box::new(self.expr(&f.base)?),
+                    member: match &f.member {
+                        syn::Member::Named(i) => i.to_string(),
+                        syn::Member::Unnamed(i) => i.index.to_string(),
+                    },
+                },
+                syn::Expr::Index(i) => ExprKind::Index {
+                    base: Box::new(self.expr(&i.expr)?),
+                    index: Box::new(self.expr(&i.index)?),
+                },
+                syn::Expr::Unary(u) => {
+                    let op = match u.op {
+                        syn::UnOp::Not(_) => UnOp::Not,
+                        syn::UnOp::Neg(_) => UnOp::Neg,
+                        syn::UnOp::Deref(_) => UnOp::Deref,
+                        _ => return self.err(e.span(), "unsupported unary operator"),
+                    };
+                    ExprKind::Unary {
+                        op,
+                        expr: Box::new(self.expr(&u.expr)?),
+                    }
+                }
+                syn::Expr::Reference(r) => ExprKind::Ref(Box::new(self.expr(&r.expr)?)),
+                syn::Expr::Binary(b) => {
+                    if let Some(op) = assign_op(&b.op) {
+                        ExprKind::AssignOp {
+                            op,
+                            target: Box::new(self.expr(&b.left)?),
+                            value: Box::new(self.expr(&b.right)?),
+                        }
+                    } else {
+                        let Some(op) = bin_op(&b.op) else {
+                            return self.err(e.span(), "unsupported binary operator");
+                        };
+                        ExprKind::Binary {
+                            op,
+                            lhs: Box::new(self.expr(&b.left)?),
+                            rhs: Box::new(self.expr(&b.right)?),
+                        }
+                    }
+                }
+                syn::Expr::Assign(a) => ExprKind::Assign {
+                    target: Box::new(self.expr(&a.left)?),
+                    value: Box::new(self.expr(&a.right)?),
+                },
+                syn::Expr::If(i) => self.if_expr(i)?,
+                syn::Expr::Match(m) => ExprKind::Match {
+                    expr: Box::new(self.expr(&m.expr)?),
+                    arms: m
+                        .arms
+                        .iter()
+                        .map(|a| {
+                            Ok(ArmIr {
+                                pat: self.pat(&a.pat)?,
+                                guard: match &a.guard {
+                                    Some((_, g)) => Some(self.expr(g)?),
+                                    None => None,
+                                },
+                                body: self.expr(&a.body)?,
+                            })
+                        })
+                        .collect::<LResult<_>>()?,
+                },
+                syn::Expr::Block(b) => ExprKind::Block(self.block(&b.block)?),
+                syn::Expr::Closure(c) => {
+                    if c.asyncness.is_some() {
+                        return self.err(e.span(), "async closures are not supported");
+                    }
+                    let params: Vec<PatIr> = c
+                        .inputs
+                        .iter()
+                        .map(|p| self.pat(p))
+                        .collect::<LResult<_>>()?;
+                    let body = self.expr(&c.body)?;
+                    let captures = free_variables(&params, &body);
+                    ExprKind::Closure {
+                        params: std::sync::Arc::new(params),
+                        body: std::sync::Arc::new(body),
+                        captures: std::sync::Arc::new(captures),
+                    }
+                }
+                syn::Expr::Tuple(t) => ExprKind::Tuple(
+                    t.elems
+                        .iter()
+                        .map(|a| self.expr(a))
+                        .collect::<LResult<_>>()?,
+                ),
+                syn::Expr::Array(a) => ExprKind::Array(
+                    a.elems
+                        .iter()
+                        .map(|x| self.expr(x))
+                        .collect::<LResult<_>>()?,
+                ),
+                syn::Expr::Repeat(r) => ExprKind::Repeat {
+                    expr: Box::new(self.expr(&r.expr)?),
+                    len: Box::new(self.expr(&r.len)?),
+                },
+                syn::Expr::Struct(s) => {
+                    if s.qself.is_some() {
+                        return self.err(e.span(), "qualified struct paths are not supported");
+                    }
+                    ExprKind::Struct {
+                        path: path_segments(&s.path),
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| {
+                                let name = match &f.member {
+                                    syn::Member::Named(i) => i.to_string(),
+                                    syn::Member::Unnamed(i) => i.index.to_string(),
+                                };
+                                Ok((name, self.expr(&f.expr)?))
+                            })
+                            .collect::<LResult<_>>()?,
+                        rest: match &s.rest {
+                            Some(r) => Some(Box::new(self.expr(r)?)),
+                            None => None,
+                        },
+                    }
+                }
+                syn::Expr::Range(r) => ExprKind::Range {
+                    from: match &r.start {
+                        Some(x) => Some(Box::new(self.expr(x)?)),
+                        None => None,
+                    },
+                    to: match &r.end {
+                        Some(x) => Some(Box::new(self.expr(x)?)),
+                        None => None,
+                    },
+                    inclusive: matches!(r.limits, syn::RangeLimits::Closed(_)),
+                },
+                syn::Expr::Cast(c) => ExprKind::Cast {
+                    expr: Box::new(self.expr(&c.expr)?),
+                    ty: tokens_text(&c.ty),
+                },
+                syn::Expr::ForLoop(f) => ExprKind::For {
+                    pat: self.pat(&f.pat)?,
+                    iter: Box::new(self.expr(&f.expr)?),
+                    body: self.block(&f.body)?,
+                },
+                syn::Expr::While(w) => {
+                    if let syn::Expr::Let(_) = &*w.cond {
+                        return self.err(e.span(), "`while let` is not supported");
+                    }
+                    ExprKind::While {
+                        cond: Box::new(self.expr(&w.cond)?),
+                        body: self.block(&w.body)?,
+                    }
+                }
+                syn::Expr::Loop(l) => ExprKind::Loop(self.block(&l.body)?),
+                syn::Expr::Break(b) => ExprKind::Break(match &b.expr {
+                    Some(x) => Some(Box::new(self.expr(x)?)),
+                    None => None,
+                }),
+                syn::Expr::Continue(_) => ExprKind::Continue,
+                syn::Expr::Return(r) => ExprKind::Return(match &r.expr {
+                    Some(x) => Some(Box::new(self.expr(x)?)),
+                    None => None,
+                }),
+                syn::Expr::Try(t) => ExprKind::Try(Box::new(self.expr(&t.expr)?)),
+                syn::Expr::Paren(p) => return self.expr(&p.expr),
+                syn::Expr::Group(g) => return self.expr(&g.expr),
+                syn::Expr::Macro(m) => return self.mac(&m.mac),
+                syn::Expr::Let(_) => return self.err(
+                    e.span(),
+                    "`let` here is not supported (only `if let pat = expr`, without `&&` chains)",
+                ),
+                syn::Expr::Unsafe(_) => return self.err(e.span(), "`unsafe` is not supported"),
+                syn::Expr::Async(_) | syn::Expr::Await(_) => {
+                    return self.err(e.span(), "async code is not supported in a hot view")
+                }
+                _ => return self.err(e.span(), "this expression is not supported in a hot view"),
+            };
+        Ok(ExprIr { kind, span })
+    }
+
+    fn if_expr(&self, i: &syn::ExprIf) -> LResult<ExprKind> {
+        let els = match &i.else_branch {
+            Some((_, e)) => Some(Box::new(self.expr(e)?)),
+            None => None,
+        };
+        let then = self.block(&i.then_branch)?;
+        if let syn::Expr::Let(l) = &*i.cond {
+            return Ok(ExprKind::IfLet {
+                pat: self.pat(&l.pat)?,
+                expr: Box::new(self.expr(&l.expr)?),
+                then,
+                els,
+            });
+        }
+        Ok(ExprKind::If {
+            cond: Box::new(self.expr(&i.cond)?),
+            then,
+            els,
+        })
+    }
+
+    fn block(&self, b: &syn::Block) -> LResult<BlockIr> {
+        let mut out = BlockIr::default();
+        let n = b.stmts.len();
+        for (ix, s) in b.stmts.iter().enumerate() {
+            match s {
+                syn::Stmt::Local(l) => out.stmts.push(StmtIr::Let {
+                    pat: self.pat(&l.pat)?,
+                    init: match &l.init {
+                        Some(init) => Some(self.expr(&init.expr)?),
+                        None => None,
+                    },
+                    diverge: match l.init.as_ref().and_then(|i| i.diverge.as_ref()) {
+                        Some((_, d)) => Some(Box::new(self.expr(d)?)),
+                        None => None,
+                    },
+                }),
+                syn::Stmt::Expr(e, semi) => {
+                    let lowered = self.expr(e)?;
+                    if semi.is_none() && ix + 1 == n {
+                        out.tail = Some(Box::new(lowered));
+                    } else {
+                        out.stmts.push(StmtIr::Expr(lowered));
+                    }
+                }
+                syn::Stmt::Macro(m) => {
+                    let lowered = self.mac(&m.mac)?;
+                    if m.semi_token.is_none() && ix + 1 == n {
+                        out.tail = Some(Box::new(lowered));
+                    } else {
+                        out.stmts.push(StmtIr::Expr(lowered));
+                    }
+                }
+                syn::Stmt::Item(item) => {
+                    return self.err(
+                        item.span(),
+                        "items (fn, struct, use, const) inside a hot view are not supported; \
+                         move them out of the #[hot_ui] function",
+                    )
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn mac(&self, m: &syn::Macro) -> LResult<ExprIr> {
+        let name = m
+            .path
+            .segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default();
+        let span = span_of(m.span());
+        let parse_args = || -> LResult<Vec<syn::Expr>> {
+            let parsed = m.parse_body_with(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            );
+            match parsed {
+                Ok(p) => Ok(p.into_iter().collect()),
+                Err(e) => self.err(e.span(), format!("in `{name}!`: {e}")),
+            }
+        };
+        let kind = match name.as_str() {
+            "format" | "println" | "eprintln" | "print" | "eprint" | "panic" | "unreachable"
+            | "todo" => {
+                let args = parse_args()?;
+                ExprKind::Format {
+                    mac: name.clone(),
+                    fmt: self.format_args(m, &name, &args)?,
+                }
+            }
+            "dbg" => {
+                let mut args = parse_args()?;
+                if args.len() != 1 {
+                    return self.err(m.span(), "`dbg!` takes one expression here");
+                }
+                ExprKind::Dbg(Box::new(self.expr(&args.remove(0))?))
+            }
+            "vec" => {
+                // `vec![x; n]` or `vec![a, b]`.
+                if let Ok(rep) = syn::parse2::<syn::ExprRepeat>(quote_bracketed(&m.tokens)) {
+                    ExprKind::Repeat {
+                        expr: Box::new(self.expr(&rep.expr)?),
+                        len: Box::new(self.expr(&rep.len)?),
+                    }
+                } else {
+                    ExprKind::Array(
+                        parse_args()?
+                            .iter()
+                            .map(|a| self.expr(a))
+                            .collect::<LResult<_>>()?,
+                    )
+                }
+            }
+            "matches" => {
+                // `matches!(expr, pat)` / `matches!(expr, pat if guard)`.
+                let parsed = m.parse_body_with(|input: syn::parse::ParseStream| {
+                    let e: syn::Expr = input.parse()?;
+                    input.parse::<syn::Token![,]>()?;
+                    let p = syn::Pat::parse_multi_with_leading_vert(input)?;
+                    let guard = if input.peek(syn::Token![if]) {
+                        input.parse::<syn::Token![if]>()?;
+                        Some(input.parse::<syn::Expr>()?)
+                    } else {
+                        None
+                    };
+                    let _ = input.parse::<Option<syn::Token![,]>>()?;
+                    Ok((e, p, guard))
+                });
+                let (e, p, guard) = match parsed {
+                    Ok(v) => v,
+                    Err(err) => return self.err(err.span(), format!("in `matches!`: {err}")),
+                };
+                let lit = |b| ExprIr {
+                    kind: ExprKind::Lit(LitIr::Bool(b)),
+                    span,
+                };
+                ExprKind::Match {
+                    expr: Box::new(self.expr(&e)?),
+                    arms: vec![
+                        ArmIr {
+                            pat: self.pat(&p)?,
+                            guard: match &guard {
+                                Some(g) => Some(self.expr(g)?),
+                                None => None,
+                            },
+                            body: lit(true),
+                        },
+                        ArmIr {
+                            pat: PatIr::Wild,
+                            guard: None,
+                            body: lit(false),
+                        },
+                    ],
+                }
+            }
+            other => {
+                return self.err(
+                    m.span(),
+                    format!(
+                        "macro `{other}!` is not supported in a hot view (supported: format!, \
+                         println!, eprintln!, print!, eprint!, dbg!, vec!, matches!, panic!)"
+                    ),
+                )
+            }
+        };
+        Ok(ExprIr { kind, span })
+    }
+
+    fn format_args(&self, m: &syn::Macro, name: &str, args: &[syn::Expr]) -> LResult<FormatIr> {
+        if args.is_empty() {
+            return Ok(FormatIr {
+                pieces: Vec::new(),
+                args: Vec::new(),
+                named: Vec::new(),
+            });
+        }
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(fmt),
+            ..
+        }) = &args[0]
+        else {
+            return self.err(
+                m.span(),
+                format!("`{name}!` needs a string literal as its first argument"),
+            );
+        };
+        let pieces = match parse_format_string(&fmt.value()) {
+            Ok(p) => p,
+            Err(msg) => return self.err(fmt.span(), msg),
+        };
+        let mut positional = Vec::new();
+        let mut named = Vec::new();
+        for a in &args[1..] {
+            if let syn::Expr::Assign(assign) = a {
+                if let syn::Expr::Path(p) = &*assign.left {
+                    if let Some(id) = p.path.get_ident() {
+                        named.push((id.to_string(), self.expr(&assign.right)?));
+                        continue;
+                    }
+                }
+            }
+            positional.push(self.expr(a)?);
+        }
+        Ok(FormatIr {
+            pieces,
+            args: positional,
+            named,
+        })
+    }
+
+    fn pat(&self, p: &syn::Pat) -> LResult<PatIr> {
+        Ok(match p {
+            syn::Pat::Wild(_) => PatIr::Wild,
+            syn::Pat::Rest(_) => PatIr::Rest,
+            syn::Pat::Ident(i) => PatIr::Ident {
+                name: i.ident.to_string(),
+                sub: match &i.subpat {
+                    Some((_, s)) => Some(Box::new(self.pat(s)?)),
+                    None => None,
+                },
+            },
+            syn::Pat::Lit(l) => PatIr::Lit(self.lit(&l.lit)?),
+            syn::Pat::Tuple(t) => PatIr::Tuple(
+                t.elems
+                    .iter()
+                    .map(|x| self.pat(x))
+                    .collect::<LResult<_>>()?,
+            ),
+            syn::Pat::TupleStruct(t) => PatIr::TupleStruct {
+                path: path_segments(&t.path),
+                elems: t
+                    .elems
+                    .iter()
+                    .map(|x| self.pat(x))
+                    .collect::<LResult<_>>()?,
+            },
+            syn::Pat::Struct(s) => PatIr::Struct {
+                path: path_segments(&s.path),
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let name = match &f.member {
+                            syn::Member::Named(i) => i.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        Ok((name, self.pat(&f.pat)?))
+                    })
+                    .collect::<LResult<_>>()?,
+            },
+            syn::Pat::Path(pp) => PatIr::Path(path_segments(&pp.path)),
+            syn::Pat::Or(o) => PatIr::Or(
+                o.cases
+                    .iter()
+                    .map(|x| self.pat(x))
+                    .collect::<LResult<_>>()?,
+            ),
+            syn::Pat::Range(r) => {
+                let bound = |e: &Option<Box<syn::Expr>>| -> LResult<Option<LitIr>> {
+                    match e.as_deref() {
+                        None => Ok(None),
+                        Some(syn::Expr::Lit(l)) => Ok(Some(self.lit(&l.lit)?)),
+                        Some(syn::Expr::Unary(syn::ExprUnary {
+                            op: syn::UnOp::Neg(_),
+                            expr,
+                            ..
+                        })) => match &**expr {
+                            syn::Expr::Lit(l) => Ok(Some(match self.lit(&l.lit)? {
+                                LitIr::Int(i) => LitIr::Int(-i),
+                                LitIr::Float(f) => LitIr::Float(-f),
+                                other => other,
+                            })),
+                            _ => self.err(p.span(), "range bounds must be literals"),
+                        },
+                        Some(_) => self.err(p.span(), "range bounds must be literals"),
+                    }
+                };
+                PatIr::Range {
+                    lo: bound(&r.start)?,
+                    hi: bound(&r.end)?,
+                    inclusive: matches!(r.limits, syn::RangeLimits::Closed(_)),
+                }
+            }
+            syn::Pat::Reference(r) => PatIr::Ref(Box::new(self.pat(&r.pat)?)),
+            syn::Pat::Slice(s) => PatIr::Slice(
+                s.elems
+                    .iter()
+                    .map(|x| self.pat(x))
+                    .collect::<LResult<_>>()?,
+            ),
+            syn::Pat::Type(t) => return self.pat(&t.pat),
+            syn::Pat::Paren(pp) => return self.pat(&pp.pat),
+            _ => return self.err(p.span(), "this pattern is not supported in a hot view"),
+        })
+    }
+
+    fn lit(&self, l: &syn::Lit) -> LResult<LitIr> {
+        Ok(match l {
+            syn::Lit::Int(i) => match i.base10_parse::<i64>() {
+                Ok(v) => LitIr::Int(v),
+                Err(e) => return self.err(l.span(), format!("integer literal: {e}")),
+            },
+            syn::Lit::Float(f) => match f.base10_parse::<f64>() {
+                Ok(v) => LitIr::Float(v),
+                Err(e) => return self.err(l.span(), format!("float literal: {e}")),
+            },
+            syn::Lit::Str(s) => LitIr::Str(s.value()),
+            syn::Lit::Bool(b) => LitIr::Bool(b.value),
+            syn::Lit::Char(c) => LitIr::Char(c.value()),
+            _ => return self.err(l.span(), "this literal is not supported"),
+        })
+    }
+}
+
+fn quote_bracketed(tokens: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    let group = proc_macro2::Group::new(proc_macro2::Delimiter::Bracket, tokens.clone());
+    proc_macro2::TokenTree::Group(group).into()
+}
+
+fn lower_fn(path: &Path, f: &syn::ItemFn) -> LResult<HotFnIr> {
+    let l = Lower { path };
+    let mut params = Vec::new();
+    for input in &f.sig.inputs {
+        match input {
+            syn::FnArg::Receiver(r) => {
+                return l.err(
+                    r.span(),
+                    "#[hot_ui] works on free functions: pass what the view reads as props",
+                )
+            }
+            syn::FnArg::Typed(t) => {
+                let name = match &*t.pat {
+                    syn::Pat::Ident(i) => i.ident.to_string(),
+                    syn::Pat::Wild(_) => "_".to_string(),
+                    other => return l.err(other.span(), "parameters must be plain names"),
+                };
+                let (ty_name, is_ref_mut) = type_shape(&t.ty);
+                params.push(ParamIr {
+                    name,
+                    kind: ParamKind::classify(&ty_name, is_ref_mut),
+                });
+            }
+        }
+    }
+    Ok(HotFnIr {
+        name: f.sig.ident.to_string(),
+        params,
+        body: l.block(&f.block)?,
+        file: path.to_path_buf(),
+        span: span_of(f.sig.ident.span()),
+    })
+}
+
+/// The last path segment of a type (through references) and whether it is `&mut`.
+pub fn type_shape(ty: &syn::Type) -> (String, bool) {
+    match ty {
+        syn::Type::Reference(r) => {
+            let (name, _) = type_shape(&r.elem);
+            (name, r.mutability.is_some())
+        }
+        syn::Type::Path(p) => (
+            p.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            false,
+        ),
+        syn::Type::Paren(p) => type_shape(&p.elem),
+        syn::Type::Group(g) => type_shape(&g.elem),
+        _ => (String::new(), false),
+    }
+}
+
+fn path_segments(p: &syn::Path) -> Vec<String> {
+    p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+fn tokens_text(t: &impl quote::ToTokens) -> String {
+    t.to_token_stream().to_string().replace(' ', "")
+}
+
+fn bin_op(op: &syn::BinOp) -> Option<BinOp> {
+    use syn::BinOp as B;
+    Some(match op {
+        B::Add(_) => BinOp::Add,
+        B::Sub(_) => BinOp::Sub,
+        B::Mul(_) => BinOp::Mul,
+        B::Div(_) => BinOp::Div,
+        B::Rem(_) => BinOp::Rem,
+        B::And(_) => BinOp::And,
+        B::Or(_) => BinOp::Or,
+        B::Eq(_) => BinOp::Eq,
+        B::Ne(_) => BinOp::Ne,
+        B::Lt(_) => BinOp::Lt,
+        B::Le(_) => BinOp::Le,
+        B::Gt(_) => BinOp::Gt,
+        B::Ge(_) => BinOp::Ge,
+        B::BitAnd(_) => BinOp::BitAnd,
+        B::BitOr(_) => BinOp::BitOr,
+        B::BitXor(_) => BinOp::BitXor,
+        B::Shl(_) => BinOp::Shl,
+        B::Shr(_) => BinOp::Shr,
+        _ => return None,
+    })
+}
+
+fn assign_op(op: &syn::BinOp) -> Option<BinOp> {
+    use syn::BinOp as B;
+    Some(match op {
+        B::AddAssign(_) => BinOp::Add,
+        B::SubAssign(_) => BinOp::Sub,
+        B::MulAssign(_) => BinOp::Mul,
+        B::DivAssign(_) => BinOp::Div,
+        B::RemAssign(_) => BinOp::Rem,
+        B::BitAndAssign(_) => BinOp::BitAnd,
+        B::BitOrAssign(_) => BinOp::BitOr,
+        B::BitXorAssign(_) => BinOp::BitXor,
+        B::ShlAssign(_) => BinOp::Shl,
+        B::ShrAssign(_) => BinOp::Shr,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowers_marked_functions_and_reports_positions() {
+        let src = r#"
+            use x::y;
+            #[hot_ui::hot_ui]
+            pub fn card(props: &Props, slots: &mut UiSlots, on_action: UiCallback<A>, window: &mut Window, cx: &mut App) -> AnyElement {
+                let n = props.items.len();
+                let label = format!("{n} items {:?}", props.title);
+                match props.mode { Mode::Hub | Mode::Git if n > 0 => {}, _ => {} }
+                if let Some(x) = props.extra { println!("{x}"); }
+                div().child(label).into_any_element()
+            }
+            fn not_hot() {}
+            mod inner {
+                #[hot_ui]
+                fn nested(cx: &mut App) -> AnyElement { div().into_any_element() }
+            }
+        "#;
+        let (fns, errors) = lower_file(Path::new("a.rs"), src).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(fns.len(), 2);
+        assert_eq!(fns[0].name, "card");
+        let kinds: Vec<ParamKind> = fns[0].params.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ParamKind::Value,
+                ParamKind::Slots,
+                ParamKind::Callback,
+                ParamKind::Window,
+                ParamKind::Cx
+            ]
+        );
+        assert_eq!(fns[0].span.line, 4);
+        assert!(fns[0]
+            .method_names()
+            .iter()
+            .any(|(m, _)| m == "into_any_element"));
+        assert_eq!(fns[1].name, "nested");
+    }
+
+    #[test]
+    fn syntax_errors_carry_line_and_column() {
+        let src = "#[hot_ui]\nfn f() -> E {\n    div().gap_2(\n}\n";
+        let err = lower_file(Path::new("b.rs"), src).unwrap_err();
+        assert!(err.line >= 3, "{err:?}");
+        assert!(err.message.starts_with("syntax error"), "{err:?}");
+    }
+
+    #[test]
+    fn unsupported_constructs_fail_only_their_function() {
+        let src = "#[hot_ui] fn a() { async {}; }\n#[hot_ui] fn b() -> i64 { 1 }\n";
+        let (fns, errors) = lower_file(Path::new("c.rs"), src).unwrap();
+        assert_eq!(fns.len(), 1);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("async"), "{errors:?}");
+    }
+}

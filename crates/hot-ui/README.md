@@ -1,0 +1,163 @@
+# `hot-ui`
+
+**Zero-GPUI-dependency, dual-mode Rust UI interpreter for GPUI applications.**
+
+Edit a `#[hot_ui]` view function in your Rust editor, hit Save, and watch your live GPUI window repaint in `< 5 ms` — without recompiling, without losing text-input focus, and without dropping ephemeral local UI state.
+
+In production builds (when `dev` is off), `#[hot_ui]` compiles away completely to the untouched native Rust function.
+
+## Why "Bring Your Own GPUI"?
+
+GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-fast`, `gpui-kit`). `hot-ui` and `hot-ui-macros` depend on **zero** GPUI crates. Instead, your application crate calls `hot_ui::bind_gpui!(gpui);` once to generate a local backend bound directly to your exact GPUI version.
+
+## Features
+
+- **Dual-mode `#[hot_ui]`:** Native compiled code when `not(feature = "dev")` (and while `generation == 0`); AST-interpreted on disk edits under `feature = "dev"`, with a `#[cold]` shadow function keeping `rust-analyzer` autocomplete, hover types, and `rustc` checks 100% active.
+- **Stateful child preservation (`HotSlots`):** Pass live `Input`, `Editor`, or child `Entity<V>` views through named slots (`slots.take("url_input")` / `slots.try_take("url_input")`) so typed text and focus survive layout reloads.
+- **Zero-compile local state (`window.use_keyed_state`):** Store ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier — live counts survive hot reloads, and brand-new `use_keyed_state` variables work without recompiling.
+- **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid frame stays rendered while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions.
+- **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
+- **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
+
+## Quickstart
+
+### 1. Add `hot-ui` to `Cargo.toml`
+
+```toml
+[dependencies]
+hot-ui = { version = "0.1.0", default-features = false }
+
+[features]
+hot-ui = ["hot-ui/dev"]
+```
+
+### 2. Bind your GPUI crate once
+
+For plain `gpui`:
+
+```rust
+// src/hot_bridge.rs
+pub type UiCallback<A> = hot_ui::HotCallback<A, gpui::Window, gpui::App>;
+pub type UiSlots = hot_ui::HotSlots<gpui::AnyElement>;
+
+#[cfg(feature = "hot-ui")]
+hot_ui::bind_gpui!(gpui);
+```
+
+For `gpui-kit` (adding `TestSupportExt`, `ScrollableElement`, `Button`, `Icon`, `h_flex`, `v_flex`):
+
+```rust
+// src/hot_bridge.rs
+pub type UiCallback<A> = hot_ui::HotCallback<A, gpui_kit::Window, gpui_kit::App>;
+pub type UiSlots = hot_ui::HotSlots<gpui_kit::AnyElement>;
+
+#[cfg(feature = "hot-ui")]
+hot_ui::bind_gpui!(gpui_kit);
+#[cfg(feature = "hot-ui")]
+hot_ui::bind_gpui_kit!(gpui_kit);
+```
+
+Start the background watcher during app initialization:
+
+```rust
+#[cfg(feature = "hot-ui")]
+pub fn init(cx: &mut gpui::App) {
+    let cfg = hot_ui::WatchConfig::for_crate(env!("CARGO_MANIFEST_DIR"));
+    start_hot_ui_watcher(cx, cfg, |_evt, _cx| {});
+}
+```
+
+### 3. Write a `#[hot_ui]` view
+
+```rust
+use hot_ui::{HotAction, HotValue};
+
+#[derive(Clone, Debug, HotValue)]
+pub struct CardProps {
+    pub title: String,
+    pub subtitle: Option<String>,
+}
+
+#[derive(Clone, Debug, HotAction)]
+pub enum CardAction {
+    Submit,
+    Clear,
+}
+
+#[hot_ui::hot_ui]
+pub fn render_card(
+    props: &CardProps,
+    slots: &mut UiSlots,
+    on_action: UiCallback<CardAction>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let clicks = window.use_keyed_state("card-clicks", cx, |_, _| 0_i64);
+    let count = *clicks.read(cx);
+    let clicks_cb = clicks.clone();
+    let submit_cb = on_action.clone();
+
+    v_flex()
+        .id("my-card")
+        .p_4()
+        .gap_2()
+        .child(format!("{} ({count})", props.title))
+        .when_some(slots.try_take("prompt"), |el, input| el.child(input))
+        .child(
+            div()
+                .id("inc-btn")
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    clicks_cb.update(cx, |n, cx| {
+                        *n += 1;
+                        cx.notify();
+                    });
+                    submit_cb.emit(CardAction::Submit, window, cx);
+                })
+                .child("Submit"),
+        )
+        .into_any_element()
+}
+```
+
+Construct `UiCallback` from a weak entity handle (`cx.weak_entity()`) inside `Render::render`:
+
+```rust
+let view = cx.weak_entity();
+let on_action = UiCallback::new(move |action, window, cx| {
+    let _ = view.update(cx, |this, cx| this.handle_card_action(action, window, cx));
+});
+let mut slots = UiSlots::new().with("prompt", Input::new(&self.input).into_any_element());
+render_card(&props, &mut slots, on_action, window, cx)
+```
+
+### 4. Custom widgets with `#[derive(HotWidget)]`
+
+```rust
+#[derive(Clone, Default, hot_ui::HotWidget)]
+#[hot_widget(default)]
+pub struct StatusPill {
+    pub label: String,
+    pub active: bool,
+}
+```
+
+Register it inside `register_host_setup(|table| register_widget::<StatusPill>(table))`, then call `StatusPill::new("Ready").active()` inside any `#[hot_ui]` view.
+
+## Supported Rust Subset in Interpreted Mode
+
+- `let` / `let mut`, tuple & struct destructuring, `*n += 1`, `*open = !*open`
+- `if` / `else if` / `else`, `if let`, `match` (guards, OR-patterns `A | B`, struct/tuple/unit variants, `Some`/`None`, ranges, `_`)
+- `for`, `while`, `loop`, `break`, `continue`, `return`, `?` on `Option`
+- Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.collect::<Vec<_>>()`)
+- Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
+- Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
+- Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
+
+## What Not to Annotate
+
+Keep `#[hot_ui]` on declarative panels, cards, headers, sidebars, modals, and screens. Do **not** annotate 60–120 FPS imperative `Element::paint` loops, canvas geometry painters, or text/glyph run layouters — pass those through `HotSlots` instead.
+
+## License
+
+Dual-licensed under `MIT OR Apache-2.0`.

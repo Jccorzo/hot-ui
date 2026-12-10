@@ -1,0 +1,25 @@
+[package]
+name = "hot-ui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+description = "Hot-reloadable Rust UI functions for GPUI apps: edit a #[hot_ui] view and see it repaint without recompiling. Bring your own GPUI."
+repository = "https://github.com/OWNER/hot-ui"
+readme = "README.md"
+keywords = ["gpui", "ui", "hot-reload", "interpreter"]
+categories = ["gui", "development-tools"]
+publish = false
+
+[features]
+default = []
+# The interpreter, the source parser and the file watcher. Without it every #[hot_ui] function is
+# the plain compiled function and this crate is a handful of small traits.
+dev = ["hot-ui-macros/dev", "dep:syn", "dep:proc-macro2", "dep:quote", "dep:notify"]
+
+[dependencies]
+hot-ui-macros = { path = "../hot-ui-macros", version = "0.1.0" }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"], optional = true }
+quote = { version = "1.0.47", optional = true }
+syn = { version = "2.0.119", features = ["full"], optional = true }
+notify = { version = "8.2.2", optional = true }
