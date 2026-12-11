@@ -3429,7 +3429,9 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             }
             PatIr::Path(segs) => {
                 let last = segs.last().map(String::as_str).unwrap_or("");
-                if last == "None" {
+                let is_option_none = last == "None"
+                    && (segs.len() == 1 || segs[segs.len() - 2].as_str() == "Option");
+                if is_option_none {
                     return matches!(val, RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)));
                 }
                 if let Some(HotVal::Enum {
@@ -3726,7 +3728,10 @@ fn pat_matches_ref<B: UiBackend>(pat: &PatIr, val: &RtVal<B>) -> bool {
         PatIr::TupleStruct { path, .. } if path.last().map(String::as_str) == Some("Some") => {
             matches!(val, RtVal::Opt(Some(_)) | RtVal::Data(HotVal::Opt(Some(_))))
         }
-        PatIr::Path(segs) if segs.last().map(String::as_str) == Some("None") => {
+        PatIr::Path(segs)
+            if segs.last().map(String::as_str) == Some("None")
+                && (segs.len() == 1 || segs[segs.len() - 2].as_str() == "Option") =>
+        {
             matches!(val, RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)))
         }
         _ => false,
