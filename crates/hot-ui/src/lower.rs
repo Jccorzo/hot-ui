@@ -18,6 +18,13 @@ pub fn lower_file(
     path: &Path,
     source: &str,
 ) -> Result<(Vec<HotFnIr>, Vec<HotDiagnostic>), HotDiagnostic> {
+    let bundle = lower_file_bundle(path, source)?;
+    Ok((bundle.fns, bundle.errors))
+}
+
+/// Lowers every `#[hot_ui]` function, best-effort same-file pure helper `fn`, and module-level
+/// `const` item from `source`.
+pub fn lower_file_bundle(path: &Path, source: &str) -> Result<LoweredFile, HotDiagnostic> {
     let file = syn::parse_file(source).map_err(|e| {
         let start = e.span().start();
         HotDiagnostic {
@@ -28,27 +35,70 @@ pub fn lower_file(
             hint: None,
         }
     })?;
-    let mut fns = Vec::new();
-    let mut errors = Vec::new();
-    collect_items(path, &file.items, &mut fns, &mut errors);
-    Ok((fns, errors))
+    let mut bundle = LoweredFile::default();
+    let collect_helpers = items_have_hot_fn(&file.items);
+    collect_items(path, &file.items, collect_helpers, &mut bundle);
+    Ok(bundle)
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if a.path().is_ident("test") {
+            return true;
+        }
+        if !a.path().is_ident("cfg") {
+            return false;
+        }
+        a.parse_args::<syn::Ident>()
+            .map(|id| id == "test")
+            .unwrap_or(false)
+    })
+}
+
+fn items_have_hot_fn(items: &[syn::Item]) -> bool {
+    items.iter().any(|item| match item {
+        syn::Item::Fn(f) => has_hot_attr(&f.attrs),
+        syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => m
+            .content
+            .as_ref()
+            .is_some_and(|(_, inner)| items_have_hot_fn(inner)),
+        _ => false,
+    })
 }
 
 fn collect_items(
     path: &Path,
     items: &[syn::Item],
-    fns: &mut Vec<HotFnIr>,
-    errors: &mut Vec<HotDiagnostic>,
+    collect_helpers: bool,
+    bundle: &mut LoweredFile,
 ) {
+    let lower = Lower { path };
     for item in items {
         match item {
             syn::Item::Fn(f) if has_hot_attr(&f.attrs) => match lower_fn(path, f) {
-                Ok(ir) => fns.push(ir),
-                Err(e) => errors.push(e),
+                Ok(ir) => bundle.fns.push(ir),
+                Err(e) => bundle.errors.push(e),
             },
-            syn::Item::Mod(m) => {
+            syn::Item::Fn(f)
+                if collect_helpers
+                    && !has_cfg_test_attr(&f.attrs)
+                    && f.sig.asyncness.is_none()
+                    && f.sig.unsafety.is_none() =>
+            {
+                // Best-effort lower same-file private/pure helper functions; ignore failures
+                // cleanly since non-hot functions may use host-only Rust constructs.
+                if let Ok(ir) = lower_fn(path, f) {
+                    bundle.helpers.push(ir);
+                }
+            }
+            syn::Item::Const(c) if collect_helpers && !has_cfg_test_attr(&c.attrs) => {
+                if let Ok(expr) = lower.expr(&c.expr) {
+                    bundle.consts.items.insert(c.ident.to_string(), expr);
+                }
+            }
+            syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_items(path, inner, fns, errors);
+                    collect_items(path, inner, collect_helpers, bundle);
                 }
             }
             _ => {}
@@ -266,12 +316,29 @@ impl Lower<'_> {
                     body: self.block(&f.body)?,
                 },
                 syn::Expr::While(w) => {
-                    if let syn::Expr::Let(_) = &*w.cond {
-                        return self.err(e.span(), "`while let` is not supported");
-                    }
-                    ExprKind::While {
-                        cond: Box::new(self.expr(&w.cond)?),
-                        body: self.block(&w.body)?,
+                    if contains_let_expr(&w.cond) {
+                        let mut conds = Vec::new();
+                        self.flatten_cond_chain(&w.cond, &mut conds)?;
+                        let body = self.block(&w.body)?;
+                        ExprKind::Loop(BlockIr {
+                            stmts: Vec::new(),
+                            tail: Some(Box::new(ExprIr {
+                                kind: ExprKind::IfChain {
+                                    conds,
+                                    then: body,
+                                    els: Some(Box::new(ExprIr {
+                                        kind: ExprKind::Break(None),
+                                        span,
+                                    })),
+                                },
+                                span,
+                            })),
+                        })
+                    } else {
+                        ExprKind::While {
+                            cond: Box::new(self.expr(&w.cond)?),
+                            body: self.block(&w.body)?,
+                        }
                     }
                 }
                 syn::Expr::Loop(l) => ExprKind::Loop(self.block(&l.body)?),
@@ -290,7 +357,7 @@ impl Lower<'_> {
                 syn::Expr::Macro(m) => return self.mac(&m.mac),
                 syn::Expr::Let(_) => return self.err(
                     e.span(),
-                    "`let` here is not supported (only `if let pat = expr`, without `&&` chains)",
+                    "`let` here is not supported outside `if` / `while` conditions",
                 ),
                 syn::Expr::Unsafe(_) => return self.err(e.span(), "`unsafe` is not supported"),
                 syn::Expr::Async(_) | syn::Expr::Await(_) => {
@@ -315,11 +382,43 @@ impl Lower<'_> {
                 els,
             });
         }
+        if contains_let_expr(&i.cond) {
+            let mut conds = Vec::new();
+            self.flatten_cond_chain(&i.cond, &mut conds)?;
+            return Ok(ExprKind::IfChain { conds, then, els });
+        }
         Ok(ExprKind::If {
             cond: Box::new(self.expr(&i.cond)?),
             then,
             els,
         })
+    }
+
+    fn flatten_cond_chain(&self, expr: &syn::Expr, out: &mut Vec<CondIr>) -> LResult<()> {
+        match expr {
+            syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+                self.flatten_cond_chain(&b.left, out)?;
+                self.flatten_cond_chain(&b.right, out)?;
+                Ok(())
+            }
+            syn::Expr::Let(l) => {
+                out.push(CondIr::Let {
+                    pat: self.pat(&l.pat)?,
+                    expr: Box::new(self.expr(&l.expr)?),
+                });
+                Ok(())
+            }
+            syn::Expr::Paren(p) if contains_let_expr(&p.expr) => {
+                self.flatten_cond_chain(&p.expr, out)
+            }
+            syn::Expr::Group(g) if contains_let_expr(&g.expr) => {
+                self.flatten_cond_chain(&g.expr, out)
+            }
+            other => {
+                out.push(CondIr::Bool(self.expr(other)?));
+                Ok(())
+            }
+        }
     }
 
     fn block(&self, b: &syn::Block) -> LResult<BlockIr> {
@@ -354,10 +453,19 @@ impl Lower<'_> {
                         out.stmts.push(StmtIr::Expr(lowered));
                     }
                 }
+                syn::Stmt::Item(syn::Item::Const(c)) => out.stmts.push(StmtIr::Let {
+                    pat: PatIr::Ident {
+                        name: c.ident.to_string(),
+                        sub: None,
+                    },
+                    init: Some(self.expr(&c.expr)?),
+                    diverge: None,
+                }),
+                syn::Stmt::Item(syn::Item::Use(_)) => {}
                 syn::Stmt::Item(item) => {
                     return self.err(
                         item.span(),
-                        "items (fn, struct, use, const) inside a hot view are not supported; \
+                        "items (fn, struct, enum, impl) inside a hot view are not supported; \
                          move them out of the #[hot_ui] function",
                     )
                 }
@@ -613,6 +721,18 @@ impl Lower<'_> {
             syn::Lit::Char(c) => LitIr::Char(c.value()),
             _ => return self.err(l.span(), "this literal is not supported"),
         })
+    }
+}
+
+fn contains_let_expr(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Let(_) => true,
+        syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+            contains_let_expr(&b.left) || contains_let_expr(&b.right)
+        }
+        syn::Expr::Paren(p) => contains_let_expr(&p.expr),
+        syn::Expr::Group(g) => contains_let_expr(&g.expr),
+        _ => false,
     }
 }
 

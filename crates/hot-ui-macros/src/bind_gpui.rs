@@ -424,12 +424,16 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "Article" => Role::Article,
                 "Banner" => Role::Banner,
                 "Button" => Role::Button,
+                "Canvas" => Role::Canvas,
                 "CheckBox" => Role::CheckBox,
+                "ColorWell" => Role::ColorWell,
                 "ComboBox" => Role::ComboBox,
                 "Complementary" => Role::Complementary,
+                "DefaultButton" => Role::DefaultButton,
                 "Dialog" => Role::Dialog,
                 "DisclosureTriangle" => Role::DisclosureTriangle,
                 "Document" => Role::Document,
+                "EditableComboBox" => Role::EditableComboBox,
                 "Feed" => Role::Feed,
                 "Footer" => Role::Footer,
                 "Form" => Role::Form,
@@ -449,26 +453,36 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "Menu" => Role::Menu,
                 "MenuBar" => Role::MenuBar,
                 "MenuItem" => Role::MenuItem,
+                "MenuItemCheckBox" => Role::MenuItemCheckBox,
+                "MenuItemRadio" => Role::MenuItemRadio,
+                "MenuListOption" => Role::MenuListOption,
+                "MultilineTextInput" => Role::MultilineTextInput,
                 "Navigation" => Role::Navigation,
                 "Note" => Role::Note,
+                "NumberInput" => Role::NumberInput,
+                "PasswordInput" => Role::PasswordInput,
                 "ProgressIndicator" => Role::ProgressIndicator,
                 "RadioButton" => Role::RadioButton,
                 "Region" => Role::Region,
                 "ScrollBar" => Role::ScrollBar,
                 "Search" => Role::Search,
+                "SearchInput" => Role::SearchInput,
                 "Section" => Role::Section,
-                "Splitter" => Role::Splitter,
                 "Slider" => Role::Slider,
+                "SpinButton" => Role::SpinButton,
+                "Splitter" => Role::Splitter,
                 "Status" => Role::Status,
                 "Switch" => Role::Switch,
                 "Tab" => Role::Tab,
                 "TabList" => Role::TabList,
                 "TabPanel" => Role::TabPanel,
                 "Table" => Role::Table,
+                "Terminal" => Role::Terminal,
                 "TextInput" => Role::TextInput,
                 "Toolbar" => Role::Toolbar,
                 "Tooltip" => Role::Tooltip,
                 "Tree" => Role::Tree,
+                "TreeGrid" => Role::TreeGrid,
                 "TreeItem" => Role::TreeItem,
                 "Window" => Role::Window,
                 _ => return ::std::option::Option::None,
@@ -628,9 +642,53 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "max_h_full" => el.max_h_full(),
                 "inset_0" => el.inset_0(),
                 "top_0" => el.top_0(),
+                "top_0p5" => el.top_0p5(),
+                "top_1" => el.top_1(),
+                "top_1p5" => el.top_1p5(),
+                "top_2" => el.top_2(),
+                "top_2p5" => el.top_2p5(),
+                "top_3" => el.top_3(),
+                "top_3p5" => el.top_3p5(),
+                "top_4" => el.top_4(),
+                "top_5" => el.top_5(),
+                "top_6" => el.top_6(),
+                "top_8" => el.top_8(),
                 "bottom_0" => el.bottom_0(),
+                "bottom_0p5" => el.bottom_0p5(),
+                "bottom_1" => el.bottom_1(),
+                "bottom_1p5" => el.bottom_1p5(),
+                "bottom_2" => el.bottom_2(),
+                "bottom_2p5" => el.bottom_2p5(),
+                "bottom_3" => el.bottom_3(),
+                "bottom_3p5" => el.bottom_3p5(),
+                "bottom_4" => el.bottom_4(),
+                "bottom_5" => el.bottom_5(),
+                "bottom_6" => el.bottom_6(),
+                "bottom_8" => el.bottom_8(),
                 "left_0" => el.left_0(),
+                "left_0p5" => el.left_0p5(),
+                "left_1" => el.left_1(),
+                "left_1p5" => el.left_1p5(),
+                "left_2" => el.left_2(),
+                "left_2p5" => el.left_2p5(),
+                "left_3" => el.left_3(),
+                "left_3p5" => el.left_3p5(),
+                "left_4" => el.left_4(),
+                "left_5" => el.left_5(),
+                "left_6" => el.left_6(),
+                "left_8" => el.left_8(),
                 "right_0" => el.right_0(),
+                "right_0p5" => el.right_0p5(),
+                "right_1" => el.right_1(),
+                "right_1p5" => el.right_1p5(),
+                "right_2" => el.right_2(),
+                "right_2p5" => el.right_2p5(),
+                "right_3" => el.right_3(),
+                "right_3p5" => el.right_3p5(),
+                "right_4" => el.right_4(),
+                "right_5" => el.right_5(),
+                "right_6" => el.right_6(),
+                "right_8" => el.right_8(),
                 "mx_auto" => el.mx_auto(),
                 "my_auto" => el.my_auto(),
                 "m_auto" => el.m_auto(),
@@ -700,6 +758,32 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "gap_10" => el.gap_10(),
                 "gap_12" => el.gap_12(),
 
+                "gap_x_0" => el.gap_x_0(),
+                "gap_x_0p5" => el.gap_x_0p5(),
+                "gap_x_1" => el.gap_x_1(),
+                "gap_x_1p5" => el.gap_x_1p5(),
+                "gap_x_2" => el.gap_x_2(),
+                "gap_x_2p5" => el.gap_x_2p5(),
+                "gap_x_3" => el.gap_x_3(),
+                "gap_x_3p5" => el.gap_x_3p5(),
+                "gap_x_4" => el.gap_x_4(),
+                "gap_x_5" => el.gap_x_5(),
+                "gap_x_6" => el.gap_x_6(),
+                "gap_x_8" => el.gap_x_8(),
+
+                "gap_y_0" => el.gap_y_0(),
+                "gap_y_0p5" => el.gap_y_0p5(),
+                "gap_y_1" => el.gap_y_1(),
+                "gap_y_1p5" => el.gap_y_1p5(),
+                "gap_y_2" => el.gap_y_2(),
+                "gap_y_2p5" => el.gap_y_2p5(),
+                "gap_y_3" => el.gap_y_3(),
+                "gap_y_3p5" => el.gap_y_3p5(),
+                "gap_y_4" => el.gap_y_4(),
+                "gap_y_5" => el.gap_y_5(),
+                "gap_y_6" => el.gap_y_6(),
+                "gap_y_8" => el.gap_y_8(),
+
                 "p_0" => el.p_0(),
                 "p_0p5" => el.p_0p5(),
                 "p_1" => el.p_1(),
@@ -746,8 +830,11 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "pt_1" => el.pt_1(),
                 "pt_1p5" => el.pt_1p5(),
                 "pt_2" => el.pt_2(),
+                "pt_2p5" => el.pt_2p5(),
                 "pt_3" => el.pt_3(),
+                "pt_3p5" => el.pt_3p5(),
                 "pt_4" => el.pt_4(),
+                "pt_5" => el.pt_5(),
                 "pt_6" => el.pt_6(),
                 "pt_8" => el.pt_8(),
 
@@ -756,8 +843,11 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "pb_1" => el.pb_1(),
                 "pb_1p5" => el.pb_1p5(),
                 "pb_2" => el.pb_2(),
+                "pb_2p5" => el.pb_2p5(),
                 "pb_3" => el.pb_3(),
+                "pb_3p5" => el.pb_3p5(),
                 "pb_4" => el.pb_4(),
+                "pb_5" => el.pb_5(),
                 "pb_6" => el.pb_6(),
                 "pb_8" => el.pb_8(),
 
@@ -766,8 +856,11 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "pl_1" => el.pl_1(),
                 "pl_1p5" => el.pl_1p5(),
                 "pl_2" => el.pl_2(),
+                "pl_2p5" => el.pl_2p5(),
                 "pl_3" => el.pl_3(),
+                "pl_3p5" => el.pl_3p5(),
                 "pl_4" => el.pl_4(),
+                "pl_5" => el.pl_5(),
                 "pl_6" => el.pl_6(),
                 "pl_8" => el.pl_8(),
 
@@ -776,8 +869,11 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "pr_1" => el.pr_1(),
                 "pr_1p5" => el.pr_1p5(),
                 "pr_2" => el.pr_2(),
+                "pr_2p5" => el.pr_2p5(),
                 "pr_3" => el.pr_3(),
+                "pr_3p5" => el.pr_3p5(),
                 "pr_4" => el.pr_4(),
+                "pr_5" => el.pr_5(),
                 "pr_6" => el.pr_6(),
                 "pr_8" => el.pr_8(),
 
@@ -786,20 +882,31 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "m_1" => el.m_1(),
                 "m_1p5" => el.m_1p5(),
                 "m_2" => el.m_2(),
+                "m_2p5" => el.m_2p5(),
                 "m_3" => el.m_3(),
                 "m_4" => el.m_4(),
                 "m_6" => el.m_6(),
                 "m_8" => el.m_8(),
                 "mx_0" => el.mx_0(),
+                "mx_0p5" => el.mx_0p5(),
                 "mx_1" => el.mx_1(),
+                "mx_1p5" => el.mx_1p5(),
                 "mx_2" => el.mx_2(),
+                "mx_2p5" => el.mx_2p5(),
                 "mx_3" => el.mx_3(),
                 "mx_4" => el.mx_4(),
+                "mx_6" => el.mx_6(),
+                "mx_8" => el.mx_8(),
                 "my_0" => el.my_0(),
+                "my_0p5" => el.my_0p5(),
                 "my_1" => el.my_1(),
+                "my_1p5" => el.my_1p5(),
                 "my_2" => el.my_2(),
+                "my_2p5" => el.my_2p5(),
                 "my_3" => el.my_3(),
                 "my_4" => el.my_4(),
+                "my_6" => el.my_6(),
+                "my_8" => el.my_8(),
                 "mt_0" => el.mt_0(),
                 "mt_0p5" => el.mt_0p5(),
                 "mt_1" => el.mt_1(),
@@ -844,6 +951,10 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 "border_1" => el.border_1(),
                 "border_2" => el.border_2(),
                 "border_4" => el.border_4(),
+                "border_t_0" => el.border_t(#gpui::px(0.)),
+                "border_b_0" => el.border_b(#gpui::px(0.)),
+                "border_l_0" => el.border_l(#gpui::px(0.)),
+                "border_r_0" => el.border_r(#gpui::px(0.)),
                 "border_t_1" => el.border_t_1(),
                 "border_b_1" => el.border_b_1(),
                 "border_l_1" => el.border_l_1(),
@@ -969,8 +1080,8 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                             }
                         }
                         hot_ui::RtVal::Data(hot_ui::HotVal::List(items)) => {
-                            for it in items {
-                                elems.push(rt_to_any_element(hot_ui::RtVal::Data(it))?);
+                            for it in items.iter() {
+                                elems.push(rt_to_any_element(hot_ui::RtVal::Data(it.clone()))?);
                             }
                         }
                         hot_ui::RtVal::Opt(::std::option::Option::Some(inner)) => {
@@ -994,7 +1105,92 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
             }
         }
 
-        /// Uniform `InteractiveElement` dispatcher (`.occlude`, `.hover`, `.on_mouse_down`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn modifiers_to_hot(m: &#gpui::Modifiers) -> hot_ui::HotVal {
+            hot_ui::HotVal::new_struct(
+                "Modifiers",
+                vec![
+                    (::std::rc::Rc::from("shift"), hot_ui::HotVal::Bool(m.shift)),
+                    (::std::rc::Rc::from("control"), hot_ui::HotVal::Bool(m.control)),
+                    (::std::rc::Rc::from("alt"), hot_ui::HotVal::Bool(m.alt)),
+                    (::std::rc::Rc::from("platform"), hot_ui::HotVal::Bool(m.platform)),
+                    (::std::rc::Rc::from("function"), hot_ui::HotVal::Bool(m.function)),
+                ],
+            )
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn point_to_hot(p: #gpui::Point<#gpui::Pixels>) -> hot_ui::HotVal {
+            hot_ui::HotVal::new_struct(
+                "Point",
+                vec![
+                    (::std::rc::Rc::from("x"), hot_ui::HotVal::opaque(p.x)),
+                    (::std::rc::Rc::from("y"), hot_ui::HotVal::opaque(p.y)),
+                ],
+            )
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn mouse_down_to_hot(ev: &#gpui::MouseDownEvent) -> hot_ui::HotVal {
+            hot_ui::HotVal::new_struct(
+                "MouseDownEvent",
+                vec![
+                    (::std::rc::Rc::from("click_count"), hot_ui::HotVal::Int(ev.click_count as i64)),
+                    (::std::rc::Rc::from("position"), point_to_hot(ev.position)),
+                    (::std::rc::Rc::from("modifiers"), modifiers_to_hot(&ev.modifiers)),
+                    (::std::rc::Rc::from("button"), hot_ui::HotVal::opaque(ev.button)),
+                ],
+            )
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn mouse_up_to_hot(ev: &#gpui::MouseUpEvent) -> hot_ui::HotVal {
+            hot_ui::HotVal::new_struct(
+                "MouseUpEvent",
+                vec![
+                    (::std::rc::Rc::from("click_count"), hot_ui::HotVal::Int(ev.click_count as i64)),
+                    (::std::rc::Rc::from("position"), point_to_hot(ev.position)),
+                    (::std::rc::Rc::from("modifiers"), modifiers_to_hot(&ev.modifiers)),
+                    (::std::rc::Rc::from("button"), hot_ui::HotVal::opaque(ev.button)),
+                ],
+            )
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn key_down_to_hot(ev: &#gpui::KeyDownEvent) -> hot_ui::HotVal {
+            hot_ui::HotVal::new_struct(
+                "KeyDownEvent",
+                vec![
+                    (
+                        ::std::rc::Rc::from("keystroke"),
+                        hot_ui::HotVal::new_struct(
+                            "Keystroke",
+                            vec![
+                                (::std::rc::Rc::from("key"), hot_ui::HotVal::str(ev.keystroke.key.as_str())),
+                                (
+                                    ::std::rc::Rc::from("key_char"),
+                                    match &ev.keystroke.key_char {
+                                        ::std::option::Option::Some(c) => {
+                                            hot_ui::HotVal::some(hot_ui::HotVal::str(c.as_str()))
+                                        }
+                                        ::std::option::Option::None => hot_ui::HotVal::none(),
+                                    },
+                                ),
+                                (
+                                    ::std::rc::Rc::from("modifiers"),
+                                    modifiers_to_hot(&ev.keystroke.modifiers),
+                                ),
+                            ],
+                        ),
+                    ),
+                    (::std::rc::Rc::from("is_held"), hot_ui::HotVal::Bool(ev.is_held)),
+                ],
+            )
+        }
+
+        /// Uniform `InteractiveElement` dispatcher (`.occlude`, `.hover`, `.on_mouse_down`,
+        /// `.on_mouse_up`, `.on_mouse_up_out`, `.capture_any_mouse_down`, `.on_key_down`,
+        /// `.on_scroll`).
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn apply_interactive_method<T: #gpui::InteractiveElement>(
             el: T,
@@ -1051,13 +1247,194 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                     };
                     let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
                     let backend = ctx.backend.clone();
-                    let out = el.on_mouse_down(btn, move |_ev, window, cx| {
+                    let out = el.on_mouse_down(btn, move |ev, window, cx| {
+                        let ev_val = mouse_down_to_hot(ev);
                         let call_args = match cl.arity() {
                             0 => ::std::vec::Vec::new(),
-                            1 => vec![hot_ui::RtVal::Data(hot_ui::HotVal::Unit)],
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
                             2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
                             _ => vec![
-                                hot_ui::RtVal::Data(hot_ui::HotVal::Unit),
+                                hot_ui::RtVal::Data(ev_val),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                }
+                "on_mouse_up" => {
+                    if args.len() != 2 {
+                        return ::std::result::Result::Err(
+                            "`.on_mouse_up(button, |ev, win, cx| ...)` expects 2 arguments"
+                                .to_string(),
+                        );
+                    }
+                    let hot_ui::RtVal::Closure(cl) = args.pop().unwrap() else {
+                        return ::std::result::Result::Err(
+                            "`.on_mouse_up` second argument must be a closure".to_string(),
+                        );
+                    };
+                    let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
+                    let backend = ctx.backend.clone();
+                    let out = el.on_mouse_up(btn, move |ev, window, cx| {
+                        let ev_val = mouse_up_to_hot(ev);
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
+                            2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                            _ => vec![
+                                hot_ui::RtVal::Data(ev_val),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                }
+                "on_mouse_up_out" => {
+                    if args.len() != 2 {
+                        return ::std::result::Result::Err(
+                            "`.on_mouse_up_out(button, |ev, win, cx| ...)` expects 2 arguments"
+                                .to_string(),
+                        );
+                    }
+                    let hot_ui::RtVal::Closure(cl) = args.pop().unwrap() else {
+                        return ::std::result::Result::Err(
+                            "`.on_mouse_up_out` second argument must be a closure".to_string(),
+                        );
+                    };
+                    let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
+                    let backend = ctx.backend.clone();
+                    let out = el.on_mouse_up_out(btn, move |ev, window, cx| {
+                        let ev_val = mouse_up_to_hot(ev);
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
+                            2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                            _ => vec![
+                                hot_ui::RtVal::Data(ev_val),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                }
+                "capture_any_mouse_down" => {
+                    let hot_ui::RtVal::Closure(cl) = args
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            "`.capture_any_mouse_down(|ev, win, cx| ...)` expects a closure"
+                                .to_string()
+                        })?
+                    else {
+                        return ::std::result::Result::Err(
+                            "`.capture_any_mouse_down` expects a closure".to_string(),
+                        );
+                    };
+                    let backend = ctx.backend.clone();
+                    let out = el.capture_any_mouse_down(move |ev, window, cx| {
+                        let ev_val = mouse_down_to_hot(ev);
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
+                            2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                            _ => vec![
+                                hot_ui::RtVal::Data(ev_val),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                }
+                "on_key_down" => {
+                    let hot_ui::RtVal::Closure(cl) = args
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "`.on_key_down(|ev, win, cx| ...)` expects a closure".to_string())?
+                    else {
+                        return ::std::result::Result::Err(
+                            "`.on_key_down` expects a closure".to_string(),
+                        );
+                    };
+                    let backend = ctx.backend.clone();
+                    let out = el.on_key_down(move |ev, window, cx| {
+                        let ev_val = key_down_to_hot(ev);
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
+                            2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                            _ => vec![
+                                hot_ui::RtVal::Data(ev_val),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                }
+                "on_scroll" => {
+                    let hot_ui::RtVal::Closure(cl) = args
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "`.on_scroll(|ev, win, cx| ...)` expects a closure".to_string())?
+                    else {
+                        return ::std::result::Result::Err(
+                            "`.on_scroll` expects a closure".to_string(),
+                        );
+                    };
+                    let backend = ctx.backend.clone();
+                    let out = el.on_scroll(move |ev, window, cx| {
+                        let ev_val = hot_ui::HotVal::new_struct(
+                            "ScrollEvent",
+                            vec![
+                                (::std::rc::Rc::from("position"), point_to_hot(ev.position)),
+                                (::std::rc::Rc::from("modifiers"), modifiers_to_hot(&ev.modifiers)),
+                            ],
+                        );
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(ev_val)],
+                            2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                            _ => vec![
+                                hot_ui::RtVal::Data(ev_val),
                                 hot_ui::RtVal::Window,
                                 hot_ui::RtVal::Cx,
                             ],
@@ -1076,8 +1453,10 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
             }
         }
 
-        /// Uniform `StatefulInteractiveElement` dispatcher (`.role`, `.aria_label`, `.active`,
-        /// `.on_click`, `.overflow_y_scroll`, `.overflow_x_scroll`, `.overflow_scroll`).
+        /// Uniform `StatefulInteractiveElement` dispatcher (`.role`, `.aria_label`,
+        /// `.aria_selected`, `.aria_description`, `.aria_expanded`, `.aria_level`, `.active`,
+        /// `.on_click`, `.on_hover`, `.overflow_y_scroll`, `.overflow_x_scroll`,
+        /// `.overflow_scroll`).
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn apply_stateful_method<T: #gpui::StatefulInteractiveElement>(
             el: T,
@@ -1104,6 +1483,72 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                     ::std::result::Result::Ok(::std::result::Result::Ok(
                         el.aria_label(#gpui::SharedString::from(s.to_string())),
                     ))
+                }
+                "aria_selected" => {
+                    let b = args
+                        .first()
+                        .and_then(hot_ui::RtVal::as_bool)
+                        .ok_or_else(|| "`.aria_selected()` expects a bool".to_string())?;
+                    ::std::result::Result::Ok(::std::result::Result::Ok(el.aria_selected(b)))
+                }
+                "aria_description" => {
+                    let s = args
+                        .first()
+                        .and_then(hot_ui::RtVal::as_str)
+                        .ok_or_else(|| "`.aria_description()` expects a string".to_string())?;
+                    ::std::result::Result::Ok(::std::result::Result::Ok(
+                        el.aria_description(#gpui::SharedString::from(s.to_string())),
+                    ))
+                }
+                "aria_expanded" => {
+                    let b = args
+                        .first()
+                        .and_then(hot_ui::RtVal::as_bool)
+                        .ok_or_else(|| "`.aria_expanded()` expects a bool".to_string())?;
+                    ::std::result::Result::Ok(::std::result::Result::Ok(el.aria_expanded(b)))
+                }
+                "aria_level" => {
+                    let n = args
+                        .first()
+                        .and_then(hot_ui::RtVal::as_hot)
+                        .and_then(hot_ui::HotVal::as_int)
+                        .ok_or_else(|| "`.aria_level()` expects a usize".to_string())?;
+                    ::std::result::Result::Ok(::std::result::Result::Ok(
+                        el.aria_level(n.max(0) as usize),
+                    ))
+                }
+                "on_hover" => {
+                    let hot_ui::RtVal::Closure(cl) = args
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "`.on_hover(|hovered, win, cx| ...)` expects a closure".to_string())?
+                    else {
+                        return ::std::result::Result::Err("`.on_hover` expects a closure".to_string());
+                    };
+                    let backend = ctx.backend.clone();
+                    let out = el.on_hover(move |hovered, window, cx| {
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*hovered))],
+                            2 => vec![
+                                hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*hovered)),
+                                hot_ui::RtVal::Cx,
+                            ],
+                            _ => vec![
+                                hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*hovered)),
+                                hot_ui::RtVal::Window,
+                                hot_ui::RtVal::Cx,
+                            ],
+                        };
+                        let _ = hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        );
+                    });
+                    ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
                 "overflow_y_scroll" => {
                     ::std::result::Result::Ok(::std::result::Result::Ok(el.overflow_y_scroll()))
@@ -1419,6 +1864,78 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 }
             }
 
+            fn cx_method(
+                &self,
+                method: &str,
+                args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
+                if method == "stop_propagation" {
+                    ctx.cx.stop_propagation();
+                    return ::std::result::Result::Ok(::std::option::Option::Some(
+                        hot_ui::RtVal::Data(hot_ui::HotVal::Unit),
+                    ));
+                }
+                if let ::std::option::Option::Some(f) =
+                    self.host.exact_function(&[format!("__cx::{method}")])
+                {
+                    return f(args, ctx).map(::std::option::Option::Some);
+                }
+                ::std::result::Result::Ok(::std::option::Option::None)
+            }
+
+            fn binop(
+                &self,
+                op: hot_ui::ir::BinOp,
+                lhs: &hot_ui::HotVal,
+                rhs: &hot_ui::HotVal,
+            ) -> ::std::result::Result<::std::option::Option<hot_ui::HotVal>, ::std::string::String> {
+                use hot_ui::ir::BinOp;
+                if let (
+                    ::std::option::Option::Some(a),
+                    ::std::option::Option::Some(b),
+                ) = (
+                    lhs.downcast_opaque::<#gpui::Pixels>(),
+                    rhs.downcast_opaque::<#gpui::Pixels>(),
+                ) {
+                    return ::std::result::Result::Ok(::std::option::Option::Some(match op {
+                        BinOp::Add => hot_ui::HotVal::opaque(*a + *b),
+                        BinOp::Sub => hot_ui::HotVal::opaque(*a - *b),
+                        BinOp::Div => hot_ui::HotVal::Float(f64::from(*a / *b)),
+                        BinOp::Eq => hot_ui::HotVal::Bool(*a == *b),
+                        BinOp::Ne => hot_ui::HotVal::Bool(*a != *b),
+                        BinOp::Lt => hot_ui::HotVal::Bool(*a < *b),
+                        BinOp::Le => hot_ui::HotVal::Bool(*a <= *b),
+                        BinOp::Gt => hot_ui::HotVal::Bool(*a > *b),
+                        BinOp::Ge => hot_ui::HotVal::Bool(*a >= *b),
+                        _ => return ::std::result::Result::Ok(::std::option::Option::None),
+                    }));
+                }
+                if let (
+                    ::std::option::Option::Some(a),
+                    ::std::option::Option::Some(f),
+                ) = (lhs.downcast_opaque::<#gpui::Pixels>(), rhs.as_float())
+                {
+                    return ::std::result::Result::Ok(::std::option::Option::Some(match op {
+                        BinOp::Mul => hot_ui::HotVal::opaque(*a * (f as f32)),
+                        BinOp::Div => hot_ui::HotVal::opaque(*a / (f as f32)),
+                        _ => return ::std::result::Result::Ok(::std::option::Option::None),
+                    }));
+                }
+                if let (
+                    ::std::option::Option::Some(f),
+                    ::std::option::Option::Some(b),
+                ) = (lhs.as_float(), rhs.downcast_opaque::<#gpui::Pixels>())
+                {
+                    if op == BinOp::Mul {
+                        return ::std::result::Result::Ok(::std::option::Option::Some(
+                            hot_ui::HotVal::opaque(*b * (f as f32)),
+                        ));
+                    }
+                }
+                ::std::result::Result::Ok(::std::option::Option::None)
+            }
+
             fn value_method(
                 &self,
                 recv: &hot_ui::HotVal,
@@ -1426,6 +1943,28 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                 args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
                 _ctx: &mut hot_ui::Ctx<'_, Self>,
             ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
+                if let ::std::option::Option::Some(p) = recv.downcast_opaque::<#gpui::Pixels>() {
+                    match method {
+                        "as_f32" => {
+                            return ::std::result::Result::Ok(::std::option::Option::Some(
+                                hot_ui::RtVal::Data(hot_ui::HotVal::Float(f64::from(p.as_f32()))),
+                            ));
+                        }
+                        "min" => {
+                            let other = args.first().and_then(to_pixels).unwrap_or(*p);
+                            return ::std::result::Result::Ok(::std::option::Option::Some(
+                                hot_ui::RtVal::Data(hot_ui::HotVal::opaque((*p).min(other))),
+                            ));
+                        }
+                        "max" => {
+                            let other = args.first().and_then(to_pixels).unwrap_or(*p);
+                            return ::std::result::Result::Ok(::std::option::Option::Some(
+                                hot_ui::RtVal::Data(hot_ui::HotVal::opaque((*p).max(other))),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 if let ::std::option::Option::Some(color) = recv.downcast_opaque::<#gpui::Hsla>() {
                     match method {
                         "opacity" => {
@@ -1525,8 +2064,11 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
 
             fn known_methods(&self) -> ::std::vec::Vec<&'static str> {
                 vec![
-                    "id", "test_support", "role", "aria_label", "occlude", "hover", "active",
-                    "on_click", "on_mouse_down", "child", "children", "into_any_element",
+                    "id", "test_support", "role", "aria_label", "aria_selected", "aria_description",
+                    "aria_expanded", "aria_level", "occlude", "hover", "active", "on_click",
+                    "on_hover", "on_mouse_down", "on_mouse_up", "on_mouse_up_out",
+                    "capture_any_mouse_down", "on_key_down", "on_scroll", "stop_propagation",
+                    "theme", "child", "children", "into_any_element",
                     "flex", "v_flex", "h_flex", "flex_1", "flex_none", "flex_col", "flex_row",
                     "flex_wrap", "flex_shrink_0", "items_start", "items_end", "items_center",
                     "items_stretch", "justify_start", "justify_end", "justify_center",
@@ -1534,25 +2076,31 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
                     "w", "h", "size", "min_w", "max_w", "min_h", "max_h", "min_w_0", "min_h_0",
                     "p", "px", "py", "pt", "pb", "pl", "pr", "m", "mx", "my", "mt", "mb", "ml", "mr",
                     "mx_auto", "gap", "gap_0", "gap_1", "gap_1p5", "gap_2", "gap_2p5", "gap_3", "gap_4",
+                    "gap_x_0", "gap_x_1", "gap_x_2", "gap_x_3", "gap_x_4",
+                    "gap_y_0", "gap_y_1", "gap_y_2", "gap_y_3", "gap_y_4",
                     "p_1", "p_2", "p_3", "p_4", "px_1", "px_2", "px_2p5", "px_3", "px_4",
                     "py_1", "py_1p5", "py_2", "py_3", "py_4",
                     "rounded", "rounded_sm", "rounded_md", "rounded_lg", "rounded_full",
-                    "bg", "border_1", "border_2", "border_t_1", "border_b_1", "border_l_1", "border_r_1",
+                    "bg", "border_0", "border_1", "border_2", "border_t_0", "border_b_0",
+                    "border_l_0", "border_r_0", "border_t_1", "border_b_1", "border_l_1", "border_r_1",
                     "border_color", "text_color", "text_size", "text_xs", "text_sm", "text_base",
                     "text_lg", "text_xl", "text_2xl", "font_family", "font_weight",
                     "font_normal", "font_medium", "font_semibold", "font_bold",
                     "truncate", "overflow_hidden", "overflow_y_scroll", "overflow_y_scrollbar",
+                    "overflow_x_scrollbar", "overflow_scrollbar",
                     "cursor_pointer", "opacity", "shadow_sm", "shadow_md", "shadow_lg",
                     "primary", "secondary", "ghost", "danger", "outline", "link",
-                    "xsmall", "small", "medium", "large", "disabled", "loading", "compact",
-                    "label", "icon", "tooltip", "accessibility_label", "accessibility_id",
+                    "xsmall", "small", "medium", "large", "with_size", "disabled", "loading",
+                    "compact", "selected", "checked", "label", "icon", "tooltip", "left", "right",
+                    "accessibility_label", "accessibility_id", "build",
                 ]
             }
 
             fn known_fns(&self) -> ::std::vec::Vec<&'static str> {
                 vec![
                     "div", "v_flex", "h_flex", "px", "rems", "relative",
-                    "SharedString::from", "ElementId::from", "Button::new",
+                    "SharedString::from", "ElementId::from", "Button::new", "Checkbox::new",
+                    "DialogFooter::new", "StatusBar::new", "Alert::info", "Tooltip::new",
                 ]
             }
         }
@@ -1564,20 +2112,91 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
     let gpui = parse_macro_input!(input as Path);
 
     let expanded = quote! {
+        /// Lightweight snapshot of `cx.theme()` fields exposed to interpreted views.
+        #[derive(Clone)]
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub struct HotKitTheme {
+            pub is_dark: bool,
+            pub background: #gpui::Hsla,
+            pub foreground: #gpui::Hsla,
+            pub border: #gpui::Hsla,
+            pub muted: #gpui::Hsla,
+            pub muted_foreground: #gpui::Hsla,
+            pub primary: #gpui::Hsla,
+            pub primary_foreground: #gpui::Hsla,
+            pub secondary: #gpui::Hsla,
+            pub secondary_foreground: #gpui::Hsla,
+            pub accent: #gpui::Hsla,
+            pub accent_foreground: #gpui::Hsla,
+            pub danger: #gpui::Hsla,
+            pub warning: #gpui::Hsla,
+            pub success: #gpui::Hsla,
+            pub info: #gpui::Hsla,
+            pub popover: #gpui::Hsla,
+            pub popover_foreground: #gpui::Hsla,
+            pub ring: #gpui::Hsla,
+            pub link: #gpui::Hsla,
+            pub selection: #gpui::Hsla,
+            pub font_family: #gpui::SharedString,
+            pub mono_font_family: #gpui::SharedString,
+            pub font_size: #gpui::Pixels,
+            pub mono_font_size: #gpui::Pixels,
+        }
+
+        /// Opaque carrier for `Tooltip::new(text)` inside `.tooltip(|window, cx| ...)`.
+        #[derive(Clone)]
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub struct HotTooltip(pub #gpui::SharedString);
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_kit_size(
+            v: &hot_ui::RtVal<GpuiBackend>,
+        ) -> ::std::option::Option<#gpui::component::Size> {
+            let h = v.as_hot()?;
+            if let ::std::option::Option::Some(sz) = h.downcast_opaque::<#gpui::component::Size>() {
+                return ::std::option::Option::Some(*sz);
+            }
+            if let hot_ui::HotVal::Enum { variant, .. } = h {
+                return match &**variant {
+                    "XSmall" => ::std::option::Option::Some(#gpui::component::Size::XSmall),
+                    "Small" => ::std::option::Option::Some(#gpui::component::Size::Small),
+                    "Medium" => ::std::option::Option::Some(#gpui::component::Size::Medium),
+                    "Large" => ::std::option::Option::Some(#gpui::component::Size::Large),
+                    _ => ::std::option::Option::None,
+                };
+            }
+            ::std::option::Option::None
+        }
+
+        /// Deferred scrollbar axis wrapped at [`HotCustomNode::into_any_element`] so
+        /// `StatefulInteractiveElement`, `.test_support()`, and `.tooltip()` chains work cleanly
+        /// both before and after `.overflow_{y,x,}_scrollbar()`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[allow(missing_docs, dead_code)]
+        pub enum HotScrollAxis {
+            Y,
+            X,
+            Both,
+        }
+
         /// `gpui-kit` custom nodes (`ObservedElement<Stateful<Div>>`, `Scrollable<...>`,
-        /// `Button`, `Icon`) plugged into `BuiltNode::Custom`.
+        /// `Button`, `Icon`, `Checkbox`, `DialogFooter`, `StatusBar`, `Alert`) plugged into
+        /// `BuiltNode::Custom`.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub enum KitNode {
             AccessibleStatefulDiv(#gpui::base::ObservedElement<#gpui::Stateful<#gpui::Div>>),
             ScrollableAccessible(
-                #gpui::component::scroll::Scrollable<
-                    #gpui::base::ObservedElement<#gpui::Stateful<#gpui::Div>>,
-                >,
+                #gpui::base::ObservedElement<#gpui::Stateful<#gpui::Div>>,
+                HotScrollAxis,
             ),
-            ScrollableStateful(#gpui::component::scroll::Scrollable<#gpui::Stateful<#gpui::Div>>),
-            ScrollableDiv(#gpui::component::scroll::Scrollable<#gpui::Div>),
+            ScrollableStateful(#gpui::Stateful<#gpui::Div>, HotScrollAxis),
+            ScrollableDiv(#gpui::Div, HotScrollAxis),
             Button(#gpui::component::button::Button),
             Icon(#gpui::component::Icon),
+            Checkbox(#gpui::component::checkbox::Checkbox),
+            DialogFooter(#gpui::component::dialog::DialogFooter),
+            StatusBar(#gpui::component::status_bar::StatusBar),
+            Alert(#gpui::component::alert::Alert),
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
@@ -1592,19 +2211,118 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
             pub fn button_node(btn: #gpui::component::button::Button) -> BuiltNode {
                 BuiltNode::Custom(::std::boxed::Box::new(KitNode::Button(btn)))
             }
+
+            /// Wraps a `gpui_kit::component::checkbox::Checkbox` into a `BuiltNode`.
+            pub fn checkbox_node(cb: #gpui::component::checkbox::Checkbox) -> BuiltNode {
+                BuiltNode::Custom(::std::boxed::Box::new(KitNode::Checkbox(cb)))
+            }
+
+            /// Wraps a `gpui_kit::component::dialog::DialogFooter` into a `BuiltNode`.
+            pub fn dialog_footer_node(f: #gpui::component::dialog::DialogFooter) -> BuiltNode {
+                BuiltNode::Custom(::std::boxed::Box::new(KitNode::DialogFooter(f)))
+            }
+
+            /// Wraps a `gpui_kit::component::status_bar::StatusBar` into a `BuiltNode`.
+            pub fn status_bar_node(bar: #gpui::component::status_bar::StatusBar) -> BuiltNode {
+                BuiltNode::Custom(::std::boxed::Box::new(KitNode::StatusBar(bar)))
+            }
+
+            /// Wraps a `gpui_kit::component::alert::Alert` into a `BuiltNode`.
+            pub fn alert_node(alert: #gpui::component::alert::Alert) -> BuiltNode {
+                BuiltNode::Custom(::std::boxed::Box::new(KitNode::Alert(alert)))
+            }
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        fn apply_tooltip_on_stateful<T: #gpui::StatefulInteractiveElement>(
+            el: T,
+            mut args: ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+            ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+        ) -> ::std::result::Result<T, ::std::string::String> {
+            let arg = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| "`.tooltip(...)` expects a closure or string".to_string())?;
+            match arg {
+                hot_ui::RtVal::Closure(cl) => {
+                    let backend = ctx.backend.clone();
+                    ::std::result::Result::Ok(el.tooltip(move |window, cx| {
+                        let call_args = match cl.arity() {
+                            0 => ::std::vec::Vec::new(),
+                            1 => vec![hot_ui::RtVal::Cx],
+                            _ => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                        };
+                        match hot_ui::dispatch::invoke_event_closure(
+                            &backend,
+                            &cl,
+                            call_args,
+                            ::std::option::Option::Some(window),
+                            cx,
+                        ) {
+                            ::std::result::Result::Ok(val) => {
+                                if let ::std::option::Option::Some(view) =
+                                    val.downcast::<#gpui::AnyView>()
+                                {
+                                    view
+                                } else if let ::std::option::Option::Some(t) =
+                                    val.downcast::<HotTooltip>()
+                                {
+                                    #gpui::component::tooltip::Tooltip::new(t.0).build(window, cx)
+                                } else if let ::std::option::Option::Some(s) = val.as_str() {
+                                    #gpui::component::tooltip::Tooltip::new(
+                                        #gpui::SharedString::from(s.to_string()),
+                                    )
+                                    .build(window, cx)
+                                } else {
+                                    #gpui::component::tooltip::Tooltip::new("").build(window, cx)
+                                }
+                            }
+                            ::std::result::Result::Err(_) => {
+                                #gpui::component::tooltip::Tooltip::new("").build(window, cx)
+                            }
+                        }
+                    }))
+                }
+                other => {
+                    let text = other
+                        .as_str()
+                        .ok_or_else(|| "`.tooltip(...)` expects a closure or string".to_string())?
+                        .to_string();
+                    ::std::result::Result::Ok(el.tooltip(move |window, cx| {
+                        #gpui::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+                    }))
+                }
+            }
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         impl HotCustomNode for KitNode {
             fn into_any_element(self: ::std::boxed::Box<Self>) -> #gpui::AnyElement {
+                use #gpui::component::scroll::ScrollableElement as _;
                 use #gpui::IntoElement as _;
                 match *self {
                     KitNode::AccessibleStatefulDiv(e) => e.into_any_element(),
-                    KitNode::ScrollableAccessible(e) => e.into_any_element(),
-                    KitNode::ScrollableStateful(e) => e.into_any_element(),
-                    KitNode::ScrollableDiv(e) => e.into_any_element(),
+                    KitNode::ScrollableAccessible(e, axis) => match axis {
+                        HotScrollAxis::Y => e.overflow_y_scrollbar().into_any_element(),
+                        HotScrollAxis::X => e.overflow_x_scrollbar().into_any_element(),
+                        HotScrollAxis::Both => e.overflow_scrollbar().into_any_element(),
+                    },
+                    KitNode::ScrollableStateful(e, axis) => match axis {
+                        HotScrollAxis::Y => e.overflow_y_scrollbar().into_any_element(),
+                        HotScrollAxis::X => e.overflow_x_scrollbar().into_any_element(),
+                        HotScrollAxis::Both => e.overflow_scrollbar().into_any_element(),
+                    },
+                    KitNode::ScrollableDiv(e, axis) => match axis {
+                        HotScrollAxis::Y => e.overflow_y_scrollbar().into_any_element(),
+                        HotScrollAxis::X => e.overflow_x_scrollbar().into_any_element(),
+                        HotScrollAxis::Both => e.overflow_scrollbar().into_any_element(),
+                    },
                     KitNode::Button(b) => b.into_any_element(),
                     KitNode::Icon(i) => i.into_any_element(),
+                    KitNode::Checkbox(c) => c.into_any_element(),
+                    KitNode::DialogFooter(f) => f.into_any_element(),
+                    KitNode::StatusBar(s) => s.into_any_element(),
+                    KitNode::Alert(a) => a.into_any_element(),
                 }
             }
 
@@ -1621,9 +2339,9 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                 ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
             ) -> ::std::result::Result<hot_ui::RtVal<GpuiBackend>, ::std::string::String> {
                 use #gpui::component::button::ButtonVariants as _;
-                use #gpui::component::scroll::ScrollableElement as _;
-                use #gpui::component::{Disableable as _, Sizable as _};
-                use #gpui::TestSupportExt as _;
+                use #gpui::component::{Disableable as _, Selectable as _, Sizable as _};
+                use #gpui::{InteractiveElement as _, TestSupportExt as _};
+                use hot_ui::UiBackend as _;
 
                 match *self {
                     KitNode::AccessibleStatefulDiv(el) => {
@@ -1635,24 +2353,32 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                                     )),
                                 ));
                             }
+                            "tooltip" => {
+                                let next = apply_tooltip_on_stateful(el, args, ctx)?;
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::AccessibleStatefulDiv(next),
+                                    )),
+                                ));
+                            }
                             "overflow_y_scrollbar" => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableAccessible(el.overflow_y_scrollbar()),
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::Y),
                                     )),
                                 ));
                             }
                             "overflow_x_scrollbar" => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableAccessible(el.overflow_x_scrollbar()),
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::X),
                                     )),
                                 ));
                             }
                             "overflow_scrollbar" => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableAccessible(el.overflow_scrollbar()),
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::Both),
                                     )),
                                 ));
                             }
@@ -1699,12 +2425,51 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             )),
                         }
                     }
-                    KitNode::ScrollableAccessible(el) => {
+                    KitNode::ScrollableAccessible(el, axis) => {
+                        match method {
+                            "test_support" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el, axis),
+                                    )),
+                                ));
+                            }
+                            "tooltip" => {
+                                let next = apply_tooltip_on_stateful(el, args, ctx)?;
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(next, axis),
+                                    )),
+                                ));
+                            }
+                            "overflow_y_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::Y),
+                                    )),
+                                ));
+                            }
+                            "overflow_x_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::X),
+                                    )),
+                                ));
+                            }
+                            "overflow_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el, HotScrollAxis::Both),
+                                    )),
+                                ));
+                            }
+                            _ => {}
+                        }
                         let el = match apply_styled_method(el, method, &args)? {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableAccessible(el),
+                                        KitNode::ScrollableAccessible(el, axis),
                                     )),
                                 ));
                             }
@@ -1714,16 +2479,26 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableAccessible(el),
+                                        KitNode::ScrollableAccessible(el, axis),
                                     )),
                                 ));
                             }
                             ::std::result::Result::Err(pair) => pair,
                         };
-                        match apply_interactive_method(el, method, args, ctx)? {
+                        let (el, args) = match apply_interactive_method(el, method, args, ctx)? {
+                            ::std::result::Result::Ok(el) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el, axis),
+                                    )),
+                                ));
+                            }
+                            ::std::result::Result::Err(pair) => pair,
+                        };
+                        match apply_stateful_method(el, method, args, ctx)? {
                             ::std::result::Result::Ok(el) => ::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableAccessible(el),
+                                    KitNode::ScrollableAccessible(el, axis),
                                 ))),
                             ),
                             ::std::result::Result::Err(_) => ::std::result::Result::Err(format!(
@@ -1731,12 +2506,51 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             )),
                         }
                     }
-                    KitNode::ScrollableStateful(el) => {
+                    KitNode::ScrollableStateful(el, axis) => {
+                        match method {
+                            "test_support" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableAccessible(el.test_support(), axis),
+                                    )),
+                                ));
+                            }
+                            "tooltip" => {
+                                let next = apply_tooltip_on_stateful(el, args, ctx)?;
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableStateful(next, axis),
+                                    )),
+                                ));
+                            }
+                            "overflow_y_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableStateful(el, HotScrollAxis::Y),
+                                    )),
+                                ));
+                            }
+                            "overflow_x_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableStateful(el, HotScrollAxis::X),
+                                    )),
+                                ));
+                            }
+                            "overflow_scrollbar" => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableStateful(el, HotScrollAxis::Both),
+                                    )),
+                                ));
+                            }
+                            _ => {}
+                        }
                         let el = match apply_styled_method(el, method, &args)? {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableStateful(el),
+                                        KitNode::ScrollableStateful(el, axis),
                                     )),
                                 ));
                             }
@@ -1746,16 +2560,26 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableStateful(el),
+                                        KitNode::ScrollableStateful(el, axis),
                                     )),
                                 ));
                             }
                             ::std::result::Result::Err(pair) => pair,
                         };
-                        match apply_interactive_method(el, method, args, ctx)? {
+                        let (el, args) = match apply_interactive_method(el, method, args, ctx)? {
+                            ::std::result::Result::Ok(el) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    BuiltNode::Custom(::std::boxed::Box::new(
+                                        KitNode::ScrollableStateful(el, axis),
+                                    )),
+                                ));
+                            }
+                            ::std::result::Result::Err(pair) => pair,
+                        };
+                        match apply_stateful_method(el, method, args, ctx)? {
                             ::std::result::Result::Ok(el) => ::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableStateful(el),
+                                    KitNode::ScrollableStateful(el, axis),
                                 ))),
                             ),
                             ::std::result::Result::Err(_) => ::std::result::Result::Err(format!(
@@ -1763,12 +2587,23 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             )),
                         }
                     }
-                    KitNode::ScrollableDiv(el) => {
+                    KitNode::ScrollableDiv(el, axis) => {
+                        if method == "id" {
+                            let id = args
+                                .first()
+                                .and_then(to_element_id)
+                                .ok_or_else(|| "`.id()` expects an ElementId".to_string())?;
+                            return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                BuiltNode::Custom(::std::boxed::Box::new(
+                                    KitNode::ScrollableStateful(el.id(id), axis),
+                                )),
+                            ));
+                        }
                         let el = match apply_styled_method(el, method, &args)? {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableDiv(el),
+                                        KitNode::ScrollableDiv(el, axis),
                                     )),
                                 ));
                             }
@@ -1778,7 +2613,7 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             ::std::result::Result::Ok(el) => {
                                 return ::std::result::Result::Ok(hot_ui::RtVal::Node(
                                     BuiltNode::Custom(::std::boxed::Box::new(
-                                        KitNode::ScrollableDiv(el),
+                                        KitNode::ScrollableDiv(el, axis),
                                     )),
                                 ));
                             }
@@ -1787,7 +2622,7 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                         match apply_interactive_method(el, method, args, ctx)? {
                             ::std::result::Result::Ok(el) => ::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableDiv(el),
+                                    KitNode::ScrollableDiv(el, axis),
                                 ))),
                             ),
                             ::std::result::Result::Err(_) => ::std::result::Result::Err(format!(
@@ -1804,6 +2639,14 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             }
                             ::std::result::Result::Err(b) => b,
                         };
+                        let (btn, mut args) = match apply_parent_method(btn, method, args)? {
+                            ::std::result::Result::Ok(b) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::button_node(b),
+                                ));
+                            }
+                            ::std::result::Result::Err(pair) => pair,
+                        };
                         let next = match method {
                             "primary" => btn.primary(),
                             "secondary" => btn.secondary(),
@@ -1819,7 +2662,18 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             "small" => btn.small(),
                             "medium" => btn.with_size(#gpui::component::Size::Medium),
                             "large" => btn.large(),
+                            "with_size" => {
+                                let sz = args
+                                    .first()
+                                    .and_then(to_kit_size)
+                                    .ok_or_else(|| "`Button::with_size` expects Size".to_string())?;
+                                btn.with_size(sz)
+                            }
                             "compact" => btn.compact(),
+                            "selected" => {
+                                let s = args.first().and_then(hot_ui::RtVal::as_bool).unwrap_or(true);
+                                btn.selected(s)
+                            }
                             "disabled" => {
                                 let d = args.first().and_then(hot_ui::RtVal::as_bool).unwrap_or(true);
                                 btn.disabled(d)
@@ -1899,9 +2753,38 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                                         {
                                             btn.icon(ic.clone())
                                         } else {
-                                            return ::std::result::Result::Err(
-                                                "`Button::icon` expects an Icon".to_string(),
-                                            );
+                                            let backend = ctx.backend.clone();
+                                            let res = backend.host().call_method(
+                                                &h,
+                                                "icon",
+                                                ::std::vec::Vec::new(),
+                                                ctx,
+                                            )?;
+                                            if let ::std::option::Option::Some(
+                                                hot_ui::RtVal::Node(BuiltNode::Custom(custom)),
+                                            ) = res
+                                            {
+                                                let boxed = custom.into_boxed_any();
+                                                if let ::std::result::Result::Ok(kit) =
+                                                    boxed.downcast::<KitNode>()
+                                                {
+                                                    if let KitNode::Icon(ic) = *kit {
+                                                        btn.icon(ic)
+                                                    } else {
+                                                        return ::std::result::Result::Err(
+                                                            "`Button::icon` expects an Icon".to_string(),
+                                                        );
+                                                    }
+                                                } else {
+                                                    return ::std::result::Result::Err(
+                                                        "`Button::icon` expects an Icon".to_string(),
+                                                    );
+                                                }
+                                            } else {
+                                                return ::std::result::Result::Err(
+                                                    "`Button::icon` expects an Icon".to_string(),
+                                                );
+                                            }
                                         }
                                     }
                                     _ => {
@@ -1964,6 +2847,13 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             "small" => ic.small(),
                             "medium" => ic.with_size(#gpui::component::Size::Medium),
                             "large" => ic.large(),
+                            "with_size" => {
+                                let sz = args
+                                    .first()
+                                    .and_then(to_kit_size)
+                                    .ok_or_else(|| "`Icon::with_size` expects Size".to_string())?;
+                                ic.with_size(sz)
+                            }
                             _ => {
                                 return ::std::result::Result::Err(format!(
                                     "unknown method `.{method}()` on Icon"
@@ -1972,20 +2862,175 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                         };
                         ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::icon_node(next)))
                     }
+                    KitNode::Checkbox(cb) => {
+                        let cb = match apply_styled_method(cb, method, &args)? {
+                            ::std::result::Result::Ok(c) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::checkbox_node(c),
+                                ));
+                            }
+                            ::std::result::Result::Err(c) => c,
+                        };
+                        let next = match method {
+                            "label" => {
+                                let s = args
+                                    .first()
+                                    .and_then(hot_ui::RtVal::as_str)
+                                    .ok_or_else(|| "`Checkbox::label` expects string".to_string())?;
+                                cb.label(#gpui::SharedString::from(s.to_string()))
+                            }
+                            "checked" => {
+                                let b = args.first().and_then(hot_ui::RtVal::as_bool).unwrap_or(false);
+                                cb.checked(b)
+                            }
+                            "disabled" => {
+                                let b = args.first().and_then(hot_ui::RtVal::as_bool).unwrap_or(true);
+                                cb.disabled(b)
+                            }
+                            "accessibility_label" | "aria_label" => {
+                                let s = args
+                                    .first()
+                                    .and_then(hot_ui::RtVal::as_str)
+                                    .ok_or_else(|| {
+                                        "`Checkbox::accessibility_label` expects string".to_string()
+                                    })?;
+                                cb.accessibility_label(#gpui::SharedString::from(s.to_string()))
+                            }
+                            "on_click" => {
+                                let hot_ui::RtVal::Closure(cl) = args
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| {
+                                        "`Checkbox::on_click` expects a closure".to_string()
+                                    })?
+                                else {
+                                    return ::std::result::Result::Err(
+                                        "`Checkbox::on_click` expects a closure".to_string(),
+                                    );
+                                };
+                                let backend = ctx.backend.clone();
+                                cb.on_click(move |checked, window, cx| {
+                                    let call_args = match cl.arity() {
+                                        0 => ::std::vec::Vec::new(),
+                                        1 => vec![hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*checked))],
+                                        2 => vec![
+                                            hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*checked)),
+                                            hot_ui::RtVal::Cx,
+                                        ],
+                                        _ => vec![
+                                            hot_ui::RtVal::Data(hot_ui::HotVal::Bool(*checked)),
+                                            hot_ui::RtVal::Window,
+                                            hot_ui::RtVal::Cx,
+                                        ],
+                                    };
+                                    let _ = hot_ui::dispatch::invoke_event_closure(
+                                        &backend,
+                                        &cl,
+                                        call_args,
+                                        ::std::option::Option::Some(window),
+                                        cx,
+                                    );
+                                })
+                            }
+                            _ => {
+                                return ::std::result::Result::Err(format!(
+                                    "unknown method `.{method}()` on Checkbox"
+                                ));
+                            }
+                        };
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::checkbox_node(next)))
+                    }
+                    KitNode::DialogFooter(footer) => {
+                        let footer = match apply_styled_method(footer, method, &args)? {
+                            ::std::result::Result::Ok(f) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::dialog_footer_node(f),
+                                ));
+                            }
+                            ::std::result::Result::Err(f) => f,
+                        };
+                        match apply_parent_method(footer, method, args)? {
+                            ::std::result::Result::Ok(f) => ::std::result::Result::Ok(
+                                hot_ui::RtVal::Node(KitNode::dialog_footer_node(f)),
+                            ),
+                            ::std::result::Result::Err(_) => ::std::result::Result::Err(format!(
+                                "unknown method `.{method}()` on DialogFooter"
+                            )),
+                        }
+                    }
+                    KitNode::StatusBar(bar) => {
+                        match method {
+                            "left" => {
+                                let arg = args
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| "`StatusBar::left` expects 1 element".to_string())?;
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::status_bar_node(bar.left(rt_to_any_element(arg)?)),
+                                ));
+                            }
+                            "right" => {
+                                let arg = args
+                                    .into_iter()
+                                    .next()
+                                    .ok_or_else(|| "`StatusBar::right` expects 1 element".to_string())?;
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::status_bar_node(bar.right(rt_to_any_element(arg)?)),
+                                ));
+                            }
+                            _ => {}
+                        }
+                        match apply_styled_method(bar, method, &args)? {
+                            ::std::result::Result::Ok(b) => ::std::result::Result::Ok(
+                                hot_ui::RtVal::Node(KitNode::status_bar_node(b)),
+                            ),
+                            ::std::result::Result::Err(_) => ::std::result::Result::Err(format!(
+                                "unknown method `.{method}()` on StatusBar"
+                            )),
+                        }
+                    }
+                    KitNode::Alert(alert) => {
+                        let alert = match apply_styled_method(alert, method, &args)? {
+                            ::std::result::Result::Ok(a) => {
+                                return ::std::result::Result::Ok(hot_ui::RtVal::Node(
+                                    KitNode::alert_node(a),
+                                ));
+                            }
+                            ::std::result::Result::Err(a) => a,
+                        };
+                        let next = match method {
+                            "title" => {
+                                let s = args
+                                    .first()
+                                    .and_then(hot_ui::RtVal::as_str)
+                                    .ok_or_else(|| "`Alert::title` expects string".to_string())?;
+                                alert.title(#gpui::SharedString::from(s.to_string()))
+                            }
+                            _ => {
+                                return ::std::result::Result::Err(format!(
+                                    "unknown method `.{method}()` on Alert"
+                                ));
+                            }
+                        };
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::alert_node(next)))
+                    }
                 }
             }
         }
 
-        /// Installs `gpui-kit` node transitions (`.test_support()`, `.overflow_y_scrollbar()`)
-        /// and constructors (`Button::new`, `h_flex`, `v_flex`) into `GpuiBackend`. Idempotent.
+        /// Installs `gpui-kit` node transitions (`.test_support()`, `.tooltip()`,
+        /// `.overflow_*_scrollbar()`), `cx.theme()` fallback fields, and constructors
+        /// (`Button::new`, `Checkbox::new`, `DialogFooter::new`, `StatusBar::new`, `Alert::info`,
+        /// `Tooltip::new`, `h_flex`, `v_flex`) into `GpuiBackend`. Idempotent.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn install_gpui_kit_extensions() {
             static ONCE: ::std::sync::Once = ::std::sync::Once::new();
             ONCE.call_once(|| {
                 use #gpui::component::scroll::ScrollableElement as _;
+                use #gpui::component::ActiveTheme as _;
                 use #gpui::TestSupportExt as _;
 
-                register_node_transition(::std::sync::Arc::new(|node, method, args, _ctx| {
+                register_node_transition(::std::sync::Arc::new(|node, method, args, ctx| {
                     match (node, method) {
                         (BuiltNode::StatefulDiv(s), "test_support") => {
                             ::std::result::Result::Ok(::std::result::Result::Ok(
@@ -1994,31 +3039,51 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                                 ))),
                             ))
                         }
+                        (BuiltNode::StatefulDiv(s), "tooltip") => {
+                            let next = apply_tooltip_on_stateful(s, args, ctx)?;
+                            ::std::result::Result::Ok(::std::result::Result::Ok(
+                                hot_ui::RtVal::Node(BuiltNode::StatefulDiv(next)),
+                            ))
+                        }
                         (BuiltNode::StatefulDiv(s), "overflow_y_scrollbar") => {
                             ::std::result::Result::Ok(::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableStateful(s.overflow_y_scrollbar()),
+                                    KitNode::ScrollableStateful(s, HotScrollAxis::Y),
                                 ))),
                             ))
                         }
                         (BuiltNode::StatefulDiv(s), "overflow_x_scrollbar") => {
                             ::std::result::Result::Ok(::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableStateful(s.overflow_x_scrollbar()),
+                                    KitNode::ScrollableStateful(s, HotScrollAxis::X),
                                 ))),
                             ))
                         }
                         (BuiltNode::StatefulDiv(s), "overflow_scrollbar") => {
                             ::std::result::Result::Ok(::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableStateful(s.overflow_scrollbar()),
+                                    KitNode::ScrollableStateful(s, HotScrollAxis::Both),
                                 ))),
                             ))
                         }
                         (BuiltNode::Div(d), "overflow_y_scrollbar") => {
                             ::std::result::Result::Ok(::std::result::Result::Ok(
                                 hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
-                                    KitNode::ScrollableDiv(d.overflow_y_scrollbar()),
+                                    KitNode::ScrollableDiv(d, HotScrollAxis::Y),
+                                ))),
+                            ))
+                        }
+                        (BuiltNode::Div(d), "overflow_x_scrollbar") => {
+                            ::std::result::Result::Ok(::std::result::Result::Ok(
+                                hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
+                                    KitNode::ScrollableDiv(d, HotScrollAxis::X),
+                                ))),
+                            ))
+                        }
+                        (BuiltNode::Div(d), "overflow_scrollbar") => {
+                            ::std::result::Result::Ok(::std::result::Result::Ok(
+                                hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
+                                    KitNode::ScrollableDiv(d, HotScrollAxis::Both),
                                 ))),
                             ))
                         }
@@ -2029,6 +3094,110 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                 }));
 
                 register_host_setup(|table| {
+                    // `cx.theme()` fallback snapshot + fields + `.is_dark()`
+                    table.register_fn("__cx::theme", |_args, ctx| {
+                        let t = ctx.cx.theme();
+                        ::std::result::Result::Ok(hot_ui::RtVal::Data(hot_ui::HotVal::opaque(
+                            HotKitTheme {
+                                is_dark: t.is_dark(),
+                                background: t.background,
+                                foreground: t.foreground,
+                                border: t.border,
+                                muted: t.muted,
+                                muted_foreground: t.muted_foreground,
+                                primary: t.primary,
+                                primary_foreground: t.primary_foreground,
+                                secondary: t.secondary,
+                                secondary_foreground: t.secondary_foreground,
+                                accent: t.accent,
+                                accent_foreground: t.accent_foreground,
+                                danger: t.danger,
+                                warning: t.warning,
+                                success: t.success,
+                                info: t.info,
+                                popover: t.popover,
+                                popover_foreground: t.popover_foreground,
+                                ring: t.ring,
+                                link: t.link,
+                                selection: t.selection,
+                                font_family: t.font_family.clone(),
+                                mono_font_family: t.mono_font_family.clone(),
+                                font_size: t.font_size,
+                                mono_font_size: t.mono_font_size,
+                            },
+                        )))
+                    });
+                    table.register_fields::<HotKitTheme>(|t, field| {
+                        ::std::option::Option::Some(match field {
+                            "background" => hot_ui::HotVal::opaque(t.background),
+                            "foreground" => hot_ui::HotVal::opaque(t.foreground),
+                            "border" => hot_ui::HotVal::opaque(t.border),
+                            "muted" => hot_ui::HotVal::opaque(t.muted),
+                            "muted_foreground" => hot_ui::HotVal::opaque(t.muted_foreground),
+                            "primary" => hot_ui::HotVal::opaque(t.primary),
+                            "primary_foreground" => hot_ui::HotVal::opaque(t.primary_foreground),
+                            "secondary" => hot_ui::HotVal::opaque(t.secondary),
+                            "secondary_foreground" => hot_ui::HotVal::opaque(t.secondary_foreground),
+                            "accent" => hot_ui::HotVal::opaque(t.accent),
+                            "accent_foreground" => hot_ui::HotVal::opaque(t.accent_foreground),
+                            "danger" => hot_ui::HotVal::opaque(t.danger),
+                            "warning" => hot_ui::HotVal::opaque(t.warning),
+                            "success" => hot_ui::HotVal::opaque(t.success),
+                            "info" => hot_ui::HotVal::opaque(t.info),
+                            "popover" => hot_ui::HotVal::opaque(t.popover),
+                            "popover_foreground" => hot_ui::HotVal::opaque(t.popover_foreground),
+                            "ring" => hot_ui::HotVal::opaque(t.ring),
+                            "link" => hot_ui::HotVal::opaque(t.link),
+                            "selection" => hot_ui::HotVal::opaque(t.selection),
+                            "font_family" => hot_ui::HotVal::str(t.font_family.as_ref()),
+                            "mono_font_family" => hot_ui::HotVal::str(t.mono_font_family.as_ref()),
+                            "font_size" => hot_ui::HotVal::opaque(t.font_size),
+                            "mono_font_size" => hot_ui::HotVal::opaque(t.mono_font_size),
+                            _ => return ::std::option::Option::None,
+                        })
+                    });
+                    table.register_methods("HotKitTheme", &["is_dark"], |recv, method, _args, _ctx| {
+                        let ::std::option::Option::Some(t) = recv.downcast_opaque::<HotKitTheme>()
+                        else {
+                            return ::std::result::Result::Ok(::std::option::Option::None);
+                        };
+                        match method {
+                            "is_dark" => ::std::result::Result::Ok(::std::option::Option::Some(
+                                hot_ui::RtVal::Data(hot_ui::HotVal::Bool(t.is_dark)),
+                            )),
+                            _ => ::std::result::Result::Ok(::std::option::Option::None),
+                        }
+                    });
+
+                    // `Tooltip::new(str)` + `.build(window, cx)`
+                    table.register_fn("Tooltip::new", |args, _ctx| {
+                        let s = args
+                            .first()
+                            .and_then(hot_ui::RtVal::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        ::std::result::Result::Ok(hot_ui::RtVal::Data(hot_ui::HotVal::opaque(
+                            HotTooltip(#gpui::SharedString::from(s)),
+                        )))
+                    });
+                    table.register_methods("HotTooltip", &["build"], |recv, method, _args, ctx| {
+                        let ::std::option::Option::Some(t) = recv.downcast_opaque::<HotTooltip>()
+                        else {
+                            return ::std::result::Result::Ok(::std::option::Option::None);
+                        };
+                        if method == "build" {
+                            let window = ctx.window.as_deref_mut().ok_or_else(|| {
+                                "`Tooltip::build(window, cx)` requires `&mut Window`".to_string()
+                            })?;
+                            let view = #gpui::component::tooltip::Tooltip::new(t.0.clone())
+                                .build(window, ctx.cx);
+                            return ::std::result::Result::Ok(::std::option::Option::Some(
+                                hot_ui::RtVal::Data(hot_ui::HotVal::opaque(view)),
+                            ));
+                        }
+                        ::std::result::Result::Ok(::std::option::Option::None)
+                    });
+
                     table.register_fn("Button::new", |args, _ctx| {
                         let id = args
                             .first()
@@ -2036,6 +3205,41 @@ pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
                             .ok_or_else(|| "`Button::new(id)` expects an ElementId".to_string())?;
                         ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::button_node(
                             #gpui::component::button::Button::new(id),
+                        )))
+                    });
+                    table.register_fn("Checkbox::new", |args, _ctx| {
+                        let id = args
+                            .first()
+                            .and_then(to_element_id)
+                            .ok_or_else(|| "`Checkbox::new(id)` expects an ElementId".to_string())?;
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::checkbox_node(
+                            #gpui::component::checkbox::Checkbox::new(id),
+                        )))
+                    });
+                    table.register_fn("DialogFooter::new", |_args, _ctx| {
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::dialog_footer_node(
+                            #gpui::component::dialog::DialogFooter::new(),
+                        )))
+                    });
+                    table.register_fn("StatusBar::new", |_args, _ctx| {
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::status_bar_node(
+                            #gpui::component::status_bar::StatusBar::new(),
+                        )))
+                    });
+                    table.register_fn("Alert::info", |args, _ctx| {
+                        let id = args
+                            .first()
+                            .and_then(to_element_id)
+                            .ok_or_else(|| "`Alert::info(id, message)` expects ElementId".to_string())?;
+                        let msg = args
+                            .get(1)
+                            .and_then(hot_ui::RtVal::as_str)
+                            .ok_or_else(|| "`Alert::info(id, message)` expects string".to_string())?;
+                        ::std::result::Result::Ok(hot_ui::RtVal::Node(KitNode::alert_node(
+                            #gpui::component::alert::Alert::info(
+                                id,
+                                #gpui::SharedString::from(msg.to_string()),
+                            ),
                         )))
                     });
                     table.register_fn("h_flex", |_args, _ctx| {

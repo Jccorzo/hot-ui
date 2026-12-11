@@ -80,7 +80,7 @@ pub(crate) fn field_to_hot_expr(expr: TokenStream2, ty: &Type) -> TokenStream2 {
     if let Some(inner) = unwrap_single_generic(ty, "Vec") {
         let inner_conv = field_to_hot_expr(quote!(__item), inner);
         return quote! {
-            hot_ui::HotVal::List(
+            hot_ui::HotVal::list(
                 (#expr).iter().map(|__item| #inner_conv).collect()
             )
         };
@@ -171,10 +171,10 @@ fn struct_to_hot(name_str: &str, fields: &Fields) -> TokenStream2 {
                 quote! { (::std::rc::Rc::from(#key), #conv) }
             });
             quote! {
-                hot_ui::HotVal::Struct {
-                    name: ::std::rc::Rc::from(#name_str),
-                    fields: vec![ #(#entries),* ],
-                }
+                hot_ui::HotVal::new_struct(
+                    #name_str,
+                    vec![ #(#entries),* ],
+                )
             }
         }
         Fields::Unnamed(unnamed) => {
@@ -185,17 +185,17 @@ fn struct_to_hot(name_str: &str, fields: &Fields) -> TokenStream2 {
                 quote! { (::std::rc::Rc::from(#key), #conv) }
             });
             quote! {
-                hot_ui::HotVal::Struct {
-                    name: ::std::rc::Rc::from(#name_str),
-                    fields: vec![ #(#entries),* ],
-                }
+                hot_ui::HotVal::new_struct(
+                    #name_str,
+                    vec![ #(#entries),* ],
+                )
             }
         }
         Fields::Unit => quote! {
-            hot_ui::HotVal::Struct {
-                name: ::std::rc::Rc::from(#name_str),
-                fields: ::std::vec::Vec::new(),
-            }
+            hot_ui::HotVal::new_struct(
+                #name_str,
+                ::std::vec::Vec::new(),
+            )
         },
     }
 }
@@ -216,7 +216,7 @@ fn struct_from_hot(ident: &syn::Ident, _name_str: &str, fields: &Fields) -> Toke
             });
             quote! {
                 match __v {
-                    hot_ui::HotVal::Struct { .. } => ::std::option::Option::Some(#ident { #(#inits),* }),
+                    hot_ui::HotVal::Struct(_) => ::std::option::Option::Some(#ident { #(#inits),* }),
                     _ => ::std::option::Option::None,
                 }
             }
@@ -234,14 +234,14 @@ fn struct_from_hot(ident: &syn::Ident, _name_str: &str, fields: &Fields) -> Toke
             });
             quote! {
                 match __v {
-                    hot_ui::HotVal::Struct { .. } => ::std::option::Option::Some(#ident( #(#inits),* )),
+                    hot_ui::HotVal::Struct(_) => ::std::option::Option::Some(#ident( #(#inits),* )),
                     _ => ::std::option::Option::None,
                 }
             }
         }
         Fields::Unit => quote! {
             match __v {
-                hot_ui::HotVal::Struct { .. } => ::std::option::Option::Some(#ident),
+                hot_ui::HotVal::Struct(_) => ::std::option::Option::Some(#ident),
                 _ => ::std::option::Option::None,
             }
         },

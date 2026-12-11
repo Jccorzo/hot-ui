@@ -45,9 +45,20 @@ impl<E> HotSlots<E> {
         self
     }
 
+    /// The slots with `el` added under `"{prefix}_{index}"` (builder form).
+    pub fn with_indexed(mut self, prefix: &str, index: usize, el: E) -> Self {
+        self.insert_indexed(prefix, index, el);
+        self
+    }
+
     /// Adds `el` under `name`, replacing an element of that name.
     pub fn insert(&mut self, name: impl Into<String>, el: E) {
         self.items.insert(name.into(), el);
+    }
+
+    /// Adds `el` under `"{prefix}_{index}"`, replacing an element of that name.
+    pub fn insert_indexed(&mut self, prefix: &str, index: usize, el: E) {
+        self.insert(format!("{prefix}_{index}"), el);
     }
 
     /// Takes the element named `name`, if it is there (and not taken yet).
@@ -57,6 +68,12 @@ impl<E> HotSlots<E> {
             self.taken.push(name.to_string());
         }
         el
+    }
+
+    /// Takes the element stored under `"{prefix}_{index}"`, if present.
+    pub fn try_take_indexed(&mut self, prefix: &str, index: usize) -> Option<E> {
+        let key = format!("{prefix}_{index}");
+        self.try_take(&key)
     }
 
     /// Takes the element named `name`.
@@ -70,6 +87,16 @@ impl<E> HotSlots<E> {
             Some(el) => el,
             None => panic!("{}", self.missing_message(name)),
         }
+    }
+
+    /// Takes the element stored under `"{prefix}_{index}"`.
+    ///
+    /// # Panics
+    ///
+    /// When there is no such element or it was already taken.
+    pub fn take_indexed(&mut self, prefix: &str, index: usize) -> E {
+        let key = format!("{prefix}_{index}");
+        self.take(&key)
     }
 
     /// Whether an element named `name` is there.
@@ -120,6 +147,18 @@ mod tests {
         assert!(slots.missing_message("a").contains("already taken"));
         assert!(slots.missing_message("zz").contains("passed: b"));
         assert_eq!(slots.take("b"), 2);
+        assert!(slots.is_empty());
+    }
+
+    #[test]
+    fn indexed_slots_round_trip() {
+        let mut slots = HotSlots::new()
+            .with_indexed("editor", 0, "e0")
+            .with_indexed("editor", 1, "e1");
+        assert_eq!(slots.try_take_indexed("editor", 2), None);
+        assert_eq!(slots.try_take_indexed("editor", 0), Some("e0"));
+        assert_eq!(slots.try_take_indexed("editor", 0), None);
+        assert_eq!(slots.take_indexed("editor", 1), "e1");
         assert!(slots.is_empty());
     }
 }

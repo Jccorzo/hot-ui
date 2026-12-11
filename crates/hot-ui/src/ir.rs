@@ -2,7 +2,7 @@
 //! `Send` data with line and column spans (so a watcher thread can parse and the UI thread can
 //! run it).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,6 +15,39 @@ pub struct Span {
     pub col: u32,
 }
 
+/// Per-file module-level `const` initializers lowered alongside `#[hot_ui]` functions.
+#[derive(Clone, Debug, Default)]
+pub struct HotFileConsts {
+    /// Constant identifier -> lowered initializer expression.
+    pub items: HashMap<String, ExprIr>,
+}
+
+/// Everything lowered from a single `.rs` source file.
+#[derive(Clone, Debug, Default)]
+pub struct LoweredFile {
+    /// Every `#[hot_ui]` function in the file.
+    pub fns: Vec<HotFnIr>,
+    /// Best-effort lowered same-file pure helper functions.
+    pub helpers: Vec<HotFnIr>,
+    /// Best-effort lowered module-level `const` items.
+    pub consts: HotFileConsts,
+    /// Lowering diagnostics collected for `#[hot_ui]` functions in this file.
+    pub errors: Vec<crate::registry::HotDiagnostic>,
+}
+
+/// One condition inside an `if` / `while` `let`-chain (`if cond && let pat = expr && cond2`).
+#[derive(Clone, Debug)]
+pub enum CondIr {
+    /// A boolean condition (`expr`).
+    Bool(ExprIr),
+    /// A pattern binding (`let pat = expr`).
+    Let {
+        /// The pattern.
+        pat: PatIr,
+        /// The scrutinee expression.
+        expr: Box<ExprIr>,
+    },
+}
 /// One `#[hot_ui]` function.
 #[derive(Clone, Debug)]
 pub struct HotFnIr {
@@ -328,6 +361,15 @@ pub enum ExprKind {
         /// The `else` branch.
         els: Option<Box<ExprIr>>,
     },
+    /// Rust 2024 `let`-chain: `if cond1 && let pat = expr && cond2 { then } else { els }`.
+    IfChain {
+        /// Ordered conditions evaluated left-to-right with short-circuiting.
+        conds: Vec<CondIr>,
+        /// The branch taken when all conditions hold.
+        then: BlockIr,
+        /// The `else` branch.
+        els: Option<Box<ExprIr>>,
+    },
     /// `match expr { arms }`.
     Match {
         /// The value matched.
@@ -626,6 +668,18 @@ fn walk_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
             expr, then, els, ..
         } => {
             walk_expr(expr, f);
+            walk_block(then, f);
+            if let Some(e) = els {
+                walk_expr(e, f);
+            }
+        }
+        ExprKind::IfChain { conds, then, els } => {
+            for c in conds {
+                match c {
+                    CondIr::Bool(e) => walk_expr(e, f),
+                    CondIr::Let { expr, .. } => walk_expr(expr, f),
+                }
+            }
             walk_block(then, f);
             if let Some(e) = els {
                 walk_expr(e, f);

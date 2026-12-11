@@ -8,6 +8,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// Backing payload of [`HotVal::Struct`], shared behind an [`Rc`] so reading a struct or its
+/// fields avoids deep-cloning nested lists and sub-structs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructVal {
+    /// The type's name, without its path.
+    pub name: Rc<str>,
+    /// Fields in declaration order.
+    pub fields: Vec<(Rc<str>, HotVal)>,
+}
+
 /// A value of an interpreted view: plain data, or a host value carried through opaquely.
 ///
 /// Structs and enums keep their type name and field names, so interpreted code can read
@@ -27,19 +37,14 @@ pub enum HotVal {
     Char(char),
     /// `String`, `&str`, `SharedString` and anything else read as text.
     Str(Rc<str>),
-    /// A `Vec`, slice or array.
-    List(Vec<HotVal>),
-    /// A tuple.
-    Tuple(Vec<HotVal>),
+    /// A `Vec`, slice or array (`Rc`-backed for O(1) cloning and copy-on-write mutation).
+    List(Rc<Vec<HotVal>>),
+    /// A tuple (`Rc`-backed for O(1) cloning).
+    Tuple(Rc<[HotVal]>),
     /// An `Option`.
     Opt(Option<Box<HotVal>>),
     /// A struct with named fields (a tuple struct names them `0`, `1`, ...).
-    Struct {
-        /// The type's name, without its path.
-        name: Rc<str>,
-        /// Fields in declaration order.
-        fields: Vec<(Rc<str>, HotVal)>,
-    },
+    Struct(Rc<StructVal>),
     /// An enum value.
     Enum {
         /// The enum's name, without its path (may be empty when only the variant is known).
@@ -70,6 +75,24 @@ impl HotVal {
     /// A string value.
     pub fn str(s: impl AsRef<str>) -> Self {
         HotVal::Str(Rc::from(s.as_ref()))
+    }
+
+    /// An `Rc`-backed list value.
+    pub fn list(items: Vec<HotVal>) -> Self {
+        HotVal::List(Rc::new(items))
+    }
+
+    /// An `Rc`-backed tuple value.
+    pub fn tuple(items: Vec<HotVal>) -> Self {
+        HotVal::Tuple(Rc::from(items.into_boxed_slice()))
+    }
+
+    /// An `Rc`-backed struct value.
+    pub fn new_struct(name: impl Into<Rc<str>>, fields: Vec<(Rc<str>, HotVal)>) -> Self {
+        HotVal::Struct(Rc::new(StructVal {
+            name: name.into(),
+            fields,
+        }))
     }
 
     /// `Some(v)`.
@@ -141,13 +164,13 @@ impl HotVal {
     /// A field of a struct, or a named field of an enum variant.
     pub fn field(&self, name: &str) -> Option<&HotVal> {
         match self {
-            HotVal::Struct { fields, .. }
-            | HotVal::Enum {
+            HotVal::Struct(s) => s.fields.iter().find(|(n, _)| &**n == name).map(|(_, v)| v),
+            HotVal::Enum {
                 fields: EnumFields::Named(fields),
                 ..
             } => fields.iter().find(|(n, _)| &**n == name).map(|(_, v)| v),
-            HotVal::Tuple(items)
-            | HotVal::Enum {
+            HotVal::Tuple(items) => name.parse::<usize>().ok().and_then(|i| items.get(i)),
+            HotVal::Enum {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get(i)),
@@ -155,19 +178,32 @@ impl HotVal {
         }
     }
 
-    /// A mutable field of a struct (or tuple element).
+    /// A mutable field of a struct (or tuple element), using copy-on-write for shared `Rc`s.
     pub fn field_mut(&mut self, name: &str) -> Option<&mut HotVal> {
         match self {
-            HotVal::Struct { fields, .. }
-            | HotVal::Enum {
+            HotVal::Struct(s) => Rc::make_mut(s)
+                .fields
+                .iter_mut()
+                .find(|(n, _)| &**n == name)
+                .map(|(_, v)| v),
+            HotVal::Enum {
                 fields: EnumFields::Named(fields),
                 ..
             } => fields
                 .iter_mut()
                 .find(|(n, _)| &**n == name)
                 .map(|(_, v)| v),
-            HotVal::Tuple(items)
-            | HotVal::Enum {
+            HotVal::Tuple(items) => {
+                let idx = name.parse::<usize>().ok()?;
+                if idx >= items.len() {
+                    return None;
+                }
+                if Rc::get_mut(items).is_none() {
+                    *items = Rc::from(items.to_vec().into_boxed_slice());
+                }
+                Rc::get_mut(items).and_then(|slice| slice.get_mut(idx))
+            }
+            HotVal::Enum {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
@@ -222,19 +258,19 @@ impl fmt::Debug for HotVal {
             HotVal::Float(x) => write!(f, "{x:?}"),
             HotVal::Char(c) => write!(f, "{c:?}"),
             HotVal::Str(s) => write!(f, "{:?}", &**s),
-            HotVal::List(items) => f.debug_list().entries(items).finish(),
+            HotVal::List(items) => f.debug_list().entries(items.iter()).finish(),
             HotVal::Tuple(items) => {
                 let mut t = f.debug_tuple("");
-                for i in items {
+                for i in items.iter() {
                     t.field(i);
                 }
                 t.finish()
             }
             HotVal::Opt(None) => write!(f, "None"),
             HotVal::Opt(Some(v)) => f.debug_tuple("Some").field(v).finish(),
-            HotVal::Struct { name, fields } => {
-                let mut s = f.debug_struct(name);
-                for (n, v) in fields {
+            HotVal::Struct(st) => {
+                let mut s = f.debug_struct(&st.name);
+                for (n, v) in &st.fields {
                     s.field(n, v);
                 }
                 s.finish()
@@ -274,18 +310,10 @@ impl PartialEq for HotVal {
             (Int(a), Float(b)) | (Float(b), Int(a)) => (*a as f64) == *b,
             (Char(a), Char(b)) => a == b,
             (Str(a), Str(b)) => a == b,
-            (List(a), List(b)) | (Tuple(a), Tuple(b)) => a == b,
+            (List(a), List(b)) => Rc::ptr_eq(a, b) || a == b,
+            (Tuple(a), Tuple(b)) => Rc::ptr_eq(a, b) || a == b,
             (Opt(a), Opt(b)) => a == b,
-            (
-                Struct {
-                    name: n1,
-                    fields: f1,
-                },
-                Struct {
-                    name: n2,
-                    fields: f2,
-                },
-            ) => n1 == n2 && f1 == f2,
+            (Struct(s1), Struct(s2)) => Rc::ptr_eq(s1, s2) || s1 == s2,
             (
                 Enum {
                     ty: t1,
@@ -315,7 +343,8 @@ impl PartialOrd for HotVal {
             (Str(a), Str(b)) => a.partial_cmp(b),
             (Char(a), Char(b)) => a.partial_cmp(b),
             (Bool(a), Bool(b)) => a.partial_cmp(b),
-            (List(a), List(b)) | (Tuple(a), Tuple(b)) => a.partial_cmp(b),
+            (List(a), List(b)) => a.partial_cmp(b),
+            (Tuple(a), Tuple(b)) => a.partial_cmp(b),
             (Opt(a), Opt(b)) => a.partial_cmp(b),
             _ => None,
         }
@@ -599,9 +628,41 @@ impl<T: HotValue> HotValue for Option<T> {
     }
 }
 
+impl<T: HotValue, E: HotValue> HotValue for Result<T, E> {
+    fn to_hot(&self) -> HotVal {
+        match self {
+            Ok(v) => HotVal::Enum {
+                ty: Rc::from("Result"),
+                variant: Rc::from("Ok"),
+                fields: EnumFields::Tuple(vec![v.to_hot()]),
+            },
+            Err(e) => HotVal::Enum {
+                ty: Rc::from("Result"),
+                variant: Rc::from("Err"),
+                fields: EnumFields::Tuple(vec![e.to_hot()]),
+            },
+        }
+    }
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::Enum {
+                variant,
+                fields: EnumFields::Tuple(items),
+                ..
+            } if &**variant == "Ok" => Some(Ok(T::from_hot(items.first()?)?)),
+            HotVal::Enum {
+                variant,
+                fields: EnumFields::Tuple(items),
+                ..
+            } if &**variant == "Err" => Some(Err(E::from_hot(items.first()?)?)),
+            _ => None,
+        }
+    }
+}
+
 impl<T: HotValue> HotValue for Vec<T> {
     fn to_hot(&self) -> HotVal {
-        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+        HotVal::list(self.iter().map(HotValue::to_hot).collect())
     }
     fn from_hot(v: &HotVal) -> Option<Self> {
         match v {
@@ -613,13 +674,13 @@ impl<T: HotValue> HotValue for Vec<T> {
 
 impl<T: HotValue> HotValue for [T] {
     fn to_hot(&self) -> HotVal {
-        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+        HotVal::list(self.iter().map(HotValue::to_hot).collect())
     }
 }
 
 impl<T: HotValue, const N: usize> HotValue for [T; N] {
     fn to_hot(&self) -> HotVal {
-        HotVal::List(self.iter().map(HotValue::to_hot).collect())
+        HotVal::list(self.iter().map(HotValue::to_hot).collect())
     }
 }
 
@@ -627,7 +688,7 @@ macro_rules! tuple_value {
     ($($name:ident $idx:tt),+) => {
         impl<$($name: HotValue),+> HotValue for ($($name,)+) {
             fn to_hot(&self) -> HotVal {
-                HotVal::Tuple(vec![$(self.$idx.to_hot()),+])
+                HotVal::tuple(vec![$(self.$idx.to_hot()),+])
             }
             fn from_hot(v: &HotVal) -> Option<Self> {
                 match v {
@@ -813,14 +874,19 @@ mod tests {
 
     #[test]
     fn fields_and_display() {
-        let v = HotVal::Struct {
-            name: "P".into(),
-            fields: vec![
+        let mut v = HotVal::new_struct(
+            "P",
+            vec![
                 ("title".into(), HotVal::str("x")),
                 ("n".into(), HotVal::Int(2)),
             ],
-        };
+        );
+        let shared = v.clone();
         assert_eq!(v.field("title"), Some(&HotVal::str("x")));
+        // Copy-on-write mutation does not affect the shared clone.
+        *v.field_mut("n").unwrap() = HotVal::Int(9);
+        assert_eq!(v.field("n"), Some(&HotVal::Int(9)));
+        assert_eq!(shared.field("n"), Some(&HotVal::Int(2)));
         assert_eq!(HotVal::Float(2.0).display(), "2");
         assert_eq!(HotVal::Float(2.5).display(), "2.5");
         assert_eq!(format!("{:?}", HotVal::some(HotVal::Int(1))), "Some(1)");

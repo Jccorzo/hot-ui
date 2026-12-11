@@ -14,33 +14,40 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod backend;
 pub mod callback;
-pub mod dispatch;
-pub mod ir;
-pub mod registry;
 pub mod slots;
 pub mod value;
 
 #[cfg(feature = "dev")]
+pub mod backend;
+#[cfg(feature = "dev")]
+pub mod dispatch;
+#[cfg(feature = "dev")]
 pub mod eval;
+#[cfg(feature = "dev")]
+pub mod ir;
 #[cfg(feature = "dev")]
 pub mod lower;
 #[cfg(feature = "dev")]
+pub mod registry;
+#[cfg(feature = "dev")]
 pub mod watcher;
 
-pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin};
 pub use callback::{ErasedCallback, HotCallback};
-pub use dispatch::{register_backend_runner, register_pure_runner, run_with_backend, HotArg};
 pub use hot_ui_macros::*;
-pub use registry::{
-    closest_match, latest_diagnostic, levenshtein, resolve_source_path, status, wake_channel,
-    HotDiagnostic, HotFnMeta, HotRegistry, HotStatus, HotWakeEvent, WakeHandler, WakeNext,
-    WakeReceiver, WakeSender,
-};
 pub use slots::HotSlots;
-pub use value::{EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal};
+pub use value::{EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal, StructVal};
 
+#[cfg(feature = "dev")]
+pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin};
+#[cfg(feature = "dev")]
+pub use dispatch::{register_backend_runner, register_pure_runner, run_with_backend, HotArg};
+#[cfg(feature = "dev")]
+pub use registry::{
+    all_diagnostics, closest_match, latest_diagnostic, levenshtein, resolve_source_path, status,
+    wake_channel, HotDiagnostic, HotFnMeta, HotRegistry, HotStatus, HotWakeEvent, WakeHandler,
+    WakeNext, WakeReceiver, WakeSender,
+};
 #[cfg(feature = "dev")]
 pub use watcher::{start_watching, watch_extra_file, WatchConfig};
 

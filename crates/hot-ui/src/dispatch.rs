@@ -8,10 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-#[cfg(feature = "dev")]
-use crate::backend::Ctx;
-use crate::backend::{RtVal, UiBackend};
-#[cfg(feature = "dev")]
+use crate::backend::{Ctx, RtVal, UiBackend};
 use crate::callback::ErasedCallback;
 use crate::ir::HotFnIr;
 use crate::registry::{HotFnMeta, HotRegistry};
@@ -21,7 +18,6 @@ use crate::value::HotVal;
 /// Cached active + optional previous LKG IR pair for one `#[hot_ui]` function.
 #[doc(hidden)]
 #[derive(Clone)]
-#[cfg_attr(not(feature = "dev"), allow(dead_code))]
 pub struct HotFnEntry {
     active: Arc<HotFnIr>,
     prev_lkg: Option<Arc<HotFnIr>>,
@@ -282,7 +278,6 @@ pub fn try_eval_pure_cached<E: 'static>(
 }
 
 /// Executes a `#[hot_ui]` function through `backend` with Last-Known-Good fault recovery.
-#[cfg(feature = "dev")]
 pub fn run_with_backend<B: UiBackend>(
     backend: &B,
     meta: &HotFnMeta,
@@ -293,7 +288,6 @@ pub fn run_with_backend<B: UiBackend>(
     run_with_backend_entry(backend, meta, None, args, window, cx)
 }
 
-#[cfg(feature = "dev")]
 fn run_with_backend_entry<B: UiBackend>(
     backend: &B,
     meta: &HotFnMeta,
@@ -345,9 +339,12 @@ fn run_with_backend_entry<B: UiBackend>(
         window.as_deref_mut(),
         cx,
     ) {
-        Ok(el) => Some(el),
+        Ok(el) => {
+            reg.clear_runtime_error(&ir.file, &ir.name);
+            Some(el)
+        }
         Err(diag) => {
-            reg.record_runtime_error(diag.clone());
+            reg.record_runtime_error_for(&ir.file, &ir.name, diag.clone());
             let slots_after = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
             // If a previous LKG IR exists, try rendering it (safe even if slots were touched,
             // because the interpreter's `slots.take` never panics).
@@ -378,30 +375,6 @@ fn run_with_backend_entry<B: UiBackend>(
     }
 }
 
-#[cfg(not(feature = "dev"))]
-/// No-op fallback when `feature = "dev"` is disabled.
-pub fn run_with_backend<B: UiBackend>(
-    _backend: &B,
-    _meta: &HotFnMeta,
-    _args: Vec<HotArg<'_, B::Element>>,
-    _window: Option<&mut B::Window>,
-    _cx: &mut B::Cx,
-) -> Option<B::Element> {
-    None
-}
-
-#[cfg(not(feature = "dev"))]
-fn run_with_backend_entry<B: UiBackend>(
-    _backend: &B,
-    _meta: &HotFnMeta,
-    _entry: Option<HotFnEntry>,
-    _args: Vec<HotArg<'_, B::Element>>,
-    _window: Option<&mut B::Window>,
-    _cx: &mut B::Cx,
-) -> Option<B::Element> {
-    None
-}
-
 /// Invokes a captured event handler closure (e.g. `.on_click`) from a backend listener.
 pub fn invoke_event_closure<B: UiBackend>(
     backend: &B,
@@ -410,13 +383,5 @@ pub fn invoke_event_closure<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    #[cfg(feature = "dev")]
-    {
-        crate::eval::call_closure(backend, closure, args, window, cx)
-    }
-    #[cfg(not(feature = "dev"))]
-    {
-        let _ = (backend, closure, args, window, cx);
-        Ok(RtVal::Data(HotVal::Unit))
-    }
+    crate::eval::call_closure(backend, closure, args, window, cx)
 }

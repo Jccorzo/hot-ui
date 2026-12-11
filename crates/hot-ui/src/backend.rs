@@ -86,6 +86,18 @@ pub trait UiBackend: Clone + 'static {
         self.host().field(value, field)
     }
 
+    /// Evaluates a binary operator on host values (e.g. `Pixels` `+ - * /` and comparisons).
+    /// `Ok(None)` falls back to the interpreter's built-in operators.
+    fn binop(
+        &self,
+        op: crate::ir::BinOp,
+        lhs: &HotVal,
+        rhs: &HotVal,
+    ) -> Result<Option<HotVal>, String> {
+        let _ = (op, lhs, rhs);
+        Ok(None)
+    }
+
     /// The value of a path the backend defines (`Role::Button`, a constant). `None`: the path is
     /// taken as an enum variant (`Mode::Hub`) by the interpreter.
     fn path_value(&self, path: &[String]) -> Option<RtVal<Self>> {
@@ -262,7 +274,7 @@ impl<B: UiBackend> RtVal<B> {
             RtVal::Data(v) => Ok(v),
             RtVal::List(items) => {
                 if items.iter().all(RtVal::is_data) {
-                    Ok(HotVal::List(
+                    Ok(HotVal::list(
                         items
                             .into_iter()
                             .map(|i| i.into_hot().ok().unwrap())
@@ -274,7 +286,7 @@ impl<B: UiBackend> RtVal<B> {
             }
             RtVal::Tuple(items) => {
                 if items.iter().all(RtVal::is_data) {
-                    Ok(HotVal::Tuple(
+                    Ok(HotVal::tuple(
                         items
                             .into_iter()
                             .map(|i| i.into_hot().ok().unwrap())
@@ -364,22 +376,28 @@ pub type HostMethod<B> =
 /// A field getter for opaque values of one Rust type.
 pub type HostField = Rc<dyn Fn(&OpaqueVal, &str) -> Option<HotVal>>;
 
-/// Functions, methods and fields a consumer registers for its own types (theme getters, icon
-/// helpers), so interpreted views can call them.
+/// Functions, methods, constants and fields a consumer registers for its own types (theme
+/// getters, icon helpers, brand constants), so interpreted views can call them.
 pub struct HostTable<B: UiBackend> {
     fns: HashMap<String, HostFn<B>>,
+    fn_aliases: HashMap<String, HostFn<B>>,
     methods: HashMap<String, HostMethod<B>>,
     method_names: Vec<&'static str>,
     fields: HashMap<TypeId, HostField>,
+    consts: HashMap<String, HotVal>,
+    const_aliases: HashMap<String, HotVal>,
 }
 
 impl<B: UiBackend> Default for HostTable<B> {
     fn default() -> Self {
         HostTable {
             fns: HashMap::new(),
+            fn_aliases: HashMap::new(),
             methods: HashMap::new(),
             method_names: Vec::new(),
             fields: HashMap::new(),
+            consts: HashMap::new(),
+            const_aliases: HashMap::new(),
         }
     }
 }
@@ -391,7 +409,7 @@ impl<B: UiBackend> HostTable<B> {
     }
 
     /// Registers a function under its path (`theme::palette`); it is also found by its last
-    /// segment (`palette`).
+    /// segment (`palette`) when no local same-file function shadows it.
     pub fn register_fn(
         &mut self,
         path: &str,
@@ -399,11 +417,49 @@ impl<B: UiBackend> HostTable<B> {
     ) {
         let f: HostFn<B> = Rc::new(f);
         if let Some(last) = path.rsplit("::").next() {
-            self.fns
-                .entry(last.to_string())
-                .or_insert_with(|| f.clone());
+            if last != path {
+                self.fn_aliases
+                    .entry(last.to_string())
+                    .or_insert_with(|| f.clone());
+            }
         }
         self.fns.insert(path.to_string(), f);
+    }
+
+    /// Registers a constant value under its path (`brand::APP_NAME`); also found by its last
+    /// segment (`APP_NAME`) when no local variable or file constant shadows it.
+    pub fn register_const(&mut self, path: &str, value: HotVal) {
+        if let Some(last) = path.rsplit("::").next() {
+            if last != path {
+                self.const_aliases
+                    .entry(last.to_string())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+        self.consts.insert(path.to_string(), value);
+    }
+
+    /// Looks up a registered constant by path (checking exact path, trailing `mod::CONST`, and
+    /// single-segment alias).
+    pub fn const_value(&self, path: &[String]) -> Option<HotVal> {
+        if let [single] = path {
+            return self
+                .consts
+                .get(single)
+                .or_else(|| self.const_aliases.get(single))
+                .cloned();
+        }
+        let joined = path.join("::");
+        if let Some(v) = self.consts.get(&joined) {
+            return Some(v.clone());
+        }
+        if path.len() > 2 {
+            let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
+            if let Some(v) = self.consts.get(&tail2) {
+                return Some(v.clone());
+            }
+        }
+        None
     }
 
     /// Registers the methods of values whose type (enum or opaque Rust type) is named
@@ -432,23 +488,38 @@ impl<B: UiBackend> HostTable<B> {
         );
     }
 
-    /// The function registered at `path` (or at its last segment).
-    pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
+    /// The function registered at the exact `path` (or trailing `mod::fn` for qualified paths).
+    pub fn exact_function(&self, path: &[String]) -> Option<HostFn<B>> {
         if let [single] = path {
             return self.fns.get(single).cloned();
         }
         let joined = path.join("::");
-        self.fns
-            .get(&joined)
-            .or_else(|| path.last().and_then(|l| self.fns.get(l)))
-            .cloned()
+        if let Some(f) = self.fns.get(&joined) {
+            return Some(f.clone());
+        }
+        if path.len() > 2 {
+            let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
+            if let Some(f) = self.fns.get(&tail2) {
+                return Some(f.clone());
+            }
+        }
+        None
+    }
+
+    /// The function registered at `path` (or via its last-segment alias).
+    pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
+        self.exact_function(path).or_else(|| {
+            path.last()
+                .and_then(|l| self.fns.get(l).or_else(|| self.fn_aliases.get(l)))
+                .cloned()
+        })
     }
 
     /// Looks up the registered method dispatcher for `recv`'s type, if any.
     pub fn method_for(&self, recv: &HotVal) -> Option<HostMethod<B>> {
         let type_name: &str = match recv {
             HotVal::Enum { ty, .. } => ty,
-            HotVal::Struct { name, .. } => name,
+            HotVal::Struct(s) => &s.name,
             HotVal::Opaque(o) => o.short_type_name(),
             _ => return None,
         };
