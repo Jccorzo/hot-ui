@@ -937,9 +937,11 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                     "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32"
                     | "i64" => {
                         let v = args.first().and_then(RtVal::as_hot).ok_or_else(|| {
-                            Flow::Err(
-                                self.diag(span, format!("`{}::from` expects a value", segs[0]), None),
-                            )
+                            Flow::Err(self.diag(
+                                span,
+                                format!("`{}::from` expects a value", segs[0]),
+                                None,
+                            ))
                         })?;
                         let i = match v {
                             HotVal::Int(n) => *n,
@@ -996,8 +998,7 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             // 3a. Same-file `#[hot_ui]` function or private pure helper (takes priority over
             //     last-segment host aliases so a local `fn card(...)` isn't shadowed by `shell::card`).
             if !is_core_ctor && (segs.len() == 1 || (segs.len() == 2 && segs[0] == "self")) {
-                if let Some(local_fn) =
-                    HotRegistry::global().lookup_same_file_fn(&self.file, last)
+                if let Some(local_fn) = HotRegistry::global().lookup_same_file_fn(&self.file, last)
                 {
                     return self.invoke_sibling(&local_fn, args, span);
                 }
@@ -1015,9 +1016,7 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
 
             // 3c. Cross-file sibling `#[hot_ui]` function (with lazy disk loading on first call).
             if !is_core_ctor {
-                if let Some(sibling) =
-                    HotRegistry::global().lookup_sibling_path(&self.file, segs)
-                {
+                if let Some(sibling) = HotRegistry::global().lookup_sibling_path(&self.file, segs) {
                     return self.invoke_sibling(&sibling, args, span);
                 }
             }
@@ -1196,7 +1195,9 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                 if start <= end && end <= len {
                     Ok((start, end))
                 } else {
-                    Err(format!("slice range {start}..{end} out of bounds (len {len})"))
+                    Err(format!(
+                        "slice range {start}..{end} out of bounds (len {len})"
+                    ))
                 }
             };
             if let Some(h) = self.resolve_borrowed_hot(base) {
@@ -1244,8 +1245,8 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                     Ok(pack_list(out))
                 }
                 RtVal::Data(HotVal::Str(s)) => {
-                    let (lo, hi) = resolve_bounds(s.len())
-                        .map_err(|m| Flow::Err(self.diag(span, m, None)))?;
+                    let (lo, hi) =
+                        resolve_bounds(s.len()).map_err(|m| Flow::Err(self.diag(span, m, None)))?;
                     let sub = s.get(lo..hi).ok_or_else(|| {
                         Flow::Err(self.diag(
                             span,
@@ -1484,10 +1485,8 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                                         Some(HotVal::Char(c)) => next.push(*c),
                                         Some(HotVal::Str(a)) => next.push_str(a),
                                         _ => {
-                                            return self.err(
-                                                span,
-                                                "`.push()` on string expects char",
-                                            );
+                                            return self
+                                                .err(span, "`.push()` on string expects char");
                                         }
                                     }
                                     *s = Rc::from(next);
@@ -1533,13 +1532,17 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                         }
                     }
                     "extend" => {
-                        let extra = args
-                            .into_iter()
-                            .next()
-                            .and_then(into_rt_vec)
-                            .ok_or_else(|| {
-                                Flow::Err(self.diag(span, "`.extend()` expects an iterable", None))
-                            })?;
+                        let extra =
+                            args.into_iter()
+                                .next()
+                                .and_then(into_rt_vec)
+                                .ok_or_else(|| {
+                                    Flow::Err(self.diag(
+                                        span,
+                                        "`.extend()` expects an iterable",
+                                        None,
+                                    ))
+                                })?;
                         if let Some(slot) = self.env.lookup_mut(var) {
                             let bad_kind = match slot {
                                 RtVal::Data(HotVal::List(v)) => {
@@ -1563,10 +1566,8 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                                 other => Some(other.kind_name()),
                             };
                             if let Some(kind) = bad_kind {
-                                return self.err(
-                                    span,
-                                    format!("`.extend()` expects a list, got {kind}"),
-                                );
+                                return self
+                                    .err(span, format!("`.extend()` expects a list, got {kind}"));
                             }
                             return Ok(RtVal::Data(HotVal::Unit));
                         }
@@ -1898,9 +1899,7 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             }
             "take_indexed" => {
                 let prefix = name.ok_or_else(|| {
-                    Flow::Err(
-                        self.diag(span, "`.take_indexed(prefix, index)` expects &str", None),
-                    )
+                    Flow::Err(self.diag(span, "`.take_indexed(prefix, index)` expects &str", None))
                 })?;
                 let idx = args
                     .get(1)
@@ -2777,13 +2776,11 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                             .and_then(RtVal::as_hot)
                             .and_then(HotVal::as_int)
                             .unwrap_or(-1);
-                        return Ok(RtVal::Data(
-                            if ix >= 0 && (ix as usize) < items.len() {
-                                HotVal::some(items[ix as usize].clone())
-                            } else {
-                                HotVal::none()
-                            },
-                        ));
+                        return Ok(RtVal::Data(if ix >= 0 && (ix as usize) < items.len() {
+                            HotVal::some(items[ix as usize].clone())
+                        } else {
+                            HotVal::none()
+                        }));
                     }
                     "contains" => {
                         let found = args
@@ -3110,7 +3107,10 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                         return if is_ok {
                             Ok(RtVal::Data(payload))
                         } else {
-                            self.err(span, format!("called `Result::unwrap()` on `Err({payload:?})`"))
+                            self.err(
+                                span,
+                                format!("called `Result::unwrap()` on `Err({payload:?})`"),
+                            )
                         };
                     }
                     "expect" => {
@@ -3152,7 +3152,10 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                                 .map_err(|o| {
                                     Flow::Err(self.diag(
                                         span,
-                                        format!("`Result::map` expects data, got {}", o.kind_name()),
+                                        format!(
+                                            "`Result::map` expects data, got {}",
+                                            o.kind_name()
+                                        ),
                                         None,
                                     ))
                                 })?;
@@ -3696,9 +3699,12 @@ fn pack_opt<B: UiBackend>(opt: Option<RtVal<B>>) -> RtVal<B> {
 fn into_rt_vec<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
     match v {
         RtVal::List(items) => Some(items),
-        RtVal::Data(HotVal::List(items)) => {
-            Some(Rc::unwrap_or_clone(items).into_iter().map(RtVal::Data).collect())
-        }
+        RtVal::Data(HotVal::List(items)) => Some(
+            Rc::unwrap_or_clone(items)
+                .into_iter()
+                .map(RtVal::Data)
+                .collect(),
+        ),
         _ => None,
     }
 }
@@ -3706,9 +3712,7 @@ fn into_rt_vec<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
 fn into_rt_tuple<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
     match v {
         RtVal::Tuple(items) => Some(items),
-        RtVal::Data(HotVal::Tuple(items)) => {
-            Some(items.iter().cloned().map(RtVal::Data).collect())
-        }
+        RtVal::Data(HotVal::Tuple(items)) => Some(items.iter().cloned().map(RtVal::Data).collect()),
         _ => None,
     }
 }

@@ -144,227 +144,228 @@ impl Lower<'_> {
 
     fn expr(&self, e: &syn::Expr) -> LResult<ExprIr> {
         let span = span_of(e.span());
-        let kind =
-            match e {
-                syn::Expr::Lit(l) => ExprKind::Lit(self.lit(&l.lit)?),
-                syn::Expr::Path(p) => {
-                    if p.qself.is_some() {
-                        return self.err(
-                            e.span(),
-                            "qualified paths (`<T as Trait>::x`) are not supported",
-                        );
-                    }
-                    ExprKind::Path(path_segments(&p.path))
+        let kind = match e {
+            syn::Expr::Lit(l) => ExprKind::Lit(self.lit(&l.lit)?),
+            syn::Expr::Path(p) => {
+                if p.qself.is_some() {
+                    return self.err(
+                        e.span(),
+                        "qualified paths (`<T as Trait>::x`) are not supported",
+                    );
                 }
-                syn::Expr::Call(c) => ExprKind::Call {
-                    func: Box::new(self.expr(&c.func)?),
-                    args: c
-                        .args
-                        .iter()
-                        .map(|a| self.expr(a))
-                        .collect::<LResult<_>>()?,
+                ExprKind::Path(path_segments(&p.path))
+            }
+            syn::Expr::Call(c) => ExprKind::Call {
+                func: Box::new(self.expr(&c.func)?),
+                args: c
+                    .args
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<LResult<_>>()?,
+            },
+            syn::Expr::MethodCall(m) => ExprKind::MethodCall {
+                recv: Box::new(self.expr(&m.receiver)?),
+                method: m.method.to_string(),
+                args: m
+                    .args
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<LResult<_>>()?,
+                turbofish: m.turbofish.as_ref().map(tokens_text),
+            },
+            syn::Expr::Field(f) => ExprKind::Field {
+                base: Box::new(self.expr(&f.base)?),
+                member: match &f.member {
+                    syn::Member::Named(i) => i.to_string(),
+                    syn::Member::Unnamed(i) => i.index.to_string(),
                 },
-                syn::Expr::MethodCall(m) => ExprKind::MethodCall {
-                    recv: Box::new(self.expr(&m.receiver)?),
-                    method: m.method.to_string(),
-                    args: m
-                        .args
-                        .iter()
-                        .map(|a| self.expr(a))
-                        .collect::<LResult<_>>()?,
-                    turbofish: m.turbofish.as_ref().map(tokens_text),
-                },
-                syn::Expr::Field(f) => ExprKind::Field {
-                    base: Box::new(self.expr(&f.base)?),
-                    member: match &f.member {
-                        syn::Member::Named(i) => i.to_string(),
-                        syn::Member::Unnamed(i) => i.index.to_string(),
-                    },
-                },
-                syn::Expr::Index(i) => ExprKind::Index {
-                    base: Box::new(self.expr(&i.expr)?),
-                    index: Box::new(self.expr(&i.index)?),
-                },
-                syn::Expr::Unary(u) => {
-                    let op = match u.op {
-                        syn::UnOp::Not(_) => UnOp::Not,
-                        syn::UnOp::Neg(_) => UnOp::Neg,
-                        syn::UnOp::Deref(_) => UnOp::Deref,
-                        _ => return self.err(e.span(), "unsupported unary operator"),
-                    };
-                    ExprKind::Unary {
+            },
+            syn::Expr::Index(i) => ExprKind::Index {
+                base: Box::new(self.expr(&i.expr)?),
+                index: Box::new(self.expr(&i.index)?),
+            },
+            syn::Expr::Unary(u) => {
+                let op = match u.op {
+                    syn::UnOp::Not(_) => UnOp::Not,
+                    syn::UnOp::Neg(_) => UnOp::Neg,
+                    syn::UnOp::Deref(_) => UnOp::Deref,
+                    _ => return self.err(e.span(), "unsupported unary operator"),
+                };
+                ExprKind::Unary {
+                    op,
+                    expr: Box::new(self.expr(&u.expr)?),
+                }
+            }
+            syn::Expr::Reference(r) => ExprKind::Ref(Box::new(self.expr(&r.expr)?)),
+            syn::Expr::Binary(b) => {
+                if let Some(op) = assign_op(&b.op) {
+                    ExprKind::AssignOp {
                         op,
-                        expr: Box::new(self.expr(&u.expr)?),
+                        target: Box::new(self.expr(&b.left)?),
+                        value: Box::new(self.expr(&b.right)?),
+                    }
+                } else {
+                    let Some(op) = bin_op(&b.op) else {
+                        return self.err(e.span(), "unsupported binary operator");
+                    };
+                    ExprKind::Binary {
+                        op,
+                        lhs: Box::new(self.expr(&b.left)?),
+                        rhs: Box::new(self.expr(&b.right)?),
                     }
                 }
-                syn::Expr::Reference(r) => ExprKind::Ref(Box::new(self.expr(&r.expr)?)),
-                syn::Expr::Binary(b) => {
-                    if let Some(op) = assign_op(&b.op) {
-                        ExprKind::AssignOp {
-                            op,
-                            target: Box::new(self.expr(&b.left)?),
-                            value: Box::new(self.expr(&b.right)?),
-                        }
-                    } else {
-                        let Some(op) = bin_op(&b.op) else {
-                            return self.err(e.span(), "unsupported binary operator");
-                        };
-                        ExprKind::Binary {
-                            op,
-                            lhs: Box::new(self.expr(&b.left)?),
-                            rhs: Box::new(self.expr(&b.right)?),
-                        }
-                    }
+            }
+            syn::Expr::Assign(a) => ExprKind::Assign {
+                target: Box::new(self.expr(&a.left)?),
+                value: Box::new(self.expr(&a.right)?),
+            },
+            syn::Expr::If(i) => self.if_expr(i)?,
+            syn::Expr::Match(m) => ExprKind::Match {
+                expr: Box::new(self.expr(&m.expr)?),
+                arms: m
+                    .arms
+                    .iter()
+                    .map(|a| {
+                        Ok(ArmIr {
+                            pat: self.pat(&a.pat)?,
+                            guard: match &a.guard {
+                                Some((_, g)) => Some(self.expr(g)?),
+                                None => None,
+                            },
+                            body: self.expr(&a.body)?,
+                        })
+                    })
+                    .collect::<LResult<_>>()?,
+            },
+            syn::Expr::Block(b) => ExprKind::Block(self.block(&b.block)?),
+            syn::Expr::Closure(c) => {
+                if c.asyncness.is_some() {
+                    return self.err(e.span(), "async closures are not supported");
                 }
-                syn::Expr::Assign(a) => ExprKind::Assign {
-                    target: Box::new(self.expr(&a.left)?),
-                    value: Box::new(self.expr(&a.right)?),
-                },
-                syn::Expr::If(i) => self.if_expr(i)?,
-                syn::Expr::Match(m) => ExprKind::Match {
-                    expr: Box::new(self.expr(&m.expr)?),
-                    arms: m
-                        .arms
+                let params: Vec<PatIr> = c
+                    .inputs
+                    .iter()
+                    .map(|p| self.pat(p))
+                    .collect::<LResult<_>>()?;
+                let body = self.expr(&c.body)?;
+                let captures = free_variables(&params, &body);
+                ExprKind::Closure {
+                    params: std::sync::Arc::new(params),
+                    body: std::sync::Arc::new(body),
+                    captures: std::sync::Arc::new(captures),
+                }
+            }
+            syn::Expr::Tuple(t) => ExprKind::Tuple(
+                t.elems
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<LResult<_>>()?,
+            ),
+            syn::Expr::Array(a) => ExprKind::Array(
+                a.elems
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<LResult<_>>()?,
+            ),
+            syn::Expr::Repeat(r) => ExprKind::Repeat {
+                expr: Box::new(self.expr(&r.expr)?),
+                len: Box::new(self.expr(&r.len)?),
+            },
+            syn::Expr::Struct(s) => {
+                if s.qself.is_some() {
+                    return self.err(e.span(), "qualified struct paths are not supported");
+                }
+                ExprKind::Struct {
+                    path: path_segments(&s.path),
+                    fields: s
+                        .fields
                         .iter()
-                        .map(|a| {
-                            Ok(ArmIr {
-                                pat: self.pat(&a.pat)?,
-                                guard: match &a.guard {
-                                    Some((_, g)) => Some(self.expr(g)?),
-                                    None => None,
-                                },
-                                body: self.expr(&a.body)?,
-                            })
+                        .map(|f| {
+                            let name = match &f.member {
+                                syn::Member::Named(i) => i.to_string(),
+                                syn::Member::Unnamed(i) => i.index.to_string(),
+                            };
+                            Ok((name, self.expr(&f.expr)?))
                         })
                         .collect::<LResult<_>>()?,
-                },
-                syn::Expr::Block(b) => ExprKind::Block(self.block(&b.block)?),
-                syn::Expr::Closure(c) => {
-                    if c.asyncness.is_some() {
-                        return self.err(e.span(), "async closures are not supported");
-                    }
-                    let params: Vec<PatIr> = c
-                        .inputs
-                        .iter()
-                        .map(|p| self.pat(p))
-                        .collect::<LResult<_>>()?;
-                    let body = self.expr(&c.body)?;
-                    let captures = free_variables(&params, &body);
-                    ExprKind::Closure {
-                        params: std::sync::Arc::new(params),
-                        body: std::sync::Arc::new(body),
-                        captures: std::sync::Arc::new(captures),
-                    }
-                }
-                syn::Expr::Tuple(t) => ExprKind::Tuple(
-                    t.elems
-                        .iter()
-                        .map(|a| self.expr(a))
-                        .collect::<LResult<_>>()?,
-                ),
-                syn::Expr::Array(a) => ExprKind::Array(
-                    a.elems
-                        .iter()
-                        .map(|x| self.expr(x))
-                        .collect::<LResult<_>>()?,
-                ),
-                syn::Expr::Repeat(r) => ExprKind::Repeat {
-                    expr: Box::new(self.expr(&r.expr)?),
-                    len: Box::new(self.expr(&r.len)?),
-                },
-                syn::Expr::Struct(s) => {
-                    if s.qself.is_some() {
-                        return self.err(e.span(), "qualified struct paths are not supported");
-                    }
-                    ExprKind::Struct {
-                        path: path_segments(&s.path),
-                        fields: s
-                            .fields
-                            .iter()
-                            .map(|f| {
-                                let name = match &f.member {
-                                    syn::Member::Named(i) => i.to_string(),
-                                    syn::Member::Unnamed(i) => i.index.to_string(),
-                                };
-                                Ok((name, self.expr(&f.expr)?))
-                            })
-                            .collect::<LResult<_>>()?,
-                        rest: match &s.rest {
-                            Some(r) => Some(Box::new(self.expr(r)?)),
-                            None => None,
-                        },
-                    }
-                }
-                syn::Expr::Range(r) => ExprKind::Range {
-                    from: match &r.start {
-                        Some(x) => Some(Box::new(self.expr(x)?)),
+                    rest: match &s.rest {
+                        Some(r) => Some(Box::new(self.expr(r)?)),
                         None => None,
                     },
-                    to: match &r.end {
-                        Some(x) => Some(Box::new(self.expr(x)?)),
-                        None => None,
-                    },
-                    inclusive: matches!(r.limits, syn::RangeLimits::Closed(_)),
+                }
+            }
+            syn::Expr::Range(r) => ExprKind::Range {
+                from: match &r.start {
+                    Some(x) => Some(Box::new(self.expr(x)?)),
+                    None => None,
                 },
-                syn::Expr::Cast(c) => ExprKind::Cast {
-                    expr: Box::new(self.expr(&c.expr)?),
-                    ty: tokens_text(&c.ty),
+                to: match &r.end {
+                    Some(x) => Some(Box::new(self.expr(x)?)),
+                    None => None,
                 },
-                syn::Expr::ForLoop(f) => ExprKind::For {
-                    pat: self.pat(&f.pat)?,
-                    iter: Box::new(self.expr(&f.expr)?),
-                    body: self.block(&f.body)?,
-                },
-                syn::Expr::While(w) => {
-                    if contains_let_expr(&w.cond) {
-                        let mut conds = Vec::new();
-                        self.flatten_cond_chain(&w.cond, &mut conds)?;
-                        let body = self.block(&w.body)?;
-                        ExprKind::Loop(BlockIr {
-                            stmts: Vec::new(),
-                            tail: Some(Box::new(ExprIr {
-                                kind: ExprKind::IfChain {
-                                    conds,
-                                    then: body,
-                                    els: Some(Box::new(ExprIr {
-                                        kind: ExprKind::Break(None),
-                                        span,
-                                    })),
-                                },
-                                span,
-                            })),
-                        })
-                    } else {
-                        ExprKind::While {
-                            cond: Box::new(self.expr(&w.cond)?),
-                            body: self.block(&w.body)?,
-                        }
+                inclusive: matches!(r.limits, syn::RangeLimits::Closed(_)),
+            },
+            syn::Expr::Cast(c) => ExprKind::Cast {
+                expr: Box::new(self.expr(&c.expr)?),
+                ty: tokens_text(&c.ty),
+            },
+            syn::Expr::ForLoop(f) => ExprKind::For {
+                pat: self.pat(&f.pat)?,
+                iter: Box::new(self.expr(&f.expr)?),
+                body: self.block(&f.body)?,
+            },
+            syn::Expr::While(w) => {
+                if contains_let_expr(&w.cond) {
+                    let mut conds = Vec::new();
+                    self.flatten_cond_chain(&w.cond, &mut conds)?;
+                    let body = self.block(&w.body)?;
+                    ExprKind::Loop(BlockIr {
+                        stmts: Vec::new(),
+                        tail: Some(Box::new(ExprIr {
+                            kind: ExprKind::IfChain {
+                                conds,
+                                then: body,
+                                els: Some(Box::new(ExprIr {
+                                    kind: ExprKind::Break(None),
+                                    span,
+                                })),
+                            },
+                            span,
+                        })),
+                    })
+                } else {
+                    ExprKind::While {
+                        cond: Box::new(self.expr(&w.cond)?),
+                        body: self.block(&w.body)?,
                     }
                 }
-                syn::Expr::Loop(l) => ExprKind::Loop(self.block(&l.body)?),
-                syn::Expr::Break(b) => ExprKind::Break(match &b.expr {
-                    Some(x) => Some(Box::new(self.expr(x)?)),
-                    None => None,
-                }),
-                syn::Expr::Continue(_) => ExprKind::Continue,
-                syn::Expr::Return(r) => ExprKind::Return(match &r.expr {
-                    Some(x) => Some(Box::new(self.expr(x)?)),
-                    None => None,
-                }),
-                syn::Expr::Try(t) => ExprKind::Try(Box::new(self.expr(&t.expr)?)),
-                syn::Expr::Paren(p) => return self.expr(&p.expr),
-                syn::Expr::Group(g) => return self.expr(&g.expr),
-                syn::Expr::Macro(m) => return self.mac(&m.mac),
-                syn::Expr::Let(_) => return self.err(
+            }
+            syn::Expr::Loop(l) => ExprKind::Loop(self.block(&l.body)?),
+            syn::Expr::Break(b) => ExprKind::Break(match &b.expr {
+                Some(x) => Some(Box::new(self.expr(x)?)),
+                None => None,
+            }),
+            syn::Expr::Continue(_) => ExprKind::Continue,
+            syn::Expr::Return(r) => ExprKind::Return(match &r.expr {
+                Some(x) => Some(Box::new(self.expr(x)?)),
+                None => None,
+            }),
+            syn::Expr::Try(t) => ExprKind::Try(Box::new(self.expr(&t.expr)?)),
+            syn::Expr::Paren(p) => return self.expr(&p.expr),
+            syn::Expr::Group(g) => return self.expr(&g.expr),
+            syn::Expr::Macro(m) => return self.mac(&m.mac),
+            syn::Expr::Let(_) => {
+                return self.err(
                     e.span(),
                     "`let` here is not supported outside `if` / `while` conditions",
-                ),
-                syn::Expr::Unsafe(_) => return self.err(e.span(), "`unsafe` is not supported"),
-                syn::Expr::Async(_) | syn::Expr::Await(_) => {
-                    return self.err(e.span(), "async code is not supported in a hot view")
-                }
-                _ => return self.err(e.span(), "this expression is not supported in a hot view"),
-            };
+                )
+            }
+            syn::Expr::Unsafe(_) => return self.err(e.span(), "`unsafe` is not supported"),
+            syn::Expr::Async(_) | syn::Expr::Await(_) => {
+                return self.err(e.span(), "async code is not supported in a hot view")
+            }
+            _ => return self.err(e.span(), "this expression is not supported in a hot view"),
+        };
         Ok(ExprIr { kind, span })
     }
 

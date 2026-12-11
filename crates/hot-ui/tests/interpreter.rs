@@ -212,7 +212,10 @@ impl UiBackend for FakeBackend {
         rhs: &HotVal,
     ) -> Result<Option<HotVal>, String> {
         use hot_ui::ir::BinOp;
-        if let (Some(a), Some(b)) = (lhs.downcast_opaque::<FakePx>(), rhs.downcast_opaque::<FakePx>()) {
+        if let (Some(a), Some(b)) = (
+            lhs.downcast_opaque::<FakePx>(),
+            rhs.downcast_opaque::<FakePx>(),
+        ) {
             return Ok(Some(match op {
                 BinOp::Add => HotVal::opaque(FakePx(a.0 + b.0)),
                 BinOp::Sub => HotVal::opaque(FakePx(a.0 - b.0)),
@@ -737,10 +740,7 @@ fn cross_file_lazy_sibling_and_per_fn_runtime_error_clear() {
     hot_ui::HotRegistry::global().reset_for_test();
 
     // Create a sibling file on disk and register its HotFnMeta WITHOUT reloading it first.
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "hot_ui_lazy_sib_{}",
-        std::process::id()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("hot_ui_lazy_sib_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let sib_path = tmp_dir.join("lazy_sibling.rs");
     std::fs::write(
@@ -755,7 +755,8 @@ fn cross_file_lazy_sibling_and_per_fn_runtime_error_clear() {
         "#,
     )
     .expect("write sibling file");
-    let sib_path_str: &'static str = Box::leak(sib_path.to_string_lossy().into_owned().into_boxed_str());
+    let sib_path_str: &'static str =
+        Box::leak(sib_path.to_string_lossy().into_owned().into_boxed_str());
     let sib_meta = hot_ui::HotFnMeta {
         name: "lazy_badge",
         manifest_dir: "",
