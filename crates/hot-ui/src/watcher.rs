@@ -249,22 +249,23 @@ fn is_ignored_subpath(path: &Path) -> bool {
 }
 
 fn paths_match_watch(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let strip = |p: &Path| {
-            p.strip_prefix("/private")
-                .map(|rest| Path::new("/").join(rest))
-                .unwrap_or_else(|_| p.to_path_buf())
-        };
-        strip(a) == strip(b)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    a == b || same_after_private_prefix(a, b)
+}
+
+/// macOS reports paths under `/private/var/...` for files opened as `/var/...`.
+#[cfg(target_os = "macos")]
+fn same_after_private_prefix(a: &Path, b: &Path) -> bool {
+    let strip = |p: &Path| {
+        p.strip_prefix("/private")
+            .map(|rest| Path::new("/").join(rest))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    strip(a) == strip(b)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn same_after_private_prefix(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 fn process_changed_path(path: &Path, extra_files: &std::sync::Arc<Mutex<ExtraFiles>>) {
