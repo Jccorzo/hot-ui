@@ -1,0 +1,6 @@
+# Unpacked debuginfo avoids slow macOS dsymutil bundling on incremental builds.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]

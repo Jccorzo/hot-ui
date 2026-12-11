@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "meridian-showcase"
+version = "0.1.0"
+edition = "2024"
+description = "MERIDIAN Spatial OS — flagship GPUI + hot-ui 3D orbital & terrain telemetry studio."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = []
+hot-ui = ["hot-ui/dev"]
+capture = ["gpui-kit/test-support"]
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+chrono = "0.4.45"
+gpui-kit = { version = "=0.10.0", features = ["syntect"] }
+hot-ui = { path = "../../crates/hot-ui", default-features = false }
+nucleo-matcher = "0.3.1"
+plotters = { version = "0.3.7", default-features = false, features = ["svg_backend", "area_series", "line_series", "point_series"] }
+regex = "1.13.2"
+rusqlite = "0.43.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+similar = "3.2.1"
+thiserror = "2.0.21"
+toml = "=1.2.1"
+
+[[bin]]
+name = "meridian"
+path = "src/main.rs"
+
+[[example]]
+name = "capture_demo"
+required-features = ["capture", "hot-ui"]
+
+[[example]]
+name = "bench_hot_ui"
+required-features = ["capture", "hot-ui"]
+
+[[test]]
+name = "meridian_hot_ui"
+required-features = ["capture"]
+
+[profile.dev]
+opt-level = 1
+debug = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

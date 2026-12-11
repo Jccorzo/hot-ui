@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Reproducible benchmark: traditional `cargo build` incremental rebuild vs `hot-ui` live reload
+# on a real 1-line UI spacing edit in `src/ui/inspector.rs`.
+#
+# Writes:
+#   benchmarks/results.json
+#   benchmarks/RESULTS.md
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${ROOT_DIR}"
+
+INSPECTOR_FILE="${ROOT_DIR}/src/ui/inspector.rs"
+BACKUP_FILE="$(mktemp -t meridian-inspector-backup.XXXXXX)"
+BENCH_DIR="${ROOT_DIR}/benchmarks"
+mkdir -p "${BENCH_DIR}"
+
+cp "${INSPECTOR_FILE}" "${BACKUP_FILE}"
+cleanup() {
+  if [[ -f "${BACKUP_FILE}" ]]; then
+    cp "${BACKUP_FILE}" "${INSPECTOR_FILE}"
+    rm -f "${BACKUP_FILE}"
+  fi
+}
+trap cleanup EXIT
+
+now_ms() {
+  python3 -c 'import time; print(f"{time.time() * 1000.0:.3f}")'
+}
+
+echo "==> [1/5] Warm baseline build (tuned dev profile, zero hot-ui)..."
+cargo +stable build --bin meridian >/dev/null
+
+echo "==> [2/5] Benchmarking 3 real 1-line UI edits with tuned incremental cargo build (split-debuginfo=unpacked)..."
+DEV_TIMES=()
+DEV_EDITS=(".gap_3()" ".gap_4()" ".gap_2()")
+for idx in 0 1 2; do
+  iter=$((idx + 1))
+  repl="${DEV_EDITS[$idx]}"
+  python3 -c "
+orig = open('${BACKUP_FILE}').read()
+assert '.gap_2p5()' in orig, 'expected .gap_2p5() in inspector.rs'
+open('${INSPECTOR_FILE}', 'w').write(orig.replace('.gap_2p5()', '${repl}', 1))
+"
+  t0="$(now_ms)"
+  cargo +stable build --bin meridian >/dev/null
+  t1="$(now_ms)"
+  elapsed_s="$(python3 -c "print(f'{(${t1} - ${t0}) / 1000.0:.3f}')")"
+  DEV_TIMES+=("${elapsed_s}")
+  echo "    dev (unpacked) incremental #${iter} (${repl}): ${elapsed_s}s"
+done
+
+# Restore original before release benchmark
+cp "${BACKUP_FILE}" "${INSPECTOR_FILE}"
+
+echo "==> [3/5] Benchmarking 3 real 1-line UI edits with incremental cargo build (--release)..."
+cargo +stable build --release --bin meridian >/dev/null
+REL_TIMES=()
+for idx in 0 1 2; do
+  iter=$((idx + 1))
+  repl="${DEV_EDITS[$idx]}"
+  python3 -c "
+orig = open('${BACKUP_FILE}').read()
+open('${INSPECTOR_FILE}', 'w').write(orig.replace('.gap_2p5()', '${repl}', 1))
+"
+  t0="$(now_ms)"
+  cargo +stable build --release --bin meridian >/dev/null
+  t1="$(now_ms)"
+  elapsed_s="$(python3 -c "print(f'{(${t1} - ${t0}) / 1000.0:.3f}')")"
+  REL_TIMES+=("${elapsed_s}")
+  echo "    release incremental #${iter} (${repl}): ${elapsed_s}s"
+done
+
+# Restore clean inspector.rs before running hot-ui headless benchmark
+cp "${BACKUP_FILE}" "${INSPECTOR_FILE}"
+
+echo "==> [4/5] Benchmarking hot-ui live source reload, hot-theme.json, and 1440x900 frame latency..."
+HOT_JSON="$(cargo +stable run --quiet --example bench_hot_ui --features capture,hot-ui)"
+
+echo "==> [5/5] Writing benchmarks/results.json and benchmarks/RESULTS.md..."
+python3 - "${BENCH_DIR}" "${DEV_TIMES[0]}" "${DEV_TIMES[1]}" "${DEV_TIMES[2]}" "${REL_TIMES[0]}" "${REL_TIMES[1]}" "${REL_TIMES[2]}" "${HOT_JSON}" <<'PY'
+import json
+import os
+import platform
+import statistics
+import subprocess
+import sys
+from datetime import datetime, timezone
+
+bench_dir = sys.argv[1]
+dev_runs = [float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])]
+rel_runs = [float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7])]
+hot = json.loads(sys.argv[8])
+
+dev_median_s = statistics.median(dev_runs)
+rel_median_s = statistics.median(rel_runs)
+insp_ms = hot["inspector_reload_median_ms"]
+theme_ms = hot["theme_json_reload_median_ms"]
+
+speedup_dev = (dev_median_s * 1000.0) / insp_ms if insp_ms > 0 else 0.0
+speedup_rel = (rel_median_s * 1000.0) / insp_ms if insp_ms > 0 else 0.0
+
+rustc_ver = subprocess.check_output(["rustc", "+stable", "--version"], text=True).strip()
+machine = f"{platform.system()} {platform.release()} ({platform.machine()})"
+
+combined = {
+    "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+    "machine": machine,
+    "rustc": rustc_ver,
+    "cargo_dev_incremental_runs_s": dev_runs,
+    "cargo_dev_incremental_median_s": round(dev_median_s, 3),
+    "cargo_release_incremental_runs_s": rel_runs,
+    "cargo_release_incremental_median_s": round(rel_median_s, 3),
+    "hot_ui": hot,
+    "speedup_vs_cargo_dev": round(speedup_dev, 1),
+    "speedup_vs_cargo_release": round(speedup_rel, 1),
+}
+
+json_path = os.path.join(bench_dir, "results.json")
+with open(json_path, "w") as f:
+    json.dump(combined, f, indent=2)
+    f.write("\n")
+
+rows = []
+for fr in hot["file_reloads"]:
+    rows.append(
+        f"| `{fr['file']}` | {fr['lines']} | {fr['min_ms']:.2f} ms | **{fr['median_ms']:.2f} ms** | {fr['max_ms']:.2f} ms |"
+    )
+
+md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
+
+- **Machine:** {machine}
+- **Toolchain:** `{rustc_ver}`
+- **Workload:** 1-line declarative UI spacing change in `src/ui/inspector.rs` (`.gap_2p5()` -> `.gap_3()`)
+
+## Headline Iteration Loop Comparison
+
+| Workflow | Median Latency | Speedup vs Cargo Dev | Preserves 3D Camera & Live Inputs? |
+|---|---:|---:|:---:|
+| Traditional `cargo build` (tuned dev incremental, 3 runs: {', '.join(f'{x:.2f}s' for x in dev_runs)}) | **{dev_median_s:.2f} s** | 1.0x | No (full process relaunch) |
+| Traditional `cargo build --release` (incremental, 3 runs: {', '.join(f'{x:.2f}s' for x in rel_runs)}) | **{rel_median_s:.2f} s** | — | No (full process relaunch) |
+| **`hot-ui` live Rust UI reload (`inspector.rs`)** | **{insp_ms:.2f} ms** | **{speedup_dev:,.0f}x faster** ({speedup_rel:,.0f}x vs release) | **Yes** |
+| **`hot-theme.json` live theme token reload** | **{theme_ms:.2f} ms** | **{(dev_median_s * 1000.0 / theme_ms):,.0f}x faster** | **Yes** |
+
+## Per-File `hot-ui` Source Reload Latency ({hot['reload_iterations']} iterations each)
+
+| View Module | Lines | Min | Median | Max |
+|---|---:|---:|---:|---:|
+{chr(10).join(rows)}
+
+## 1440×900 Frame Render Cost ({hot['frame_iterations']} frames)
+
+| Mode | Avg Frame Build Time | Delta |
+|---|---:|---:|
+| Compiled Rust (`default` / `gen #0`) | {hot['frame_compiled_us']:.1f} µs | baseline |
+| `hot-ui` Live Interpreted (all 14 declarative views active) | {hot['frame_hot_interpreted_us']:.1f} µs | +{hot['frame_overhead_us']:.1f} µs ({hot['frame_overhead_pct']:+.1f}%) |
+"""
+
+md_path = os.path.join(bench_dir, "RESULTS.md")
+with open(md_path, "w") as f:
+    f.write(md)
+
+print(f"\n==> Wrote {json_path} and {md_path}")
+print(f"    Cargo dev median:     {dev_median_s:.3f} s  (runs: {dev_runs})")
+print(f"    Cargo release median: {rel_median_s:.3f} s  (runs: {rel_runs})")
+print(f"    hot-ui inspector.rs:  {insp_ms:.2f} ms ({speedup_dev:,.0f}x faster than dev, {speedup_rel:,.0f}x faster than release)")
+print(f"    hot-theme.json:       {theme_ms:.2f} ms")
+print(f"    1440x900 frame:       {hot['frame_compiled_us']:.1f} us compiled vs {hot['frame_hot_interpreted_us']:.1f} us hot-ui")
+PY
