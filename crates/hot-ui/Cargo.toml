@@ -5,11 +5,11 @@ edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 description = "Hot-reloadable Rust UI functions for GPUI apps: edit a #[hot_ui] view and see it repaint without recompiling. Bring your own GPUI."
-repository = "https://github.com/OWNER/hot-ui"
-readme = "README.md"
+repository = "https://github.com/Jccorzo/hot-ui"
+readme = "../../README.md"
+documentation = "https://docs.rs/hot-ui"
 keywords = ["gpui", "ui", "hot-reload", "interpreter"]
 categories = ["gui", "development-tools"]
-publish = false
 
 [features]
 default = []
@@ -23,3 +23,6 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"], optional = t
 quote = { version = "1.0.47", optional = true }
 syn = { version = "2.0.119", features = ["full"], optional = true }
 notify = { version = "8.2.2", optional = true }
+
+[package.metadata.docs.rs]
+features = ["dev"]

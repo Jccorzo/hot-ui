@@ -1,0 +1,5 @@
+/target/
+/examples/meridian/target/
+# Frames, stills and storyboards written by `examples/meridian/examples/capture_demo.rs`.
+/examples/meridian/captures/
+.DS_Store

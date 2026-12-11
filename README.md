@@ -1,5 +1,9 @@
 # `hot-ui`
 
+[![crates.io](https://img.shields.io/crates/v/hot-ui.svg)](https://crates.io/crates/hot-ui)
+[![docs.rs](https://docs.rs/hot-ui/badge.svg)](https://docs.rs/hot-ui)
+[![CI](https://github.com/Jccorzo/hot-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/Jccorzo/hot-ui/actions/workflows/ci.yml)
+
 **Zero-GPUI-dependency, dual-mode Rust UI interpreter for GPUI applications.**
 
 Edit a `#[hot_ui]` view function in your Rust editor, hit Save, and watch your live GPUI window repaint in `< 5 ms` — without recompiling, without losing text-input focus, and without dropping ephemeral local UI state.
@@ -19,13 +23,26 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 - **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
 - **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
 
+## Showcase and benchmarks
+
+[`examples/meridian`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian) is a full GPUI app (an orbital telemetry studio built on `gpui-kit`) with 14 `#[hot_ui]` views. Its benchmark measures a one-line spacing edit in a 1,020-line view on an Apple Silicon Mac:
+
+| Workflow | Median |
+|---|---:|
+| `cargo build`, incremental dev profile | 8.02 s |
+| `cargo build --release`, incremental | 12.02 s |
+| `hot-ui` reload of the edited view | **4.66 ms** |
+| `hot-theme.json` theme reload | **2.82 ms** |
+
+Interpreting all 14 views costs about 2 ms more per 1440×900 frame than the compiled build (4.68 ms against 2.66 ms); release builds have no interpreter at all. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
+
 ## Quickstart
 
 ### 1. Add `hot-ui` to `Cargo.toml`
 
 ```toml
 [dependencies]
-hot-ui = { version = "0.1.0", default-features = false }
+hot-ui = "0.1"
 
 [features]
 hot-ui = ["hot-ui/dev"]
@@ -158,6 +175,15 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 
 Keep `#[hot_ui]` on declarative panels, cards, headers, sidebars, modals, and screens. Do **not** annotate 60–120 FPS imperative `Element::paint` loops, canvas geometry painters, or text/glyph run layouters — pass those through `HotSlots` instead.
 
+## More
+
+- [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md): choosing props, actions, slots and keyed state, and how last-known-good recovery behaves.
+- [`CHANGELOG.md`](https://github.com/Jccorzo/hot-ui/blob/main/CHANGELOG.md)
+
+`hot-ui` needs Rust 1.94 or later.
+
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+Licensed under either of [Apache License, Version 2.0](https://github.com/Jccorzo/hot-ui/blob/main/LICENSE-APACHE) or [MIT license](https://github.com/Jccorzo/hot-ui/blob/main/LICENSE-MIT) at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this crate by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

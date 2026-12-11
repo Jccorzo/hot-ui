@@ -5,10 +5,11 @@ edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 description = "Procedural macros for hot-ui: #[hot_ui], #[derive(HotValue)], #[derive(HotAction)], #[derive(HotWidget)], bind_gpui! and bind_gpui_kit!."
-repository = "https://github.com/OWNER/hot-ui"
+repository = "https://github.com/Jccorzo/hot-ui"
+documentation = "https://docs.rs/hot-ui-macros"
+readme = "README.md"
 keywords = ["gpui", "ui", "hot-reload", "interpreter"]
 categories = ["gui", "development-tools"]
-publish = false
 
 [lib]
 proc-macro = true

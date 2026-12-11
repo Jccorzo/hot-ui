@@ -18,7 +18,7 @@ use crate::registry::{HotRegistry, HotWakeEvent};
 /// Per-path debounce window (coalesces atomic temp-rename + rustfmt double writes).
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(20);
 
-/// Configuration for the background [`HotWatcher`].
+/// Configuration for the background file watcher started by [`start_watching`].
 #[derive(Clone, Debug, Default)]
 pub struct WatchConfig {
     /// Directories to watch recursively for `.rs` source edits (typically `src/` and `examples/`).
