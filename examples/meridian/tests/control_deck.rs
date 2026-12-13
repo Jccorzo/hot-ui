@@ -154,8 +154,13 @@ fn sync_twice(cx: &mut TestAppContext, window: AnyWindowHandle) {
     })
     .unwrap();
     cx.run_until_parked();
-    assert_eq!(label(cx).as_deref(), Some("Synced 0"), "the timer has not fired");
-    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("Synced 0"),
+        "the timer has not fired"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
     cx.run_until_parked();
     assert_eq!(label(cx).as_deref(), Some("Synced 2"));
 }
