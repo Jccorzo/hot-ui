@@ -4,7 +4,7 @@
 //! An engine provides a [`Runtime`] (its diagnostics, limit checks and closure calls) and gets the
 //! same behaviour, the same messages and the same limits as the other.
 
-use crate::backend::{ClosureImpl, Ctx, HotClosure, RtVal, UiBackend};
+use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::diag::{closest_match, BinOp, HotDiagnostic, Span};
 use crate::fmtspec::FmtArg;
 use crate::slots::HotSlots;
@@ -100,17 +100,12 @@ pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "try_take_indexed",
 ];
 
-/// How evaluation leaves an expression early. (The VM only raises errors through it; the other
-/// variants are the tree-walker's.)
-#[cfg_attr(not(feature = "dev"), allow(dead_code))]
-pub(crate) enum Flow<B: UiBackend> {
+/// How a run stops early: with an error.
+pub(crate) enum Flow {
     Err(HotDiagnostic),
-    Return(RtVal<B>),
-    Break(Option<RtVal<B>>),
-    Continue,
 }
 
-pub(crate) type EResult<T, B> = Result<T, Flow<B>>;
+pub(crate) type EResult<T> = Result<T, Flow>;
 
 /// What the shared runtime library needs from the engine running it.
 pub(crate) trait Runtime<'a, B: UiBackend> {
@@ -125,9 +120,9 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// A diagnostic at `span` in the running file.
     fn diag(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> HotDiagnostic;
     /// Refuses a collection of `len` items when it is over the limit.
-    fn check_len(&self, len: u128, span: Span) -> EResult<(), B>;
+    fn check_len(&self, len: u128, span: Span) -> EResult<()>;
     /// Refuses a string of `len` bytes when it is over the limit.
-    fn check_str(&self, len: u128, span: Span) -> EResult<(), B>;
+    fn check_str(&self, len: u128, span: Span) -> EResult<()>;
     /// Runs a closure and also returns the final value of its first parameter (so
     /// `state.update(cx, |n, cx| { *n += 1; })` sees the change to `n`).
     fn invoke_closure_tracking_first(
@@ -135,7 +130,7 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
         closure: &HotClosure<B>,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<(RtVal<B>, Option<RtVal<B>>), B>;
+    ) -> EResult<(RtVal<B>, Option<RtVal<B>>)>;
 
     /// Runs a closure value with `args`.
     fn call_rt_closure(
@@ -143,7 +138,7 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
         closure_val: RtVal<B>,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
+    ) -> EResult<RtVal<B>> {
         let RtVal::Closure(c) = closure_val else {
             return self.err(
                 span,
@@ -154,17 +149,12 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     }
 
     /// Fails at `span` with `msg`.
-    fn err<T>(&self, span: Span, msg: impl Into<String>) -> EResult<T, B> {
+    fn err<T>(&self, span: Span, msg: impl Into<String>) -> EResult<T> {
         Err(Flow::Err(self.diag(span, msg, None)))
     }
 
     /// Fails at `span` with `msg` and a hint.
-    fn err_hint<T>(
-        &self,
-        span: Span,
-        msg: impl Into<String>,
-        hint: Option<String>,
-    ) -> EResult<T, B> {
+    fn err_hint<T>(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> EResult<T> {
         Err(Flow::Err(self.diag(span, msg, hint)))
     }
 
@@ -189,7 +179,7 @@ pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     segs: &[String],
     args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<Result<RtVal<B>, Vec<RtVal<B>>>, B> {
+) -> EResult<Result<RtVal<B>, Vec<RtVal<B>>>> {
     let last = segs.last().map(String::as_str).unwrap_or("");
     // Built-in constructors & std helpers.
     if (segs.len() == 1 && last == "Some")
@@ -288,7 +278,7 @@ pub(crate) fn ctor_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     segs: &[String],
     args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     let last = segs.last().map(String::as_str).unwrap_or("");
     if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
         let ty = if segs.len() >= 2 {
@@ -347,11 +337,7 @@ pub(crate) fn call_closure_any<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    match &closure.inner {
-        #[cfg(feature = "dev")]
-        ClosureImpl::Tree(_) => crate::eval::call_closure(backend, closure, args, window, cx),
-        ClosureImpl::Vm(_) => crate::vm::call_closure(backend, closure, args, window, cx),
-    }
+    crate::vm::call_closure(backend, closure, args, window, cx)
 }
 
 pub(crate) fn eval_slots_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
@@ -359,7 +345,7 @@ pub(crate) fn eval_slots_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     method: &str,
     args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     let name = args.first().and_then(RtVal::as_str).map(str::to_string);
     match method {
         "take" => {
@@ -488,7 +474,7 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     method: &str,
     mut args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     if method == "use_keyed_state" {
         if args.len() != 3 {
             return rt.err(
@@ -541,7 +527,7 @@ pub(crate) fn eval_cx_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     method: &str,
     args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     if method == "notify" {
         *rt.notified() = true;
         return Ok(RtVal::Data(HotVal::Unit));
@@ -565,7 +551,7 @@ pub(crate) fn eval_state_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     method: &str,
     mut args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     match method {
         "read" => {
             let backend = rt.backend();
@@ -615,7 +601,7 @@ pub(crate) fn eval_opt_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     method: &str,
     mut args: Vec<RtVal<B>>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     match method {
         "is_some" => Ok(RtVal::Data(HotVal::Bool(opt.is_some()))),
         "is_none" => Ok(RtVal::Data(HotVal::Bool(opt.is_none()))),
@@ -839,7 +825,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     mut args: Vec<RtVal<B>>,
     turbofish: Option<&str>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     match method {
         "len" | "count" => Ok(RtVal::Data(HotVal::Int(items.len() as i64))),
         "is_empty" => Ok(RtVal::Data(HotVal::Bool(items.is_empty()))),
@@ -1204,7 +1190,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     args: Vec<RtVal<B>>,
     turbofish: Option<&str>,
     span: Span,
-) -> EResult<RtVal<B>, B> {
+) -> EResult<RtVal<B>> {
     // Delegate Option and List HotVals to their shared implementations (with O(1) fast paths
     // on `Rc<Vec<HotVal>>` for non-consuming read queries so large lists never clone).
     match val {

@@ -1,8 +1,8 @@
 //! The compiler: Rust source in, bytecode for the [`crate::vm`] out.
 //!
 //! Source is parsed with `syn` and its items lowered to a spanned syntax tree (the same front end
-//! the tree-walking interpreter reads, so both engines accept the same code and report the same
-//! syntax and "not supported" diagnostics). The code generator then turns each function into a
+//! the `#[hot_ui]` registry reads for watched files, so both report the same syntax and "not
+//! supported" diagnostics). The code generator then turns each function into a
 //! prototype: 32-bit instruction words ([`crate::vm::op`]), a constant pool, descriptor tables
 //! for calls, methods, fields (each field read with an inline-cache slot), struct literals,
 //! format strings and patterns, and a compact table from instruction to source line and column.

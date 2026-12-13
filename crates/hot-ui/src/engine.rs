@@ -55,10 +55,11 @@ use crate::backend::{Ctx, RtVal, UiBackend};
 use crate::compiler::{sandbox_violations, CompileConfig, CompileDiag};
 use crate::diag::HotDiagnostic;
 use crate::limits::EvalLimits;
+use crate::scope::FileScope;
 use crate::slots::HotSlots;
 use crate::types::TypeRegistry;
 use crate::value::HotVal;
-use crate::vm::{EngineShared, Origin, VmModule};
+use crate::vm::{EngineShared, VmModule};
 
 /// The id of a module of a [`HotEngine`] (stable across upserts of the same name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,12 +82,20 @@ impl HotEngine {
     pub fn with_config(limits: EvalLimits, config: CompileConfig) -> Self {
         HotEngine {
             config,
-            shared: Rc::new(EngineShared {
-                modules: Default::default(),
-                limits: std::cell::Cell::new(limits),
-                types: Default::default(),
-                errors: Default::default(),
-            }),
+            shared: Rc::new(EngineShared::new(limits)),
+            ids: FxHashMap::default(),
+        }
+    }
+
+    /// The engine the `#[hot_ui]` registry runs watched files on (one per thread that renders):
+    /// its limits, runtime errors and cross-file calls go through [`crate::HotRegistry`].
+    #[cfg(feature = "dev")]
+    pub(crate) fn for_registry() -> Self {
+        let mut shared = EngineShared::new(EvalLimits::DEFAULT);
+        shared.registry = true;
+        HotEngine {
+            config: CompileConfig::default(),
+            shared: Rc::new(shared),
             ids: FxHashMap::default(),
         }
     }
@@ -130,43 +139,9 @@ impl HotEngine {
             }
         }
         let path = PathBuf::from(format!("{name}.rs"));
-        let scope = crate::lower::lower_module_scope(&path, &file);
-        let mut uses = FxHashMap::default();
-        let mut declared = Vec::new();
-        collect_items(&file.items, &mut uses, &mut declared);
-        {
-            let mut types = self.shared.types.borrow_mut();
-            for old in types.names_in(name) {
-                if !declared
-                    .iter()
-                    .any(|i| item_name(i).as_deref() == Some(&*old))
-                {
-                    types.remove(name, &old);
-                }
-            }
-            types.clear_aliases(name);
-            for item in &declared {
-                match item {
-                    syn::Item::Type(alias) => types.declare_alias(name, alias),
-                    _ => {
-                        types.declare(name, item);
-                    }
-                }
-            }
-        }
-        let has_types = !declared.is_empty();
+        let scope = Arc::new(crate::lower::lower_module_scope(&path, &file));
+        install(&self.shared, name, scope);
         let rc_name: Rc<str> = Rc::from(name);
-        let module = Rc::new(VmModule::new(
-            rc_name.clone(),
-            Arc::new(scope),
-            Origin::Engine(self.shared.clone()),
-            uses,
-            has_types,
-        ));
-        self.shared
-            .modules
-            .borrow_mut()
-            .insert(rc_name.clone(), module);
         let next = ModuleId(self.ids.len() as u32);
         Ok(*self.ids.entry(rc_name).or_insert(next))
     }
@@ -299,6 +274,23 @@ impl HotEngine {
         crate::vm::run_fn(backend, &m, &ir, args, slots, window, cx)
     }
 
+    /// Runs `#[hot_ui]` function `ir` of a watched file's `scope` as one render pass.
+    #[cfg(feature = "dev")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_scoped<B: UiBackend>(
+        &self,
+        backend: &B,
+        scope: &Arc<FileScope>,
+        ir: &Arc<crate::ir::HotFnIr>,
+        args: Vec<RtVal<B>>,
+        slots: Option<&mut HotSlots<B::Element>>,
+        window: Option<&mut B::Window>,
+        cx: &mut B::Cx,
+    ) -> Result<RtVal<B>, HotDiagnostic> {
+        let m = module_for_scope(&self.shared, scope);
+        crate::vm::run_fn(backend, &m, ir, args, slots, window, cx)
+    }
+
     /// Like [`HotEngine::call`], then turns the value into the backend's element.
     #[allow(clippy::too_many_arguments)]
     pub fn render<B: UiBackend>(
@@ -337,61 +329,114 @@ impl HotEngine {
     }
 }
 
-fn item_name(item: &syn::Item) -> Option<String> {
-    match item {
-        syn::Item::Struct(s) => Some(s.ident.to_string()),
-        syn::Item::Enum(e) => Some(e.ident.to_string()),
-        _ => None,
-    }
-}
-
-fn collect_items(
-    items: &[syn::Item],
-    uses: &mut FxHashMap<String, Vec<String>>,
-    declared: &mut Vec<syn::Item>,
-) {
-    for item in items {
-        match item {
-            syn::Item::Use(u) => collect_use(&u.tree, &mut Vec::new(), uses),
-            syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Type(_) => {
-                declared.push(item.clone())
+/// Makes `scope` the current version of module `name`: its types are declared (a changed
+/// declaration gets a new type id, a removed one is forgotten), then the module replaces the
+/// previous version, which stays alive for as long as closures created from it do.
+///
+/// The one place a module version becomes current, for embedded engines and for the registry.
+pub(crate) fn install(
+    shared: &Rc<EngineShared>,
+    name: &str,
+    scope: Arc<FileScope>,
+) -> Rc<VmModule> {
+    {
+        let mut types = shared.types.borrow_mut();
+        for old in types.names_in(name) {
+            if !scope.types().iter().any(|d| *d.name == *old) {
+                types.remove(name, &old);
             }
-            syn::Item::Mod(m) => {
-                if let Some((_, inner)) = &m.content {
-                    collect_items(inner, uses, declared);
-                }
-            }
-            _ => {}
+        }
+        types.clear_aliases(name);
+        for (alias, hint) in scope.aliases() {
+            types.declare_alias_hint(name, alias, hint.clone());
+        }
+        for decl in scope.types() {
+            types.declare_decl(name, decl);
         }
     }
+    let rc_name: Rc<str> = Rc::from(name);
+    let module = Rc::new(VmModule::new(rc_name.clone(), scope, shared));
+    shared.modules.borrow_mut().insert(rc_name, module.clone());
+    module
 }
 
-fn collect_use(
-    tree: &syn::UseTree,
-    prefix: &mut Vec<String>,
-    out: &mut FxHashMap<String, Vec<String>>,
-) {
-    match tree {
-        syn::UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
-            collect_use(&p.tree, prefix, out);
-            prefix.pop();
+/// The module version of a watched file's `scope`: the current version when `scope` is the
+/// newest this engine has seen of that file (installing it if it is new), otherwise the older
+/// version (a view's last-known-good one) it was, kept while it is in use.
+#[cfg(feature = "dev")]
+pub(crate) fn module_for_scope(shared: &Rc<EngineShared>, scope: &Arc<FileScope>) -> Rc<VmModule> {
+    let name = scope.path().display().to_string();
+    let current = shared.modules.borrow().get(name.as_str()).cloned();
+    if let Some(m) = &current {
+        if Arc::ptr_eq(&m.scope, scope) {
+            return m.clone();
         }
-        syn::UseTree::Name(n) => {
-            let mut full = prefix.clone();
-            full.push(n.ident.to_string());
-            out.insert(n.ident.to_string(), full);
-        }
-        syn::UseTree::Rename(r) => {
-            let mut full = prefix.clone();
-            full.push(r.ident.to_string());
-            out.insert(r.rename.to_string(), full);
-        }
-        syn::UseTree::Group(g) => {
-            for t in &g.items {
-                collect_use(t, prefix, out);
-            }
-        }
-        syn::UseTree::Glob(_) => {}
+    }
+    let key = Arc::as_ptr(scope) as usize;
+    if let Some(m) = shared.versions.borrow().get(&key) {
+        return m.clone();
+    }
+    let newer = current
+        .as_ref()
+        .is_none_or(|m| scope.version() > m.scope.version());
+    let module = if newer {
+        install(shared, &name, scope.clone())
+    } else {
+        Rc::new(VmModule::new(
+            Rc::from(name.as_str()),
+            scope.clone(),
+            shared,
+        ))
+    };
+    let mut versions = shared.versions.borrow_mut();
+    // Only the registry (and this map) can hold a scope; closures hold their module instead.
+    versions.retain(|_, m| Arc::strong_count(&m.scope) > 1);
+    if let Some(old) = current.filter(|_| newer) {
+        versions.insert(Arc::as_ptr(&old.scope) as usize, old);
+    }
+    if !newer {
+        versions.insert(key, module.clone());
+    }
+    module
+}
+
+#[cfg(all(test, feature = "dev"))]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn scope(src: &str) -> Arc<FileScope> {
+        let (scope, errors) = crate::lower::lower_file_scope(Path::new("w.rs"), src).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        Arc::new(scope)
+    }
+
+    #[test]
+    fn watched_file_versions_are_installed_in_order_and_released_with_their_scope() {
+        let engine = HotEngine::for_registry();
+        let src = |n: u32| format!("struct S{n} {{ a: i64 }}\n#[hot_ui] fn v() -> i64 {{ {n} }}");
+        let one = scope(&src(1));
+        let two = scope(&src(2));
+        let m2 = module_for_scope(&engine.shared, &two);
+        // The older version runs as itself and does not replace the newer one.
+        let m1 = module_for_scope(&engine.shared, &one);
+        assert!(Arc::ptr_eq(&m1.scope, &one));
+        let current = engine.shared.modules.borrow().get("w.rs").cloned().unwrap();
+        assert!(Rc::ptr_eq(&current, &m2));
+        assert!(engine.shared.types.borrow().lookup("w.rs", "S2").is_some());
+        assert!(engine.shared.types.borrow().lookup("w.rs", "S1").is_none());
+        // Asking again reuses the compiled version.
+        assert!(Rc::ptr_eq(&module_for_scope(&engine.shared, &one), &m1));
+        // A newer scope replaces the current one; the version the registry let go of is dropped.
+        drop((m1, one));
+        let three = scope(&src(3));
+        module_for_scope(&engine.shared, &three);
+        let versions = engine.shared.versions.borrow();
+        assert_eq!(
+            versions.len(),
+            1,
+            "only the replaced version, which `two` still holds"
+        );
+        assert!(versions.values().all(|m| Arc::ptr_eq(&m.scope, &two)));
     }
 }

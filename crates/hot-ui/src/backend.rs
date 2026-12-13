@@ -181,28 +181,16 @@ impl<'a, B: UiBackend> Ctx<'a, B> {
     }
 }
 
-/// An interpreted closure: its parameters, body and captured values.
+/// An interpreted closure: its compiled body, the version of the module it was created in, and
+/// its captured values.
 pub struct HotClosure<B: UiBackend> {
-    pub(crate) inner: ClosureImpl<B>,
-}
-
-/// The engine a closure belongs to, with what that engine needs to run it.
-pub(crate) enum ClosureImpl<B: UiBackend> {
-    /// A closure of the tree-walking interpreter.
-    #[cfg(feature = "dev")]
-    Tree(crate::eval::TreeClosure<B>),
-    /// A closure of the bytecode VM.
-    Vm(crate::vm::VmClosure<B>),
+    pub(crate) inner: crate::vm::VmClosure<B>,
 }
 
 impl<B: UiBackend> HotClosure<B> {
     /// How many parameters the closure takes.
     pub fn arity(&self) -> usize {
-        match &self.inner {
-            #[cfg(feature = "dev")]
-            ClosureImpl::Tree(t) => t.params.len(),
-            ClosureImpl::Vm(v) => v.arity(),
-        }
+        self.inner.arity()
     }
 }
 

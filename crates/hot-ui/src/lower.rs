@@ -194,8 +194,60 @@ fn collect_items_mode(
                     collect_items_mode(path, inner, collect_helpers, engine, out, errors);
                 }
             }
+            syn::Item::Struct(_) | syn::Item::Enum(_) if !has_cfg_test_attr(item_attrs(item)) => {
+                if let Some(decl) = crate::types::TypeDecl::from_syn(item) {
+                    out.types.retain(|d| d.name != decl.name);
+                    out.types.push(decl);
+                }
+            }
+            syn::Item::Type(alias) if !has_cfg_test_attr(&alias.attrs) => {
+                let name = alias.ident.to_string();
+                out.aliases.retain(|(n, _)| *n != name);
+                out.aliases
+                    .push((name, crate::types::TypeHint::from_syn(&alias.ty)));
+            }
+            syn::Item::Use(u) if engine => collect_use(&u.tree, &mut Vec::new(), &mut out.uses),
             _ => {}
         }
+    }
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Struct(s) => &s.attrs,
+        syn::Item::Enum(e) => &e.attrs,
+        _ => &[],
+    }
+}
+
+/// Records the names a `use` tree brings into scope, with the full path of each.
+fn collect_use(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut std::collections::HashMap<String, Vec<String>>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.clone();
+            full.push(n.ident.to_string());
+            out.insert(n.ident.to_string(), full);
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.clone();
+            full.push(r.ident.to_string());
+            out.insert(r.rename.to_string(), full);
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                collect_use(t, prefix, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
     }
 }
 

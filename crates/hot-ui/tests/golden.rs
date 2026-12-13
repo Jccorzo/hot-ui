@@ -2,9 +2,9 @@
 //! again. The element trees, the actions the views emitted and every diagnostic recorded are
 //! compared with the snapshot files in `tests/golden/`, one per case.
 //!
-//! The snapshots were written by the tree-walking interpreter that came before the bytecode VM,
-//! so they pin its behaviour: the VM must render the same trees and report the same diagnostics
-//! (file, line, column, message and hint). A case whose output changes on purpose is rewritten
+//! The snapshots were first written by the tree-walking interpreter that came before the
+//! bytecode VM, so they pin its behaviour: the VM renders the same trees and reports the same
+//! diagnostics (file, line, column, message and hint). A case whose output changes on purpose is rewritten
 //! with `HOT_UI_BLESS=1 cargo test -p hot-ui --features dev --test golden`; review the diff of
 //! the snapshot before committing it.
 
@@ -140,16 +140,6 @@ fn run(src: &str) -> String {
     let _ = writeln!(out, "== diagnostics after events");
     diagnostics(&mut out);
     out
-}
-
-/// The engine the snapshots are compared against: the tree-walker, or the VM when
-/// `HOT_UI_GOLDEN_ENGINE=vm`.
-fn select_engine() {
-    use hot_ui::registry::{set_engine, EngineKind};
-    match std::env::var("HOT_UI_GOLDEN_ENGINE").as_deref() {
-        Ok("vm") => set_engine(EngineKind::Vm),
-        _ => set_engine(EngineKind::TreeWalker),
-    }
 }
 
 fn slug(name: &str) -> String {
@@ -555,7 +545,6 @@ const MORE_CASES: &[(&str, &str, &str, &str)] = &[
 fn the_corpus_matches_its_snapshots() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    select_engine();
     let mut failures = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut record = |name: &str, res: Option<String>| {

@@ -15,17 +15,9 @@ use std::collections::HashMap;
 #[cfg(feature = "dev")]
 use hot_ui::{Ctx, HostTable, HotDiagnostic, LocalStateHandle, RtVal, UiBackend};
 
-/// Resets the registry for one test and selects the engine this test binary runs on: the
-/// bytecode VM in the `vm_*` binaries (which run the same suites again), the tree-walker
-/// otherwise.
+/// Resets the registry for one test.
 #[cfg(feature = "dev")]
 pub fn reset_registry() {
-    use hot_ui::registry::{set_engine, EngineKind};
-    if env!("CARGO_CRATE_NAME").starts_with("vm_") {
-        set_engine(EngineKind::Vm);
-    } else {
-        set_engine(EngineKind::TreeWalker);
-    }
     hot_ui::HotRegistry::global().reset_for_test();
 }
 

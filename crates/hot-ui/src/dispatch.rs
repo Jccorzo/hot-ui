@@ -413,8 +413,7 @@ fn run_with_backend_entry<B: UiBackend>(
     }
 }
 
-/// Runs a `#[hot_ui]` function as one render pass on the selected engine (see
-/// [`crate::registry::engine`]).
+/// Runs a `#[hot_ui]` function as one render pass on this thread's registry engine.
 fn eval_entry<B: UiBackend>(
     backend: &B,
     scope: &Arc<FileScope>,
@@ -424,20 +423,18 @@ fn eval_entry<B: UiBackend>(
     mut window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<B::Element, HotDiagnostic> {
-    if crate::registry::engine() == crate::registry::EngineKind::TreeWalker {
-        return crate::eval::eval_fn_in_scope(backend, scope, ir, args, slots, window, cx);
-    }
-    let module = crate::vm::registry_module(scope);
     let mut slots = slots;
-    let val = crate::vm::run_fn(
-        backend,
-        &module,
-        ir,
-        args,
-        slots.as_deref_mut(),
-        window.as_deref_mut(),
-        cx,
-    )?;
+    let val = crate::registry::with_engine(|engine| {
+        engine.run_scoped(
+            backend,
+            scope,
+            ir,
+            args,
+            slots.as_deref_mut(),
+            window.as_deref_mut(),
+            cx,
+        )
+    })?;
     if let Some(slots) = slots.as_deref() {
         let remaining = slots.remaining();
         if !remaining.is_empty() {

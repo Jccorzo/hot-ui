@@ -10,12 +10,9 @@
 //! zero, integer overflow, a bad index or cast, `unwrap` on `None`, and reading a value that was
 //! moved away are diagnostics with the line and column of the instruction, never panics.
 //!
-//! Values are [`RtVal`]s, the same values the tree-walking interpreter and every backend use.
+//! Values are [`RtVal`]s, the values every backend uses.
 //! Elements under construction can only move: reading one moves it out of its slot, and reading
 //! the slot again is a "use of moved value" diagnostic.
-
-// Without `dev` there is one closure kind and one module origin.
-#![cfg_attr(not(feature = "dev"), allow(irrefutable_let_patterns))]
 
 pub mod op;
 
@@ -27,7 +24,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use crate::backend::{ClosureImpl, Ctx, HotClosure, RtVal, UiBackend};
+use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, Proto};
 use crate::diag::{HotDiagnostic, Span};
@@ -50,61 +47,80 @@ fn stack_position() -> usize {
     std::hint::black_box(&probe) as *const u8 as usize
 }
 
-/// Where a module came from: the `#[hot_ui]` registry or an embedded engine.
-pub(crate) enum Origin {
-    /// A file of the development registry.
-    #[cfg(feature = "dev")]
-    Registry,
-    /// A module of a [`crate::HotEngine`].
-    Engine(Rc<EngineShared>),
-}
-
 /// What the modules of one engine share.
 pub(crate) struct EngineShared {
+    /// The current version of each module, by name (a watched file's name is its path).
     pub modules: RefCell<FxHashMap<Rc<str>, Rc<VmModule>>>,
+    /// Older versions of watched files that the registry still keeps (a view's last-known-good
+    /// version), by the address of their scope. An entry holds its scope, so the address stays
+    /// unique while it is here; it is dropped once the registry lets go of the scope.
+    #[cfg(feature = "dev")]
+    pub versions: RefCell<FxHashMap<usize, Rc<VmModule>>>,
     pub limits: std::cell::Cell<EvalLimits>,
     pub types: RefCell<TypeRegistry>,
     pub errors: RefCell<Vec<HotDiagnostic>>,
+    /// This is the engine of the `#[hot_ui]` registry on this thread: limits, runtime errors and
+    /// calls to other watched files go through [`crate::HotRegistry`].
+    #[cfg(feature = "dev")]
+    pub registry: bool,
 }
 
-/// One version of one module (a file of the registry or an engine module), with its functions
-/// compiled on first call.
+impl EngineShared {
+    pub(crate) fn new(limits: EvalLimits) -> Self {
+        EngineShared {
+            modules: Default::default(),
+            #[cfg(feature = "dev")]
+            versions: Default::default(),
+            limits: std::cell::Cell::new(limits),
+            types: Default::default(),
+            errors: Default::default(),
+            #[cfg(feature = "dev")]
+            registry: false,
+        }
+    }
+
+    #[cfg(feature = "dev")]
+    fn is_registry(&self) -> bool {
+        self.registry
+    }
+
+}
+
+/// One version of one module (a watched file or an engine module), with its functions compiled
+/// on first call.
 pub(crate) struct VmModule {
     pub name: Rc<str>,
     pub scope: Arc<FileScope>,
     pub file: Arc<Path>,
-    pub origin: Origin,
-    /// `use` aliases: local name -> `[module, item]`.
-    pub uses: FxHashMap<String, Vec<String>>,
+    /// The engine the module belongs to (weak: a closure that outlives its engine fails cleanly).
+    engine: std::rc::Weak<EngineShared>,
     pub has_types: bool,
     fns: RefCell<FxHashMap<usize, Result<Rc<Proto>, HotDiagnostic>>>,
     consts: RefCell<FxHashMap<String, Result<Rc<Proto>, HotDiagnostic>>>,
 }
 
 impl VmModule {
-    pub(crate) fn new(
-        name: Rc<str>,
-        scope: Arc<FileScope>,
-        origin: Origin,
-        uses: FxHashMap<String, Vec<String>>,
-        has_types: bool,
-    ) -> Self {
+    pub(crate) fn new(name: Rc<str>, scope: Arc<FileScope>, engine: &Rc<EngineShared>) -> Self {
         let file: Arc<Path> = Arc::from(scope.path());
+        let has_types = !scope.types().is_empty() || !scope.aliases().is_empty();
         VmModule {
             name,
             scope,
             file,
-            origin,
-            uses,
+            engine: Rc::downgrade(engine),
             has_types,
             fns: RefCell::new(FxHashMap::default()),
             consts: RefCell::new(FxHashMap::default()),
         }
     }
 
+    pub(crate) fn engine(&self) -> Option<Rc<EngineShared>> {
+        self.engine.upgrade()
+    }
+
     fn with_ctx<T>(&self, f: impl FnOnce(&ModuleCtx<'_>) -> T) -> T {
-        match &self.origin {
-            Origin::Engine(shared) if self.has_types => {
+        match self.engine() {
+            Some(shared) if self.has_types => {
                 let types = shared.types.borrow();
                 f(&ModuleCtx {
                     scope: &self.scope,
@@ -160,20 +176,22 @@ impl VmModule {
     }
 
     fn limits(&self) -> EvalLimits {
-        match &self.origin {
+        match self.engine() {
             #[cfg(feature = "dev")]
-            Origin::Registry => crate::registry::HotRegistry::global().limits(),
-            Origin::Engine(s) => s.limits.get(),
+            Some(s) if s.is_registry() => crate::registry::HotRegistry::global().limits(),
+            Some(s) => s.limits.get(),
+            None => EvalLimits::DEFAULT,
         }
     }
 
     fn record_error(&self, d: &HotDiagnostic) {
-        match &self.origin {
+        match self.engine() {
             #[cfg(feature = "dev")]
-            Origin::Registry => {
+            Some(s) if s.is_registry() => {
                 crate::registry::HotRegistry::global().record_runtime_error(d.clone())
             }
-            Origin::Engine(s) => s.errors.borrow_mut().push(d.clone()),
+            Some(s) => s.errors.borrow_mut().push(d.clone()),
+            None => {}
         }
     }
 }
@@ -325,16 +343,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn fail<T>(&self, span: Span, msg: impl Into<String>) -> EResult<T, B> {
+    fn fail<T>(&self, span: Span, msg: impl Into<String>) -> EResult<T> {
         Err(Flow::Err(self.mk_diag(span, msg, None)))
     }
 
-    fn limit(&self, e: HotEvalError) -> Flow<B> {
+    fn limit(&self, e: HotEvalError) -> Flow {
         Flow::Err(e.to_diagnostic(&self.cur_file()))
     }
 
     #[inline]
-    fn tick(&mut self, span: Span) -> EResult<(), B> {
+    fn tick(&mut self, span: Span) -> EResult<()> {
         if self.fuel == 0 {
             let budget = match self.kind {
                 FuelKind::Render => self.limits.max_render_ops,
@@ -350,7 +368,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
-    fn enter_call(&mut self, span: Span) -> EResult<(), B> {
+    fn enter_call(&mut self, span: Span) -> EResult<()> {
         self.tick(span)?;
         let max = self.limits.max_call_depth;
         if self.depth >= usize::from(max) {
@@ -360,7 +378,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
-    fn alloc(&mut self, bytes: usize, span: Span) -> EResult<(), B> {
+    fn alloc(&mut self, bytes: usize, span: Span) -> EResult<()> {
         self.heap += bytes as u128;
         let max = self.limits.max_heap_bytes;
         if self.heap > max as u128 {
@@ -373,7 +391,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
-    fn vm_check_len(&self, len: u128, span: Span) -> EResult<(), B> {
+    fn vm_check_len(&self, len: u128, span: Span) -> EResult<()> {
         let max = self.limits.max_collection_len;
         if len > max as u128 {
             return Err(self.limit(HotEvalError::CollectionLimitExceeded {
@@ -385,7 +403,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
-    fn vm_check_str(&self, len: u128, span: Span) -> EResult<(), B> {
+    fn vm_check_str(&self, len: u128, span: Span) -> EResult<()> {
         let max = self.limits.max_string_bytes;
         if len > max as u128 {
             return Err(self.limit(HotEvalError::StringLimitExceeded {
@@ -408,7 +426,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         arg_locals: &[Option<u16>],
         span: Span,
         boundary: bool,
-    ) -> EResult<(), B> {
+    ) -> EResult<()> {
         if argc != proto.nparams as usize {
             return Err(Flow::Err(self.mk_diag(
                 span,
@@ -450,10 +468,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         argc: usize,
         span: Span,
         boundary: bool,
-    ) -> EResult<(), B> {
-        let ClosureImpl::Vm(c) = &closure.inner else {
-            return self.fail(span, "this closure was made by another engine");
-        };
+    ) -> EResult<()> {
+        let c = &closure.inner;
         if c.proto.nparams as usize != argc {
             return self.fail(
                 span,
@@ -496,7 +512,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         closure: &HotClosure<B>,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<(RtVal<B>, Option<RtVal<B>>), B> {
+    ) -> EResult<(RtVal<B>, Option<RtVal<B>>)> {
         if stack_position().abs_diff(self.stack_base) > STACK_BUDGET_BYTES {
             let max = self.limits.max_call_depth;
             return Err(self.limit(HotEvalError::CallDepthExceeded { span, max }));
@@ -514,7 +530,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     // ---- the interpreter loop ----
 
-    fn run(&mut self) -> EResult<RtVal<B>, B> {
+    fn run(&mut self) -> EResult<RtVal<B>> {
         'frames: loop {
             let fi = self.frames.len() - 1;
             let proto = self.frames[fi].proto.clone();
@@ -932,11 +948,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
                         self.stack.push(RtVal::Closure(Rc::new(HotClosure {
-                            inner: ClosureImpl::Vm(VmClosure {
+                            inner: VmClosure {
                                 proto: child,
                                 module: module.clone(),
                                 captured: RefCell::new(caps),
-                            }),
+                            },
                         })));
                     }
                     Op::Match => {
@@ -1046,7 +1062,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     /// Returns from the top frame with the value on top of the stack. `Some` when the frame
     /// ended the current run.
-    fn do_return(&mut self) -> EResult<Option<RtVal<B>>, B> {
+    fn do_return(&mut self) -> EResult<Option<RtVal<B>>> {
         let v = self.pop();
         let frame = self.frames.pop().expect("frame");
         if frame.counted {
@@ -1096,7 +1112,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
         span: Span,
-    ) -> EResult<Option<PathOut<B>>, B> {
+    ) -> EResult<Option<PathOut<B>>> {
         let Some((key, item)) = module.scope.resolve_const(segs) else {
             return Ok(None);
         };
@@ -1124,7 +1140,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
         span: Span,
-    ) -> EResult<PathOut<B>, B> {
+    ) -> EResult<PathOut<B>> {
         if (segs.len() == 1 && segs[0] == "None")
             || (segs.len() == 2 && segs[0] == "Option" && segs[1] == "None")
         {
@@ -1169,10 +1185,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
     ) -> Option<(Rc<VmModule>, Vec<String>)> {
-        let Origin::Engine(shared) = &module.origin else {
-            return None;
-        };
-        let mut full: Vec<String> = match module.uses.get(&segs[0]) {
+        let shared = module.engine()?;
+        let mut full: Vec<String> = match module.scope.uses().get(&segs[0]) {
             Some(target) => target
                 .iter()
                 .cloned()
@@ -1200,7 +1214,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         desc: &crate::compiler::CallDesc,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<CallOut<B>, B> {
+    ) -> EResult<CallOut<B>> {
         let segs = &desc.path[..];
         if let Some(f) = self.backend.host().exact_function(segs) {
             let mut ctx = self.ctx_now();
@@ -1249,16 +1263,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
             #[cfg(feature = "dev")]
-            if matches!(module.origin, Origin::Registry) {
+            if let Some(shared) = module.engine().filter(|s| s.is_registry()) {
                 if let Some((scope, ir)) =
                     crate::registry::HotRegistry::global().sibling_scoped(&module.file, segs)
                 {
-                    let m = registry_module(&scope);
+                    let m = crate::engine::module_for_scope(&shared, &scope);
                     let p = m.proto(&ir).map_err(Flow::Err)?;
                     return Ok(CallOut::Fn(m, p, args));
                 }
             }
-            if let (Origin::Engine(shared), [ty, f]) = (&module.origin, segs) {
+            if let (Some(shared), [ty, f]) = (module.engine(), segs) {
                 if f == "default" && args.is_empty() && module.has_types {
                     let types = shared.types.borrow();
                     if let Some(v) = types
@@ -1273,7 +1287,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         rt::ctor_call(self, segs, args, span).map(CallOut::Value)
     }
 
-    fn not_lowerable(&self, segs: &[String], why: &NotLowerable, span: Span) -> Flow<B> {
+    fn not_lowerable(&self, segs: &[String], why: &NotLowerable, span: Span) -> Flow {
         Flow::Err(
             self.mk_diag(
                 span,
@@ -1300,9 +1314,6 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         recv: &RtVal<B>,
         method: &str,
     ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
-        if !matches!(module.origin, Origin::Engine(_)) {
-            return None;
-        }
         let ty = match recv.as_hot()? {
             HotVal::Struct(s) => s.name.to_string(),
             HotVal::Enum { ty, .. } if !ty.is_empty() => ty.to_string(),
@@ -1332,7 +1343,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         ix: usize,
         v: RtVal<B>,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
+    ) -> EResult<RtVal<B>> {
         let fd = &proto.fields[ix];
         let member = &*fd.name;
         match v {
@@ -1388,7 +1399,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn get_index(&mut self, b: RtVal<B>, ix: RtVal<B>, span: Span) -> EResult<RtVal<B>, B> {
+    fn get_index(&mut self, b: RtVal<B>, ix: RtVal<B>, span: Span) -> EResult<RtVal<B>> {
         let ix = ix.as_hot().and_then(HotVal::as_int).unwrap_or_default() as usize;
         match b {
             RtVal::Data(HotVal::List(items)) => match items.get(ix) {
@@ -1419,7 +1430,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         to: Option<i64>,
         inclusive: bool,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
+    ) -> EResult<RtVal<B>> {
         let start_opt = from.map(|v| v.max(0) as usize);
         let end_opt = to.map(|v| v.max(0) as usize);
         let bounds = |len: usize| -> Result<(usize, usize), String> {
@@ -1470,7 +1481,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn make_struct(&mut self, proto: &Proto, ix: usize, span: Span) -> EResult<RtVal<B>, B> {
+    fn make_struct(&mut self, proto: &Proto, ix: usize, span: Span) -> EResult<RtVal<B>> {
         let desc = &proto.structs[ix];
         let rest = if desc.has_rest {
             Some(self.pop())
@@ -1572,7 +1583,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         &mut self,
         module: &Rc<VmModule>,
         segs: &[String],
-    ) -> EResult<Option<RtVal<B>>, B> {
+    ) -> EResult<Option<RtVal<B>>> {
         match self.scope_const(module, segs, Span::default())? {
             Some(PathOut::Value(v)) => Ok(Some(v)),
             Some(PathOut::Frame(m, p)) => Ok(Some(self.run_fn_nested(m, p, Span::default())?)),
@@ -1580,7 +1591,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn run_fn_nested(&mut self, m: Rc<VmModule>, p: Rc<Proto>, span: Span) -> EResult<RtVal<B>, B> {
+    fn run_fn_nested(&mut self, m: Rc<VmModule>, p: Rc<Proto>, span: Span) -> EResult<RtVal<B>> {
         self.push_fn_frame(m, p, 0, &[], span, true)?;
         self.run()
     }
@@ -1591,7 +1602,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         base: usize,
         fd: &FormatDesc,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
+    ) -> EResult<RtVal<B>> {
         let named = self.stack.split_off(self.stack.len() - fd.nnamed);
         let pos = self.stack.split_off(self.stack.len() - fd.npos);
         let mut out = String::new();
@@ -1664,7 +1675,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         mut args: Vec<RtVal<B>>,
         turbofish: Option<&str>,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
+    ) -> EResult<RtVal<B>> {
         match (&recv, method) {
             (RtVal::Node(_), "when") => {
                 if args.len() != 2 {
@@ -1802,8 +1813,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         method: &str,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<RtVal<B>, B> {
-        let grow = |vm: &Self, items: usize, bytes: usize| -> EResult<(), B> {
+    ) -> EResult<RtVal<B>> {
+        let grow = |vm: &Self, items: usize, bytes: usize| -> EResult<()> {
             match &vm.stack[at] {
                 RtVal::Data(HotVal::List(v)) => {
                     vm.vm_check_len(v.len() as u128 + items as u128, span)
@@ -2012,7 +2023,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         &mut self,
         module: &Rc<VmModule>,
         segs: &[String],
-    ) -> EResult<Option<HotVal>, B> {
+    ) -> EResult<Option<HotVal>> {
         let v = match self.scope_const(module, segs, Span::default()) {
             Ok(Some(PathOut::Value(v))) => Some(v),
             Ok(Some(PathOut::Frame(m, p))) => self.run_fn_nested(m, p, Span::default()).ok(),
@@ -2027,7 +2038,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         base: usize,
         pat: &Pat,
         val: RtVal<B>,
-    ) -> EResult<bool, B> {
+    ) -> EResult<bool> {
         Ok(match pat {
             Pat::Wild | Pat::Rest => true,
             Pat::Const(segs) => {
@@ -2172,7 +2183,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         base: usize,
         pats: &[Pat],
         items: Vec<RtVal<B>>,
-    ) -> EResult<bool, B> {
+    ) -> EResult<bool> {
         let rest = pats.iter().position(|p| matches!(p, Pat::Rest));
         match rest {
             None => {
@@ -2246,11 +2257,11 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
         self.mk_diag(span, msg, hint)
     }
 
-    fn check_len(&self, len: u128, span: Span) -> EResult<(), B> {
+    fn check_len(&self, len: u128, span: Span) -> EResult<()> {
         self.vm_check_len(len, span)
     }
 
-    fn check_str(&self, len: u128, span: Span) -> EResult<(), B> {
+    fn check_str(&self, len: u128, span: Span) -> EResult<()> {
         self.vm_check_str(len, span)
     }
 
@@ -2259,7 +2270,7 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
         closure: &HotClosure<B>,
         args: Vec<RtVal<B>>,
         span: Span,
-    ) -> EResult<(RtVal<B>, Option<RtVal<B>>), B> {
+    ) -> EResult<(RtVal<B>, Option<RtVal<B>>)> {
         self.run_closure_nested(closure, args, span)
     }
 }
@@ -2314,26 +2325,6 @@ fn pat_matches_ref<B: UiBackend>(pat: &Pat, val: &RtVal<B>) -> bool {
     }
 }
 
-fn flow_to_diag<B: UiBackend>(
-    flow: Flow<B>,
-    file: &Path,
-    span: Span,
-) -> Result<RtVal<B>, HotDiagnostic> {
-    let d = |m: &str| HotDiagnostic {
-        file: file.to_path_buf(),
-        line: span.line,
-        col: span.col,
-        message: m.to_string(),
-        hint: None,
-    };
-    match flow {
-        Flow::Err(d) => Err(d),
-        Flow::Return(v) => Ok(v),
-        Flow::Break(_) => Err(d("`break` outside of a loop")),
-        Flow::Continue => Err(d("`continue` outside of a loop")),
-    }
-}
-
 /// Runs function `ir` of `module` as one render pass and returns its value.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_fn<B: UiBackend>(
@@ -2383,11 +2374,10 @@ pub(crate) fn run_fn<B: UiBackend>(
         counted: false,
     });
     let res = vm.run();
-    let file = module.file.clone();
     vm.finish();
     match res {
         Ok(v) => Ok(v),
-        Err(flow) => flow_to_diag(flow, &file, ir.span),
+        Err(Flow::Err(d)) => Err(d),
     }
 }
 
@@ -2400,9 +2390,7 @@ pub(crate) fn call_closure<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    let ClosureImpl::Vm(c) = &closure.inner else {
-        return Err("this closure was made by another engine".into());
-    };
+    let c = &closure.inner;
     let module = c.module.clone();
     let span = c.proto.span;
     let mut vm = Vm::new(
@@ -2418,46 +2406,9 @@ pub(crate) fn call_closure<B: UiBackend>(
     vm.finish();
     match res {
         Ok(v) => Ok(v),
-        Err(flow) => match flow_to_diag(flow, &module.file, span) {
-            Ok(v) => Ok(v),
-            Err(d) => {
-                module.record_error(&d);
-                Err(d.one_line())
-            }
-        },
-    }
-}
-
-#[cfg(feature = "dev")]
-type RegistryEntry = (std::sync::Weak<FileScope>, Rc<VmModule>);
-
-#[cfg(feature = "dev")]
-thread_local! {
-    static REGISTRY_MODULES: RefCell<FxHashMap<usize, RegistryEntry>> =
-        RefCell::new(FxHashMap::default());
-}
-
-/// The compiled module of one version of a registry file (kept while that version is alive).
-#[cfg(feature = "dev")]
-pub(crate) fn registry_module(scope: &Arc<FileScope>) -> Rc<VmModule> {
-    let key = Arc::as_ptr(scope) as usize;
-    REGISTRY_MODULES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some((weak, m)) = map.get(&key) {
-            if weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, scope)) {
-                return m.clone();
-            }
+        Err(Flow::Err(d)) => {
+            module.record_error(&d);
+            Err(d.one_line())
         }
-        map.retain(|_, (w, _)| w.strong_count() > 0);
-        let name: Rc<str> = Rc::from(scope.path().display().to_string());
-        let m = Rc::new(VmModule::new(
-            name,
-            scope.clone(),
-            Origin::Registry,
-            FxHashMap::default(),
-            false,
-        ));
-        map.insert(key, (Arc::downgrade(scope), m.clone()));
-        m
-    })
+    }
 }

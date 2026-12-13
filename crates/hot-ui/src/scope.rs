@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ir::{BinOp, ExprIr, ExprKind, HotFnIr, LitIr, Span, UnOp};
+use crate::types::{TypeDecl, TypeHint};
 
 /// Why an item of a file cannot be interpreted, and where. Recorded when the file is reloaded;
 /// reported only when a run actually uses the item.
@@ -51,10 +52,20 @@ pub enum ScopeConst {
 pub struct FileScope {
     path: PathBuf,
     generation: u64,
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    version: u64,
     entry_fns: HashMap<String, Arc<HotFnIr>>,
     helper_fns: HashMap<String, ScopeFn>,
     assoc_fns: HashMap<(String, String), ScopeFn>,
     consts: HashMap<String, ScopeConst>,
+    types: Vec<TypeDecl>,
+    aliases: Vec<(String, TypeHint)>,
+    uses: HashMap<String, Vec<String>>,
+}
+
+fn next_scope_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl FileScope {
@@ -63,16 +74,41 @@ impl FileScope {
         FileScope {
             path: path.to_path_buf(),
             generation: 0,
+            version: next_scope_version(),
             entry_fns: HashMap::new(),
             helper_fns: HashMap::new(),
             assoc_fns: HashMap::new(),
             consts: HashMap::new(),
+            types: Vec::new(),
+            aliases: Vec::new(),
+            uses: HashMap::new(),
         }
+    }
+
+    /// The structs and enums the file declares.
+    pub fn types(&self) -> &[TypeDecl] {
+        &self.types
+    }
+
+    /// The `type Name = ..;` aliases the file declares.
+    pub fn aliases(&self) -> &[(String, TypeHint)] {
+        &self.aliases
+    }
+
+    /// The `use` imports: local name to full path.
+    pub fn uses(&self) -> &HashMap<String, Vec<String>> {
+        &self.uses
     }
 
     /// The source file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Orders the scopes built in this process: a scope built later has a higher version.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    pub(crate) fn version(&self) -> u64 {
+        self.version
     }
 
     /// The registry generation this scope was installed at.
@@ -187,6 +223,9 @@ pub(crate) struct ScopeBuilder {
     pub(crate) assoc: Vec<((String, String), ScopeFn)>,
     /// `(key, initializer or why it did not lower, where the const is declared)`.
     pub(crate) consts: Vec<(String, Result<ExprIr, NotLowerable>, Span)>,
+    pub(crate) types: Vec<TypeDecl>,
+    pub(crate) aliases: Vec<(String, TypeHint)>,
+    pub(crate) uses: HashMap<String, Vec<String>>,
 }
 
 impl ScopeBuilder {
@@ -208,6 +247,9 @@ impl ScopeBuilder {
             scope.assoc_fns.insert(key, f);
         }
         scope.consts = fold_consts(self.consts);
+        scope.types = self.types;
+        scope.aliases = self.aliases;
+        scope.uses = self.uses;
         scope
     }
 }

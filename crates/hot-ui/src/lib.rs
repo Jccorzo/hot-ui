@@ -28,8 +28,6 @@ pub mod diag;
 pub mod dispatch;
 #[cfg(feature = "vm")]
 pub mod engine;
-#[cfg(feature = "dev")]
-pub mod eval;
 #[cfg(feature = "vm")]
 mod fmtspec;
 #[cfg(feature = "vm")]

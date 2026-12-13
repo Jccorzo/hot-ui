@@ -1,6 +1,5 @@
 == reload
 Ok(())
 == tree
-div#compiled(Ledger)
+div(("Ledger", 3, 9, 5, 0, 0))
 == diagnostics
-golden.rs:9:73: unknown field `.title` on struct

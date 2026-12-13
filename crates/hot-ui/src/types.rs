@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
@@ -193,7 +194,7 @@ impl TypeHint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FieldDef {
     /// The field name (`"0"`, `"1"` for tuple fields).
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     /// Its declared type.
     pub hint: TypeHint,
 }
@@ -212,7 +213,7 @@ pub enum FieldsDef {
 impl FieldsDef {
     fn from_syn(fields: &syn::Fields) -> FieldsDef {
         let def = |name: String, f: &syn::Field| FieldDef {
-            name: Rc::from(name),
+            name: Arc::from(name),
             hint: TypeHint::from_syn(&f.ty),
         };
         match fields {
@@ -251,7 +252,7 @@ impl FieldsDef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VariantDef {
     /// The variant name.
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     /// Its fields.
     pub fields: FieldsDef,
 }
@@ -271,6 +272,67 @@ pub enum TypeKind {
         /// The variant marked `#[default]`.
         default_variant: Option<usize>,
     },
+}
+
+/// A struct or enum declaration as written in a module, before the registry gives it a
+/// [`TypeId`]. Plain data, so a declaration read on one thread can be declared on another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeDecl {
+    /// The type name.
+    pub name: String,
+    /// Struct or enum, with fields or variants.
+    pub kind: TypeKind,
+    /// Whether it has `#[derive(Default)]`.
+    pub derives_default: bool,
+}
+
+impl TypeDecl {
+    /// The declaration of a struct or enum item (`None` for any other item).
+    pub fn from_syn(item: &syn::Item) -> Option<TypeDecl> {
+        let (ident, attrs, kind) = match item {
+            syn::Item::Struct(s) => (
+                &s.ident,
+                &s.attrs,
+                TypeKind::Struct {
+                    fields: FieldsDef::from_syn(&s.fields),
+                },
+            ),
+            syn::Item::Enum(e) => (
+                &e.ident,
+                &e.attrs,
+                TypeKind::Enum {
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| VariantDef {
+                            name: Arc::from(v.ident.to_string()),
+                            fields: FieldsDef::from_syn(&v.fields),
+                        })
+                        .collect(),
+                    default_variant: e
+                        .variants
+                        .iter()
+                        .position(|v| v.attrs.iter().any(|a| a.path().is_ident("default"))),
+                },
+            ),
+            _ => return None,
+        };
+        let derives_default = attrs.iter().any(|a| {
+            a.path().is_ident("derive")
+                && a.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|ps| {
+                    ps.iter()
+                        .any(|p| p.segments.last().is_some_and(|s| s.ident == "Default"))
+                })
+        });
+        Some(TypeDecl {
+            name: ident.to_string(),
+            kind,
+            derives_default,
+        })
+    }
 }
 
 /// One version of one type declaration.
@@ -331,48 +393,22 @@ impl TypeRegistry {
         self.aliases.get(&(Rc::from(module), Rc::from(name)))
     }
 
+    /// Declares `type Name = ...;` of `module` from its target type.
+    pub fn declare_alias_hint(&mut self, module: &str, name: &str, hint: TypeHint) {
+        self.aliases
+            .insert((Rc::from(module), Rc::from(name)), hint);
+    }
+
     /// Declares (or redeclares) a struct or enum of `module` from its source item. An unchanged
     /// declaration keeps its id; a changed one gets a new id and supersedes the old.
     pub fn declare(&mut self, module: &str, item: &syn::Item) -> Option<TypeId> {
-        let (ident, attrs, kind) = match item {
-            syn::Item::Struct(s) => (
-                &s.ident,
-                &s.attrs,
-                TypeKind::Struct {
-                    fields: FieldsDef::from_syn(&s.fields),
-                },
-            ),
-            syn::Item::Enum(e) => (
-                &e.ident,
-                &e.attrs,
-                TypeKind::Enum {
-                    variants: e
-                        .variants
-                        .iter()
-                        .map(|v| VariantDef {
-                            name: Rc::from(v.ident.to_string()),
-                            fields: FieldsDef::from_syn(&v.fields),
-                        })
-                        .collect(),
-                    default_variant: e
-                        .variants
-                        .iter()
-                        .position(|v| v.attrs.iter().any(|a| a.path().is_ident("default"))),
-                },
-            ),
-            _ => return None,
-        };
-        let derives_default = attrs.iter().any(|a| {
-            a.path().is_ident("derive")
-                && a.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
-                )
-                .is_ok_and(|ps| {
-                    ps.iter()
-                        .any(|p| p.segments.last().is_some_and(|s| s.ident == "Default"))
-                })
-        });
-        let name: Rc<str> = Rc::from(ident.to_string());
+        TypeDecl::from_syn(item).map(|decl| self.declare_decl(module, &decl))
+    }
+
+    /// Declares (or redeclares) `decl` in `module`: an unchanged declaration keeps its id, a
+    /// changed one gets a new id and supersedes the old.
+    pub fn declare_decl(&mut self, module: &str, decl: &TypeDecl) -> TypeId {
+        let name: Rc<str> = Rc::from(decl.name.as_str());
         let module: Rc<str> = Rc::from(module);
         let key = (module.clone(), name.clone());
         if let Some(old) = self
@@ -380,18 +416,18 @@ impl TypeRegistry {
             .get(&key)
             .map(|id| self.defs[id.0 as usize].clone())
         {
-            if old.kind == kind && old.derives_default == derives_default {
-                return Some(old.id);
+            if old.kind == decl.kind && old.derives_default == decl.derives_default {
+                return old.id;
             }
         }
         let id = TypeId(self.defs.len() as u32);
-        let shape = match &kind {
+        let shape = match &decl.kind {
             TypeKind::Struct {
                 fields: FieldsDef::Named(fields),
             } => Some(Rc::new(StructShape {
                 type_id: id.0,
                 type_name: name.clone(),
-                names: fields.iter().map(|f| f.name.clone()).collect(),
+                names: fields.iter().map(|f| Rc::from(&*f.name)).collect(),
             })),
             _ => None,
         };
@@ -402,13 +438,13 @@ impl TypeRegistry {
             id,
             module,
             name,
-            kind,
-            derives_default,
+            kind: decl.kind.clone(),
+            derives_default: decl.derives_default,
             shape,
             superseded: Cell::new(None),
         }));
         self.current.insert(key, id);
-        Some(id)
+        id
     }
 
     /// Forgets that `module` declares `name` (the declaration was removed). Old versions stay
@@ -467,7 +503,7 @@ impl TypeRegistry {
                         fields
                             .list()
                             .iter()
-                            .map(|f| f.name.clone())
+                            .map(|f| Rc::from(&*f.name))
                             .zip(vals)
                             .collect(),
                     ),
