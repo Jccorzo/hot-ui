@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::callback::ErasedCallback;
-use crate::registry::HotDiagnostic;
+use crate::diag::HotDiagnostic;
 use crate::value::{HotVal, LocalStateHandle, OpaqueVal};
 
 /// A UI toolkit as the interpreter drives it.
@@ -90,7 +90,7 @@ pub trait UiBackend: Clone + 'static {
     /// `Ok(None)` falls back to the interpreter's built-in operators.
     fn binop(
         &self,
-        op: crate::ir::BinOp,
+        op: crate::diag::BinOp,
         lhs: &HotVal,
         rhs: &HotVal,
     ) -> Result<Option<HotVal>, String> {
@@ -163,56 +163,45 @@ pub struct Ctx<'a, B: UiBackend> {
 impl<'a, B: UiBackend> Ctx<'a, B> {
     /// Calls an interpreted closure (a `.hover(|s| ..)` style closure, or an event handler) with
     /// `args`, in this window and context.
+    ///
+    /// The closure runs on the engine that created it, in the version of the code it was created
+    /// from, as one callback run ([`crate::EvalLimits::max_callback_ops`]).
     pub fn call_closure(
         &mut self,
         closure: &HotClosure<B>,
         args: Vec<RtVal<B>>,
     ) -> Result<RtVal<B>, String> {
-        #[cfg(feature = "dev")]
-        {
-            crate::eval::call_closure(
-                self.backend,
-                closure,
-                args,
-                self.window.as_deref_mut(),
-                self.cx,
-            )
-        }
-        #[cfg(not(feature = "dev"))]
-        {
-            let _ = (closure, args);
-            Err("hot-ui: closures need the `dev` feature".into())
-        }
+        crate::rt::call_closure_any(
+            self.backend,
+            closure,
+            args,
+            self.window.as_deref_mut(),
+            self.cx,
+        )
     }
 }
 
 /// An interpreted closure: its parameters, body and captured values.
 pub struct HotClosure<B: UiBackend> {
+    pub(crate) inner: ClosureImpl<B>,
+}
+
+/// The engine a closure belongs to, with what that engine needs to run it.
+pub(crate) enum ClosureImpl<B: UiBackend> {
+    /// A closure of the tree-walking interpreter.
     #[cfg(feature = "dev")]
-    pub(crate) params: std::sync::Arc<Vec<crate::ir::PatIr>>,
-    #[cfg(feature = "dev")]
-    pub(crate) body: std::sync::Arc<crate::ir::ExprIr>,
-    #[cfg(feature = "dev")]
-    pub(crate) captured: std::cell::RefCell<Vec<(String, RtVal<B>)>>,
-    #[cfg(feature = "dev")]
-    pub(crate) file: std::sync::Arc<std::path::Path>,
-    /// The version of the file the closure was created in: its helpers and consts.
-    #[cfg(feature = "dev")]
-    pub(crate) scope: std::sync::Arc<crate::scope::FileScope>,
-    #[cfg(not(feature = "dev"))]
-    pub(crate) _never: std::marker::PhantomData<B>,
+    Tree(crate::eval::TreeClosure<B>),
+    /// A closure of the bytecode VM.
+    Vm(crate::vm::VmClosure<B>),
 }
 
 impl<B: UiBackend> HotClosure<B> {
     /// How many parameters the closure takes.
     pub fn arity(&self) -> usize {
-        #[cfg(feature = "dev")]
-        {
-            self.params.len()
-        }
-        #[cfg(not(feature = "dev"))]
-        {
-            0
+        match &self.inner {
+            #[cfg(feature = "dev")]
+            ClosureImpl::Tree(t) => t.params.len(),
+            ClosureImpl::Vm(v) => v.arity(),
         }
     }
 }

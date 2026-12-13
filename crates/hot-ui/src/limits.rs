@@ -8,8 +8,7 @@
 
 use std::fmt;
 
-use crate::ir::Span;
-use crate::registry::HotDiagnostic;
+use crate::diag::{HotDiagnostic, Span};
 
 /// The budgets of one interpreted run.
 ///

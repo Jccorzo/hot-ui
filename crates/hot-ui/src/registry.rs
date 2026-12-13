@@ -2,7 +2,6 @@
 //! IR storage, diagnostics with Levenshtein typo hints, and watcher wake dispatch.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -28,58 +27,7 @@ pub struct HotFnMeta {
     pub module_path: &'static str,
 }
 
-/// A parse, lowering, or runtime evaluation error from an interpreted hot view.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HotDiagnostic {
-    /// Source file where the error occurred.
-    pub file: PathBuf,
-    /// 1-based line number.
-    pub line: u32,
-    /// 1-based column number.
-    pub col: u32,
-    /// Human-readable error message.
-    pub message: String,
-    /// Optional suggestion (for example `"Did you mean '.gap_2()'?"`).
-    pub hint: Option<String>,
-}
-
-impl HotDiagnostic {
-    /// Short `basename:line:col` location for compact status badges.
-    pub fn short_location(&self) -> String {
-        let file = self
-            .file
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.file.display().to_string());
-        format!("{file}:{}:{}", self.line, self.col)
-    }
-
-    /// Single-line summary suitable for stderr logs and UI status badges.
-    pub fn one_line(&self) -> String {
-        match &self.hint {
-            Some(hint) => format!("{}: {} ({hint})", self.short_location(), self.message),
-            None => format!("{}: {}", self.short_location(), self.message),
-        }
-    }
-}
-
-impl fmt::Display for HotDiagnostic {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}:{}:{}: {}",
-            self.file.display(),
-            self.line,
-            self.col,
-            self.message
-        )?;
-        if let Some(hint) = &self.hint {
-            write!(f, " — {hint}")?;
-        }
-        Ok(())
-    }
-}
+pub use crate::diag::HotDiagnostic;
 
 /// Snapshot of the hot-reload engine's live status (for corner HUD badges and diagnostics).
 #[derive(Clone, Debug)]
@@ -226,53 +174,7 @@ pub fn resolve_source_path(manifest_dir: &str, file_macro: &str) -> Option<PathB
     None
 }
 
-/// Computes the Levenshtein edit distance between two ASCII/UTF-8 identifiers.
-pub fn levenshtein(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
-    let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
-    let n = b_chars.len();
-    if m == 0 {
-        return n;
-    }
-    if n == 0 {
-        return m;
-    }
-    let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
-    for (i, &ac) in a_chars.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &bc) in b_chars.iter().enumerate() {
-            let cost = usize::from(ac != bc);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[n]
-}
-
-/// Finds the closest candidate to `typo` within a small edit distance, for error hints.
-pub fn closest_match<'a>(
-    typo: &str,
-    candidates: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    let max_dist = match typo.len() {
-        0..=2 => 1,
-        3..=5 => 2,
-        _ => 3,
-    };
-    let mut best: Option<(&'a str, usize)> = None;
-    for cand in candidates {
-        if cand == typo {
-            continue;
-        }
-        let dist = levenshtein(typo, cand);
-        if dist <= max_dist && best.is_none_or(|(_, d)| dist < d) {
-            best = Some((cand, dist));
-        }
-    }
-    best.map(|(s, _)| s)
-}
+pub use crate::diag::{closest_match, levenshtein};
 
 /// The scopes of one `#[hot_ui]` function that it last rendered cleanly in, newest first.
 #[derive(Clone, Default)]

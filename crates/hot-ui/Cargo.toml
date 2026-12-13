@@ -13,9 +13,12 @@ categories = ["gui", "development-tools"]
 
 [features]
 default = []
-# The interpreter, the source parser and the file watcher. Without it every #[hot_ui] function is
-# the plain compiled function and this crate is a handful of small traits.
-dev = ["hot-ui-macros/dev", "dep:syn", "dep:proc-macro2", "dep:quote", "dep:notify"]
+# The embeddable compiler and bytecode VM (`HotEngine`), the backend traits and the run limits.
+# Pure computation: no files, threads or clocks, so it builds for `wasm32-unknown-unknown`.
+vm = ["dep:syn", "dep:proc-macro2", "dep:rustc-hash"]
+# The development loop on top of `vm`: the file watcher, the `#[hot_ui]` registry dispatch and the
+# tree-walking interpreter. Without it every #[hot_ui] function is the plain compiled function.
+dev = ["vm", "hot-ui-macros/dev", "dep:quote", "dep:notify"]
 
 [dependencies]
 hot-ui-macros = { path = "../hot-ui-macros", version = "0.1.0" }
@@ -23,6 +26,7 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"], optional = t
 quote = { version = "1.0.47", optional = true }
 syn = { version = "2.0.119", features = ["full"], optional = true }
 notify = { version = "8.2.2", optional = true }
+rustc-hash = { version = "2.1.3", optional = true }
 
 [package.metadata.docs.rs]
 features = ["dev"]

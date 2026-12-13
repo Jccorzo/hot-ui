@@ -18,22 +18,38 @@ pub mod callback;
 pub mod slots;
 pub mod value;
 
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub mod backend;
+#[cfg(feature = "vm")]
+pub mod compiler;
+#[cfg(feature = "vm")]
+pub mod diag;
 #[cfg(feature = "dev")]
 pub mod dispatch;
+#[cfg(feature = "vm")]
+pub mod engine;
 #[cfg(feature = "dev")]
 pub mod eval;
+#[cfg(feature = "vm")]
+mod fmtspec;
+#[cfg(feature = "vm")]
+pub mod intern;
 #[cfg(feature = "dev")]
 pub mod ir;
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub mod limits;
 #[cfg(feature = "dev")]
 pub mod lower;
 #[cfg(feature = "dev")]
 pub mod registry;
+#[cfg(feature = "vm")]
+pub(crate) mod rt;
 #[cfg(feature = "dev")]
 pub mod scope;
+#[cfg(feature = "vm")]
+pub mod types;
+#[cfg(feature = "vm")]
+pub mod vm;
 #[cfg(feature = "dev")]
 pub mod watcher;
 
@@ -42,17 +58,22 @@ pub use hot_ui_macros::*;
 pub use slots::HotSlots;
 pub use value::{EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal, StructVal};
 
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin};
+#[cfg(feature = "vm")]
+pub use compiler::{CompileConfig, CompileDiag};
+#[cfg(feature = "vm")]
+pub use diag::{closest_match, levenshtein, BinOp, HotDiagnostic, Span};
 #[cfg(feature = "dev")]
 pub use dispatch::{register_backend_runner, register_pure_runner, run_with_backend, HotArg};
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
+pub use engine::{HotEngine, ModuleId};
+#[cfg(feature = "vm")]
 pub use limits::{EvalLimits, FuelKind, HotEvalError};
 #[cfg(feature = "dev")]
 pub use registry::{
-    all_diagnostics, closest_match, latest_diagnostic, levenshtein, resolve_source_path, status,
-    wake_channel, HotDiagnostic, HotFnMeta, HotRegistry, HotStatus, HotWakeEvent, WakeHandler,
-    WakeNext, WakeReceiver, WakeSender,
+    all_diagnostics, latest_diagnostic, resolve_source_path, status, wake_channel, HotFnMeta,
+    HotRegistry, HotStatus, HotWakeEvent, WakeHandler, WakeNext, WakeReceiver, WakeSender,
 };
 #[cfg(feature = "dev")]
 pub use scope::FileScope;

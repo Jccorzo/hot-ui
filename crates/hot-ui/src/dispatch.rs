@@ -420,5 +420,5 @@ pub fn invoke_event_closure<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    crate::eval::call_closure(backend, closure, args, window, cx)
+    crate::rt::call_closure_any(backend, closure, args, window, cx)
 }
