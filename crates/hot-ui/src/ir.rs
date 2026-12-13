@@ -17,6 +17,7 @@ pub struct HotFileConsts {
 
 /// Everything lowered from a single `.rs` source file.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct LoweredFile {
     /// Every `#[hot_ui]` function in the file.
     pub fns: Vec<HotFnIr>,
@@ -30,6 +31,7 @@ pub struct LoweredFile {
 
 /// One condition inside an `if` / `while` `let`-chain (`if cond && let pat = expr && cond2`).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum CondIr {
     /// A boolean condition (`expr`).
     Bool(ExprIr),
@@ -43,6 +45,7 @@ pub enum CondIr {
 }
 /// One `#[hot_ui]` function.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct HotFnIr {
     /// The function's name.
     pub name: String,
@@ -58,6 +61,7 @@ pub struct HotFnIr {
 
 /// A parameter of a hot function and how its argument reaches the interpreter.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ParamIr {
     /// The binding name (`_` for an ignored parameter).
     pub name: String,
@@ -115,6 +119,7 @@ pub struct BlockIr {
 
 /// A statement.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum StmtIr {
     /// `let pat = init;` (`let pat;` has no init).
     Let {
@@ -140,6 +145,7 @@ pub struct ExprIr {
 
 /// A literal.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum LitIr {
     /// An integer.
     Int(i64),
@@ -192,6 +198,7 @@ pub struct FormatIr {
 
 /// What an expression is.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum ExprKind {
     /// A literal.
     Lit(LitIr),
@@ -397,6 +404,7 @@ pub enum ExprKind {
 
 /// A pattern.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum PatIr {
     /// `_`
     Wild,
