@@ -545,6 +545,7 @@ const MORE_CASES: &[(&str, &str, &str, &str)] = &[
 fn the_corpus_matches_its_snapshots() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
+    let _ = hot_ui::vm::stats::take();
     let mut failures = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut record = |name: &str, res: Option<String>| {
@@ -570,4 +571,8 @@ fn the_corpus_matches_its_snapshots() {
         assert!(names.contains(stem), "snapshot {file} has no case");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    // The test backend applies styles and children in place: the snapshots above were written
+    // by an interpreter that moved every element, so they also check that both ways agree.
+    let stats = hot_ui::vm::stats::take();
+    assert!(stats.in_place > 0 && stats.node_calls > 0, "{stats:?}");
 }

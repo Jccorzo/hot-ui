@@ -416,6 +416,24 @@ impl UiBackend for FakeBackend {
         }
     }
 
+    fn node_method_in_place(
+        &self,
+        node: &mut Self::Node,
+        method: &str,
+        args: &mut Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<bool, String> {
+        match method {
+            "gap_2" | "p_4" => node.classes.push(method.to_string()),
+            "child" => {
+                let el = self.into_element(args.remove(0), ctx)?;
+                node.children.push(el);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn node_method(
         &self,
         mut node: Self::Node,
