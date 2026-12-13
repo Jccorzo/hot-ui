@@ -245,14 +245,57 @@ engine.upsert_module("cards", r#"
 let element = engine.render(&backend, "cards", "view", args, None, Some(window), cx)?;
 ```
 
-- A module declares free functions, `const`s, structs and enums (`#[derive(Default)]` and `#[default]` give `Type::default()` and `..Default::default()`), type aliases, inherent `impl` blocks and trait `impl` blocks, whose methods are called like inherent ones. Modules call each other by path (`theme::accent()`) or through `use`.
-- `upsert_module` replaces a module as a whole. When the new source does not parse, or breaks the sandbox, the previous version stays live and every error comes back as a `CompileDiag` (module, line, column, message, hint). A function the engine cannot run fails only when it is called; `compile_all` reports all of them at once.
+- A module declares free functions, `const`s, structs and enums (`#[derive(Default)]` and `#[default]` give `Type::default()` and `..Default::default()`), type aliases, inherent `impl` blocks and trait `impl` blocks, whose methods are called like inherent ones. Modules call each other by path (`theme::accent()`) or through `use` (see [Modules and paths](#modules-and-paths)).
+- `upsert_module` replaces a module as a whole. When the new source does not parse, or breaks the sandbox, the previous version stays live and every error comes back as a `CompileDiag` (module, line, column, message, hint). A function the engine cannot run fails only when it is called; `compile_all` reports all of them at once, and every `use` that does not resolve. `remove_module` takes a module out.
 - A changed struct or enum gets a new type id (`TypeRegistry`, through `with_types`); the old one records what superseded it, and `migrate_value` carries an old value over field by field by name. Field reads of declared structs go straight to the field's slot when the value has the shape the code was compiled for, and by name otherwise, so a value built before a change never reads the wrong field.
 - `call` runs a function and returns its value, `render` also turns it into the backend's element. Both borrow the engine immutably. A closure handed to the backend (an event handler) keeps the version of the module it was made in and runs later through `Ctx::call_closure`; `take_callback_errors` returns the errors of closures that failed.
 - `EvalLimits` bound every run as for `#[hot_ui]` functions, plus `max_heap_bytes`. Change them with `set_limits`.
 - `CompileConfig::sandboxed()` rejects `unsafe`, `extern` blocks and functions, raw pointers, `env!`, `option_env!`, `include!`, `include_str!`, `include_bytes!`, and paths into `std::fs`, `std::process`, `std::net` and `std::env`, each with its location. What a module can reach is what the backend and its `HostTable` register.
 - `disassemble(module, function)` prints the bytecode of a function, one instruction per line with its source line and column.
 - `upsert_module` keeps the parsed and lowered form of each top-level item, so re-upserting after a one-function edit parses and lowers only that function (and items whose line moved).
+
+### Modules and paths
+
+Module names map onto a crate's module tree. The root module is named `crate`; any other module is named by its path below the root, segments joined by `::`, as Rust writes it:
+
+| Rust file | Engine module | Its parent |
+| --- | --- | --- |
+| `src/lib.rs` (or `main.rs`) | `crate` | none |
+| `src/models.rs` | `models` | `crate` |
+| `src/models/order.rs` | `models::order` | `models` |
+
+```rust
+engine.upsert_module("crate", "pub const VERSION: i64 = 2;")?;
+engine.upsert_module("models", r#"
+    pub const BASE: i64 = 100;
+    pub fn base() -> i64 { order::line_total(1) + super::VERSION }
+"#)?;
+engine.upsert_module("models::order", r#"
+    use super::BASE;
+    use crate::VERSION as V;
+    pub fn line_total(n: i64) -> i64 { n * BASE + V }
+"#)?;
+```
+
+You do not need a `crate` module: the top-level modules are the root's children whether or not it exists. Paths resolve as in Rust:
+
+- `crate::a::b` starts at the root, `self::b` at the module itself, `super::b` at its parent (`super::super::b` at the grandparent). A `super` above the root is an error.
+- Any other path starts with a name in scope in the module: an item it declares, a child module, a name a `use` brings in, or a name a glob brings in. Failing those, the first segment may name a top-level module, as an external crate's name does (`theme::GAP` from `cards`).
+- `use` takes every form: `use a::b;`, `use a::b as c;`, groups (`use a::{b, c::{self, d}};`), `pub use` re-exports, globs of a module (`use crate::prelude::*;`) and of an enum's variants (`use Status::*;`), and `use ::a::b;`. A `use` written inside a function body applies to the whole module; it may not shadow an item the module declares. Visibility (`pub`) is not checked.
+- What a path can reach: functions, consts, structs, enums and their variants, aliases, and associated items (`Order::new()`, `Order::LIMIT`, `Status::Ready(1)`, `O::default()` for `use models::Order as O;`). Struct literals (`O { id: 1, ..Default::default() }`) and patterns (`State::Ready(n) =>`, `O { id, .. } =>`) resolve the same way, and a method call on a value runs the method declared with the value's type, in the module that declares it.
+- Types resolve the same way for `TypeRegistry::lookup` (which also takes a path, `"models::Order"`) and `alias`, for `Default` values and migration, and for the wire codec's `WireType::Hint`. An alias's target is resolved in the module that declares the alias.
+- A path whose first segment names nothing in the engine (`std::mem::take`, a host function) is left to the backend and its `HostTable`, as before.
+
+Links follow the modules as they are now. A module may be upserted before the modules it imports from: a path into a module that is not loaded yet fails when it runs, with a diagnostic whose hint names the missing module, and works as soon as that module is upserted, without upserting the importing module again. Modules may import from each other (`a` uses `b`, `b` uses `a`). Replacing a module re-links every module that imports from it: the next call, struct literal or pattern resolves against the new version, and a removed item is a diagnostic again until it comes back. An import cycle (`pub use b::x;` in `a`, `pub use a::x;` in `b`) is an error that names the cycle.
+
+A path that goes into the engine and does not resolve (`crate::nowhere::f()`, a module without that item, a `super` above the root, an ambiguous glob) is a diagnostic at its `file:line:col` that names the path and why; `compile_all` reports each `use` that does not resolve at the `use`. What is not supported:
+
+- Inline `mod name { .. }` blocks: their items belong to the enclosing module (as in earlier versions), so a path through one (`inner::f()`) is a diagnostic that says so. Upsert `M::inner` as its own module instead. Inside an inline module, `self` and `super` are those of the enclosing module.
+- A `use` inside a function that shadows an item of the module: `compile_all` reports it at the `use`.
+
+### Integers
+
+Interpreted integers hold every value from `i64::MIN` to `u64::MAX`, so every `i8` to `i64`, `isize`, `u8` to `u64` and `usize` value is exact. A literal is checked against its suffix (`256u8` is an error) and, unsuffixed, against that range, at its place; hex, octal, binary and `_` separators are read as Rust reads them. Arithmetic on two values that fit in `i64` is checked as `i64`; a value above `i64::MAX` is unsigned, so arithmetic with one is checked as `u64` (a negative operand there overflows). Comparisons, `as` casts, formatting, the integer methods, const folding and the wire codec all use the same value. `i128` and `u128` values must lie in that range: a larger literal, `u128::MAX` or `i128::MIN`, or a negative value cast to `u128`, is a diagnostic. Values carry no integer type, so an operation on two values that both fit in `i64` follows `i64` even when the code means `u64`: `u64::MAX / 2 + 1` overflows, and `1u64 << 63` is `i64::MIN`. On the host side, `HotVal::from_u64`, `from_i128`, `as_u64` and `as_i128` read and build these values (`HotVal::Int` holds those that fit in `i64`).
 
 ### A GPUI app embedding the engine
 
@@ -292,8 +335,8 @@ engine.with_types(|reg| {
 })?;
 ```
 
-- Each field is encoded as its declared type says: `u8` is one byte, `u16` a varint, `i32` a zig-zag varint, `f32` four little-endian bytes, a variant its index. Maps are lists of `(key, value)` tuples on the interpreted side, `Box`, `Rc` and `Arc` are the value itself, and `Result` is `Ok(..)` / `Err(..)`. Integers live in 64 bits: a `u128` or `i128` that does not fit is an error, never a wrapped value.
-- `WireType` names the type to encode: a declared struct or enum (`TypeId`), or any type as written (`Vec<Line>`, `Option<u8>`) resolved in a module.
+- Each field is encoded as its declared type says: `u8` is one byte, `u16` a varint, `i32` a zig-zag varint, `f32` four little-endian bytes, a variant its index. Maps are lists of `(key, value)` tuples on the interpreted side, `Box`, `Rc` and `Arc` are the value itself, and `Result` is `Ok(..)` / `Err(..)`. Integers are decoded to their value (a `u64` above `i64::MAX` included, see [Integers](#integers)); a `u128` or `i128` outside `i64::MIN..=u64::MAX` is an error, and so is a value that does not fit the field it is encoded into (a negative value in a `u64`), never a wrapped value.
+- `WireType` names the type to encode: a declared struct or enum (`TypeId`), or any type as written (`Vec<Line>`, `Option<u8>`) resolved in a module, as the module resolves names: types it declares, types it imports with `use`, and paths (`models::Line`).
 - Decoding treats its input as untrusted. Every failure is a `WireError` with the path inside the value (`Order.lines[2].qty`), never a panic. `WireLimits` bounds the input size (16 MiB), the nesting depth (64), each collection's length (65,536, checked against the length prefix before anything is allocated) and the values built in all (1,048,576).
 - `#[serde(..)]` attributes are honoured where the codec reproduces them exactly:
   - on a container: `rename`, `rename_all`, `rename_all_fields`, `deny_unknown_fields`, `default` (with `#[derive(Default)]`) and `transparent`;

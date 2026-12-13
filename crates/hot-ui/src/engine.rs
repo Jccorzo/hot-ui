@@ -177,8 +177,8 @@ impl HotEngine {
 
     /// Removes module `name`, its types and its names: paths into it stop resolving (a module
     /// that imports from it gets a diagnostic when the path runs) until a module of that name is
-    /// upserted again. Values and closures made from it stay usable. Returns whether there was
-    /// such a module.
+    /// upserted again (it then gets its old [`ModuleId`] back). Values and closures made from it
+    /// stay usable. Returns whether there was such a module.
     pub fn remove_module(&mut self, name: &str) -> bool {
         self.parsed.remove(name);
         let removed = self.shared.modules.borrow_mut().remove(name).is_some();

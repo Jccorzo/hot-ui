@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.1 (2026-12-13)
+
+### Fixed
+
+- Integer literals above `i64::MAX` compile. Integers hold every value from `i64::MIN` to `u64::MAX`, so `u64::MAX`, `usize::MAX`, `18446744073709551615` and `0xFFFF_FFFF_FFFF_FFFFu64` keep their value through arithmetic, comparisons, `as` casts, formatting, const folding, the integer methods and the wire codec. Before, such a literal did not compile, `u64::MAX` was read as an enum variant, and a host `u64` above `i64::MAX` arrived as a negative number.
+- A literal that does not fit its type (`256u8`, `-129i8`, `-5u64`, `1e400`, an `i128` beyond 64 bits) is a diagnostic at the literal; before, most were accepted silently. Hex, octal and binary literals, `_` separators and `i64::MIN` (`-9223372036854775808`) are read as Rust reads them.
+- `MIN`, `MAX` and `BITS` of every integer type (`u64::MAX`, `i8::MIN`, `std::u32::MAX`) are their values in code and in patterns.
+- `i64::MIN.abs()` and a sum that overflows are diagnostics instead of a panic or a wrapped value; `float as u64` saturates at `u64::MAX`, not `i64::MAX`.
+- Byte literals (`b'a'`, `b"hi"`) work.
+- The wire codec decodes a `u64` above `i64::MAX` to its value instead of its bit pattern, and refuses to encode a negative value into an unsigned field (`WireError::OutOfRange`) instead of writing its bits.
+- Names imported with `use` resolve everywhere: calls, consts, struct literals, enum variants, patterns, associated functions and consts, `Type::default()`, and methods declared with a type in another module. Before, methods on an imported type were "unknown method", and `TypeRegistry::lookup`, `TypeRegistry::alias`, `Default` values, migration and the wire codec (`WireType::Hint`, field types) only saw types the module declared itself.
+- Paths across modules resolve as Rust resolves them, over a module tree named like a crate's (`crate`, `models`, `models::order`; see [Modules and paths](docs/GUIDE.md#modules-and-paths)): `crate::`, `self::`, `super::`, `use` groups, `self` in groups, renames, `pub use` re-exports, globs of modules and of enum variants, and `use` inside function bodies. A path into the engine that does not resolve is a diagnostic at its place that names the path; `compile_all` reports every `use` that does not resolve; an import cycle is an error that names it.
+- Links between modules follow the modules as they are: a module upserted before the module it imports from works once that module arrives, without being upserted again, modules may import from each other, and replacing a module re-links the modules that import from it (struct literals of an imported type check against the new declaration).
+- A capitalized name a `use` brings in (`use Status::*;` then `Open =>`) is matched as the variant or const it names, not bound as a new variable.
+
+### Added
+
+- `HotVal::from_u64`, `HotVal::from_i128`, `HotVal::as_u64` and `HotVal::as_i128`, to build and read integers above `i64::MAX`.
+- `LitIr::UInt`, a literal above `i64::MAX` (`LitIr` is `#[non_exhaustive]`).
+- `HotEngine::remove_module`.
+- `TypeRegistry::lookup` and `TypeRegistry::alias` take a path (`"models::Order"`) as well as a name.
+
+### Changed
+
+- `u64::from_hot` and `usize::from_hot` return `None` for a negative `Int` instead of its bit pattern.
+- Integer methods (`min`, `max`, `clamp`, `saturating_sub`, ..) refuse an argument that is not an integer instead of using a default, and `clamp` with a minimum above its maximum is a diagnostic instead of a panic. `checked_add`, `checked_mul`, `checked_div` and `checked_rem` are available.
+
 ## 0.2.0 (2026-12-13)
 
 `#[hot_ui]` views now run on a bytecode VM that can also be embedded on its own (`vm`), values of declared types travel as postcard or JSON (`wire`), and interpreted callbacks can be `async`. See [Moving from 0.1](#moving-from-01) below.
