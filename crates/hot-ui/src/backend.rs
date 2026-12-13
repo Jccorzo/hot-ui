@@ -258,6 +258,26 @@ pub trait UiBackend: Clone + 'static {
     fn known_fns(&self) -> Vec<&'static str> {
         Vec::new()
     }
+
+    /// Runs an interpreted task (`cx.spawn(async move |cx| ..).detach()`) to its end on the
+    /// toolkit's executor: start it with [`crate::HotTask::resume`], poll each host future it
+    /// waits on, and resume it with the future's output, in the window the task needs (see
+    /// [`crate::HotTask::needs_window`]) and an app context. `ctx` is the context of the
+    /// `.detach()`.
+    ///
+    /// The default refuses: an `Err` becomes a diagnostic at the `.detach()`.
+    fn spawn(
+        &self,
+        task: crate::vm::coro::HotTask<Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<(), String> {
+        let _ = (task, ctx);
+        Err(
+            "this backend does not support async: `.detach()` needs a backend that runs \
+             spawned tasks (`UiBackend::spawn`)"
+                .to_string(),
+        )
+    }
 }
 
 /// The window and app context of the run, borrowed for its duration.
@@ -438,6 +458,7 @@ impl<B: UiBackend> RtVal<B> {
             RtVal::Node(_) => "element builder",
             RtVal::Element(_) => "element",
             RtVal::State(_) => "keyed state",
+            RtVal::Closure(c) if c.inner.proto.is_async => "future",
             RtVal::Closure(_) => "closure",
             RtVal::Callback(_) => "callback",
             RtVal::Window => "window",
@@ -538,6 +559,20 @@ impl<B: UiBackend> HostTable<B> {
             }
         }
         self.fns.insert(path.to_string(), f);
+    }
+
+    /// Registers an async function under its path (`api::fetch_order`), as
+    /// [`HostTable::register_fn`] does: a call returns a future that interpreted code awaits
+    /// inside a spawned task (`fetch_order(id).await`). The future's output, or its error
+    /// message, is the value of the `.await` (an error fails the task there).
+    pub fn register_async_fn<F, Fut>(&mut self, path: &str, f: F)
+    where
+        F: Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<Fut, String> + 'static,
+        Fut: std::future::Future<Output = Result<HotVal, String>> + 'static,
+    {
+        self.register_fn(path, move |args, ctx| {
+            Ok(RtVal::Data(crate::vm::coro::host_future(f(args, ctx)?)))
+        });
     }
 
     /// Registers a constant value under its path (`brand::APP_NAME`); also found by its last

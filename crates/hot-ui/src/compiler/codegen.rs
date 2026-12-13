@@ -98,6 +98,8 @@ struct Gen<'c, 'a> {
     captures: Vec<u16>,
     param_mut_ref: Vec<bool>,
     first_param_slot: Option<u16>,
+    /// Compiling the body of an `async` block: `.await` is allowed.
+    is_async: bool,
     scopes: Vec<Vec<Binding>>,
     depth: i32,
     loops: Vec<LoopCtx>,
@@ -136,6 +138,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: Vec::new(),
             param_mut_ref: Vec::new(),
             first_param_slot: None,
+            is_async: false,
             scopes: Vec::new(),
             depth: 0,
             loops: Vec::new(),
@@ -182,6 +185,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: self.captures,
             param_mut_ref: self.param_mut_ref,
             first_param_slot: self.first_param_slot,
+            is_async: self.is_async,
             span: self.span,
         })
     }
@@ -675,7 +679,20 @@ impl<'c, 'a> Gen<'c, 'a> {
                 params,
                 body,
                 captures,
-            } => self.closure(params, body, captures, span),
+            } => self.closure(params, body, captures, false, span),
+            ExprKind::Async { body, captures } => self.closure(&[], body, captures, true, span),
+            ExprKind::Await(inner) => {
+                if !self.is_async {
+                    return Err(self.error(
+                        span,
+                        "`.await` is only allowed inside `async` functions, blocks and closures"
+                            .to_string(),
+                    ));
+                }
+                self.expr(inner)?;
+                self.emit(Op::Await, 0, 0, span)?;
+                Ok(())
+            }
             ExprKind::Tuple(items) | ExprKind::Array(items) => {
                 for it in items {
                     self.expr(it)?;
@@ -1206,17 +1223,20 @@ impl<'c, 'a> Gen<'c, 'a> {
         params: &[PatIr],
         body: &ExprIr,
         captures: &[String],
+        is_async: bool,
         span: Span,
     ) -> R<()> {
         let caps: Vec<(String, u16)> = captures
             .iter()
             .filter_map(|n| self.local(n).map(|s| (n.clone(), s)))
             .collect();
+        let what = if is_async { "async" } else { "closure" };
         let mut g = Gen::new(
             self.ctx,
-            Rc::from(format!("{}::{{closure}}", self.name)),
+            Rc::from(format!("{}::{{{what}}}", self.name)),
             span,
         );
+        g.is_async = is_async;
         g.scopes.push(Vec::new());
         let mut destructure = Vec::new();
         for (i, p) in params.iter().enumerate() {

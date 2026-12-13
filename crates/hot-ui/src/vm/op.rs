@@ -126,6 +126,9 @@ ops! {
     /// On an element on top of the stack, apply style run `bx` in one backend call when the
     /// backend folds it, then jump past the calls it applied; else go on with the calls.
     StyleRun,
+    /// `.await` the popped future: run an interpreted one here, or suspend the task on a host
+    /// one; push its output.
+    Await,
 }
 
 impl Op {

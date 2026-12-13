@@ -325,7 +325,7 @@ fn calling_an_unlowerable_helper_is_a_diagnostic_at_the_call() {
         struct Card;
 
         impl Card {
-            async fn fetch() -> i64 {
+            unsafe fn fetch() -> i64 {
                 4
             }
         }
@@ -340,7 +340,7 @@ fn calling_an_unlowerable_helper_is_a_diagnostic_at_the_call() {
     let diag = hot_ui::latest_diagnostic().expect("diagnostic");
     assert_eq!(diag.line, line_of(assoc, "Card::fetch()"), "{diag:?}");
     assert!(diag.message.contains("`Card::fetch`"), "{diag:?}");
-    assert!(diag.message.contains("async"), "{diag:?}");
+    assert!(diag.message.contains("unsafe fn"), "{diag:?}");
 }
 
 #[test]

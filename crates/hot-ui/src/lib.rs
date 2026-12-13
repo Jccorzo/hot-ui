@@ -89,6 +89,8 @@ pub use registry::{
 };
 #[cfg(feature = "vm")]
 pub use scope::FileScope;
+#[cfg(feature = "vm")]
+pub use vm::coro::{host_future, HostFuture, HotTask, TaskStep};
 #[cfg(feature = "dev")]
 pub use watcher::{start_watching, watch_extra_file, WatchConfig};
 #[cfg(feature = "wire")]

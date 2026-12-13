@@ -140,6 +140,9 @@ pub(crate) struct Proto {
     pub param_mut_ref: Vec<bool>,
     /// Closures: the slot of the first parameter when it is a plain name.
     pub first_param_slot: Option<u16>,
+    /// The body of an `async` block (or `async fn`, or `async` closure): a value of it is a
+    /// future, run by `.await`, never called.
+    pub is_async: bool,
     pub span: Span,
 }
 

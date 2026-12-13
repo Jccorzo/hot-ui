@@ -359,9 +359,6 @@ fn lower_helper(
             span: span_of(span),
         })
     };
-    if let Some(a) = &sig.asyncness {
-        return unsupported(a.span(), "`async fn` is not supported in a hot view");
-    }
     if let Some(u) = &sig.unsafety {
         return unsupported(u.span(), "`unsafe fn` is not supported in a hot view");
     }
@@ -532,15 +529,24 @@ impl Lower<'_> {
             },
             syn::Expr::Block(b) => ExprKind::Block(self.block(&b.block)?),
             syn::Expr::Closure(c) => {
-                if c.asyncness.is_some() {
-                    return self.err(e.span(), "async closures are not supported");
-                }
                 let params: Vec<PatIr> = c
                     .inputs
                     .iter()
                     .map(|p| self.pat(p))
                     .collect::<LResult<_>>()?;
-                let body = self.expr(&c.body)?;
+                let mut body = self.expr(&c.body)?;
+                // `async |args| body` is `|args| async move { body }`.
+                if c.asyncness.is_some() {
+                    let captures = free_variables(&[], &body);
+                    let span = body.span;
+                    body = ExprIr {
+                        kind: ExprKind::Async {
+                            body: std::sync::Arc::new(body),
+                            captures: std::sync::Arc::new(captures),
+                        },
+                        span,
+                    };
+                }
                 let captures = free_variables(&params, &body);
                 ExprKind::Closure {
                     params: std::sync::Arc::new(params),
@@ -654,9 +660,18 @@ impl Lower<'_> {
                 )
             }
             syn::Expr::Unsafe(_) => return self.err(e.span(), "`unsafe` is not supported"),
-            syn::Expr::Async(_) | syn::Expr::Await(_) => {
-                return self.err(e.span(), "async code is not supported in a hot view")
+            syn::Expr::Async(a) => {
+                let body = ExprIr {
+                    kind: ExprKind::Block(self.block(&a.block)?),
+                    span,
+                };
+                let captures = free_variables(&[], &body);
+                ExprKind::Async {
+                    body: std::sync::Arc::new(body),
+                    captures: std::sync::Arc::new(captures),
+                }
             }
+            syn::Expr::Await(a) => ExprKind::Await(Box::new(self.expr(&a.base)?)),
             _ => return self.err(e.span(), "this expression is not supported in a hot view"),
         };
         Ok(ExprIr { kind, span })
@@ -1041,6 +1056,14 @@ fn lower_fn(
     sig: &syn::Signature,
     block: &syn::Block,
 ) -> LResult<HotFnIr> {
+    if let Some(a) = &sig.asyncness {
+        let l = Lower { path, self_ty };
+        return l.err(
+            a.span(),
+            "a #[hot_ui] function cannot be `async`: render synchronously and spawn the async \
+             work from a callback (`cx.spawn(async move |cx| ..).detach()`)",
+        );
+    }
     lower_fn_mode(path, self_ty, sig, block, false)
 }
 
@@ -1103,6 +1126,25 @@ fn lower_fn_mode(
     if !destructure.is_empty() {
         destructure.append(&mut body.stmts);
         body.stmts = destructure;
+    }
+    // `async fn f(..) { body }` is `fn f(..) -> impl Future { async move { body } }`.
+    if sig.asyncness.is_some() {
+        let span = span_of(block.span());
+        let inner = ExprIr {
+            kind: ExprKind::Block(body),
+            span,
+        };
+        let captures = free_variables(&[], &inner);
+        body = BlockIr {
+            stmts: Vec::new(),
+            tail: Some(Box::new(ExprIr {
+                kind: ExprKind::Async {
+                    body: std::sync::Arc::new(inner),
+                    captures: std::sync::Arc::new(captures),
+                },
+                span,
+            })),
+        };
     }
     Ok(HotFnIr {
         name: sig.ident.to_string(),
@@ -1239,10 +1281,21 @@ mod tests {
 
     #[test]
     fn unsupported_constructs_fail_only_their_function() {
-        let src = "#[hot_ui] fn a() { async {}; }\n#[hot_ui] fn b() -> i64 { 1 }\n";
+        let src = "#[hot_ui] fn a() { unsafe {}; }\n#[hot_ui] fn b() -> i64 { 1 }\n";
         let (fns, errors) = lower_file(Path::new("c.rs"), src).unwrap();
         assert_eq!(fns.len(), 1);
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("async"), "{errors:?}");
+        assert!(errors[0].message.contains("unsafe"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_hot_view_cannot_be_async() {
+        let src = "#[hot_ui] async fn a() -> i64 { 1 }\n";
+        let (fns, errors) = lower_file(Path::new("c.rs"), src).unwrap();
+        assert!(fns.is_empty());
+        assert!(
+            errors[0].message.contains("cannot be `async`"),
+            "{errors:?}"
+        );
     }
 }

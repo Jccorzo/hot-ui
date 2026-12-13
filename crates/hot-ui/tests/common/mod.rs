@@ -36,6 +36,77 @@ pub struct FakeWindow {
 #[derive(Default)]
 pub struct FakeCx {
     pub actions: Vec<HotVal>,
+    /// Tasks handed over by `.detach()`, run by [`run_tasks`].
+    #[cfg(feature = "dev")]
+    pub tasks: Vec<FakeTask>,
+}
+
+/// A detached task and the host future it waits on.
+#[cfg(feature = "dev")]
+pub struct FakeTask {
+    pub task: hot_ui::HotTask<FakeBackend>,
+    pub waiting: Option<hot_ui::HostFuture>,
+    pub started: bool,
+}
+
+/// The test backend's executor: one thread, no timers. Runs every detached task (and every
+/// task those spawn) until each has ended or waits on a host future that is not ready; returns
+/// how many tasks still wait. Tests resolve the futures by hand ([`Gate`]) and run it again.
+#[cfg(feature = "dev")]
+pub fn run_tasks(backend: &FakeBackend, window: &mut FakeWindow, cx: &mut FakeCx) -> usize {
+    use std::task::{Context, Poll, Waker};
+    let mut waiting = Vec::new();
+    loop {
+        let batch = std::mem::take(&mut cx.tasks);
+        if batch.is_empty() {
+            break;
+        }
+        for mut t in batch {
+            let mut input = None;
+            if let Some(fut) = t.waiting.as_mut() {
+                match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(out) => input = Some(out),
+                    Poll::Pending => {
+                        waiting.push(t);
+                        continue;
+                    }
+                }
+                t.waiting = None;
+            } else if t.started {
+                continue;
+            }
+            t.started = true;
+            let win = t.task.needs_window().then_some(&mut *window);
+            if let hot_ui::TaskStep::Wait(fut) = t.task.resume(backend, win, cx, input) {
+                t.waiting = Some(fut);
+                cx.tasks.push(t);
+            }
+        }
+    }
+    let n = waiting.len();
+    cx.tasks = waiting;
+    n
+}
+
+/// A future the test completes by hand: [`Gate::open`] gives its output.
+#[cfg(feature = "dev")]
+#[derive(Clone, Default)]
+pub struct Gate(pub Rc<RefCell<Option<Result<HotVal, String>>>>);
+
+#[cfg(feature = "dev")]
+impl Gate {
+    pub fn open(&self, out: Result<HotVal, String>) {
+        *self.0.borrow_mut() = Some(out);
+    }
+
+    /// The future that ends when the gate opens.
+    pub fn wait(&self) -> impl std::future::Future<Output = Result<HotVal, String>> + 'static {
+        let gate = self.clone();
+        std::future::poll_fn(move |_| match gate.0.borrow_mut().take() {
+            Some(out) => std::task::Poll::Ready(out),
+            None => std::task::Poll::Pending,
+        })
+    }
 }
 
 pub type ClickFn = Rc<dyn Fn(&mut FakeWindow, &mut FakeCx)>;
@@ -689,6 +760,15 @@ impl UiBackend for FakeBackend {
 
     fn error_element(&self, diag: &HotDiagnostic, _ctx: &mut Ctx<'_, Self>) -> Self::Element {
         FakeElement::from(format!("ERR:{}", diag.one_line()))
+    }
+
+    fn spawn(&self, task: hot_ui::HotTask<Self>, ctx: &mut Ctx<'_, Self>) -> Result<(), String> {
+        ctx.cx.tasks.push(FakeTask {
+            task,
+            waiting: None,
+            started: false,
+        });
+        Ok(())
     }
 
     fn known_methods(&self) -> Vec<&'static str> {

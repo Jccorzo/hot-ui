@@ -1092,7 +1092,7 @@ mod tests {
         // Multi-function lowering errors in one file are all retained.
         let _ = reg.reload_source_inner(
             &path_b,
-            "#[hot_ui] fn b1() { async {}; }\n#[hot_ui] fn b2() { async {}; }",
+            "#[hot_ui] fn b1() { unsafe {}; }\n#[hot_ui] fn b2() { unsafe {}; }",
             false,
         );
         assert_eq!(reg.all_diagnostics().len(), 3);

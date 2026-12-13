@@ -310,6 +310,17 @@ pub enum ExprKind {
         /// The names of the outer variables the body uses (computed when lowering).
         captures: Arc<Vec<String>>,
     },
+    /// `async { body }` / `async move { body }`: a future that runs `body` when it is awaited.
+    /// (An `async` closure is a closure whose body is one of these; an `async fn` is a function
+    /// whose body is one.)
+    Async {
+        /// The body.
+        body: Arc<ExprIr>,
+        /// The names of the outer variables the body uses (computed when lowering).
+        captures: Arc<Vec<String>>,
+    },
+    /// `expr.await`.
+    Await(Box<ExprIr>),
     /// `(a, b)`.
     Tuple(Vec<ExprIr>),
     /// `[a, b]`.
@@ -622,7 +633,8 @@ fn walk_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
             }
         }
         ExprKind::Block(b) | ExprKind::Loop(b) => walk_block(b, f),
-        ExprKind::Closure { body, .. } => walk_expr(body, f),
+        ExprKind::Closure { body, .. } | ExprKind::Async { body, .. } => walk_expr(body, f),
+        ExprKind::Await(e) => walk_expr(e, f),
         ExprKind::Tuple(items) | ExprKind::Array(items) => {
             items.iter().for_each(|a| walk_expr(a, f));
         }

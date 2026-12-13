@@ -112,9 +112,12 @@ pub(crate) const UNIVERSAL_METHODS: &[&str] = &[
     "to_owned",
 ];
 
-/// How a run stops early: with an error.
+/// How a run stops early: with an error, or (in a spawned task) suspended on a host future.
 pub(crate) enum Flow {
     Err(HotDiagnostic),
+    /// A task's `.await` of a host future: the run stops with its frames where they are, to be
+    /// resumed with the future's output (see `crate::vm::coro`).
+    Suspend(crate::vm::coro::HostFuture),
 }
 
 pub(crate) type EResult<T> = Result<T, Flow>;

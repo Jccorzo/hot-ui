@@ -14,6 +14,7 @@
 //! Elements under construction can only move: reading one moves it out of its slot, and reading
 //! the slot again is a "use of moved value" diagnostic.
 
+pub mod coro;
 pub mod op;
 pub(crate) mod slot;
 pub mod stats;
@@ -21,7 +22,7 @@ pub mod stats;
 use slot::Slot;
 
 use std::any::{Any, TypeId as AnyTypeId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -203,9 +204,11 @@ impl VmModule {
 /// A closure of the VM: its compiled body, the module version it was created in, and its
 /// captured values.
 pub(crate) struct VmClosure<B: UiBackend> {
-    proto: Rc<Proto>,
-    module: Rc<VmModule>,
+    pub(crate) proto: Rc<Proto>,
+    pub(crate) module: Rc<VmModule>,
     captured: RefCell<Vec<Slot<B>>>,
+    /// A future (an `async` block): it has been awaited, and cannot run again.
+    awaited: Cell<bool>,
 }
 
 impl<B: UiBackend> VmClosure<B> {
@@ -301,6 +304,8 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     field_misses: u64,
     fused: u64,
     batches: u64,
+    /// This run is a step of a spawned task: `.await` of a host future suspends it.
+    task: bool,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -340,6 +345,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             field_misses: 0,
             fused: 0,
             batches: 0,
+            task: false,
         }
     }
 
@@ -505,6 +511,73 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         span: Span,
         boundary: bool,
     ) -> EResult<()> {
+        if closure.inner.proto.is_async {
+            return self.fail(
+                span,
+                "a future cannot be called: `.await` it inside `async` code",
+            );
+        }
+        self.push_code_frame(closure, argc, span, boundary)
+    }
+
+    /// Pushes a frame for the body of a future (an `async` block) being awaited.
+    fn push_future_frame(
+        &mut self,
+        future: &HotClosure<B>,
+        span: Span,
+        boundary: bool,
+    ) -> EResult<()> {
+        if future.inner.awaited.replace(true) {
+            return self.fail(span, "this future was already awaited");
+        }
+        self.push_code_frame(future, 0, span, boundary)
+    }
+
+    /// Awaits `v` from a frame whose position is saved: an interpreted future gets a frame
+    /// (whose value is the await's), a host future suspends the task.
+    fn await_value(&mut self, v: RtVal<B>, span: Span, boundary: bool) -> EResult<()> {
+        match v {
+            RtVal::Closure(c) if c.inner.proto.is_async => {
+                self.push_future_frame(&c, span, boundary)
+            }
+            RtVal::Data(HotVal::Opaque(o)) => {
+                if let Some(cell) = o.downcast_ref::<coro::PendingFuture>() {
+                    if !self.task {
+                        return self
+                            .fail(span, "a host future can only be awaited in a spawned task");
+                    }
+                    let Some(fut) = cell.0.borrow_mut().take() else {
+                        return self.fail(span, "this future was already awaited");
+                    };
+                    return Err(Flow::Suspend(fut));
+                }
+                if o.downcast_ref::<coro::TaskHandle<B>>().is_some() {
+                    return self.fail(
+                        span,
+                        "awaiting a spawned task is not supported in a hot view: `.detach()` it",
+                    );
+                }
+                self.fail(
+                    span,
+                    format!("`.await` expects a future, got {}", o.short_type_name()),
+                )
+            }
+            other => self.fail(
+                span,
+                format!("`.await` expects a future, got {}", other.kind_name()),
+            ),
+        }
+    }
+
+    /// Pushes a frame for compiled code with its arguments on top of the stack: a closure's
+    /// body, or a future's.
+    fn push_code_frame(
+        &mut self,
+        closure: &HotClosure<B>,
+        argc: usize,
+        span: Span,
+        boundary: bool,
+    ) -> EResult<()> {
         let c = &closure.inner;
         if c.proto.nparams as usize != argc {
             return self.fail(
@@ -560,8 +633,50 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             self.stack.truncate(mark);
             return Err(e);
         }
-        let v = self.run()?;
+        let v = match self.run() {
+            Err(Flow::Suspend(_)) => {
+                return self.fail(span, "`.await` cannot suspend inside a closure called here")
+            }
+            other => other?,
+        };
         Ok((v, self.tracked.take()))
+    }
+
+    // ---- tasks ----
+
+    /// The first step of a task: calls `entry` with the async context and awaits the future it
+    /// returns, at the bottom of this run's frames.
+    fn start_task(&mut self, entry: &HotClosure<B>, span: Span) -> EResult<RtVal<B>> {
+        let (fut, _) = self.run_closure_nested(entry, vec![RtVal::Cx], span)?;
+        if !coro::is_future(&fut) {
+            return self.fail(
+                span,
+                format!(
+                    "the spawned closure returned {}, not a future: spawn an async closure \
+                     (`async move |cx| ..`)",
+                    fut.kind_name()
+                ),
+            );
+        }
+        self.await_value(fut, span, true)?;
+        self.run()
+    }
+
+    /// A later step of a task: the host future's output becomes the value of the `.await` the
+    /// task is suspended at.
+    fn resume_task(&mut self, input: Result<HotVal, String>, span: Span) -> EResult<RtVal<B>> {
+        let Some(frame) = self.frames.last() else {
+            // The spawned closure's future was itself the host future.
+            return input
+                .map(RtVal::Data)
+                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+        };
+        let span = frame.proto.span_at(frame.pc - 1);
+        match input {
+            Ok(v) => self.push(RtVal::Data(v)),
+            Err(m) => return self.fail(span, m),
+        }
+        self.run()
     }
 
     // ---- the interpreter loop ----
@@ -1135,6 +1250,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 proto: child,
                                 module: module.clone(),
                                 captured: RefCell::new(caps),
+                                awaited: Cell::new(false),
                             },
                         })));
                     }
@@ -1284,6 +1400,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::Fail => {
                         let msg = proto.strs[bx].to_string();
                         return self.fail(proto.span_at(pc - 1), msg);
+                    }
+                    Op::Await => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.pop();
+                        self.frames[fi].pc = pc;
+                        self.await_value(v, span, false)?;
+                        continue 'frames;
                     }
                 }
             }
@@ -2000,6 +2123,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         span: Span,
     ) -> EResult<RtVal<B>> {
         match (&recv, method) {
+            (RtVal::Cx, "spawn") => return self.spawn_task(args, false, span),
+            (RtVal::Window, "spawn") => return self.spawn_task(args, true, span),
+            (RtVal::Cx, "update") if args.len() == 1 => return self.cx_update(args, span),
+            (RtVal::Data(HotVal::Opaque(o)), "detach")
+                if o.downcast_ref::<coro::TaskHandle<B>>().is_some() =>
+            {
+                let handle = o.downcast::<coro::TaskHandle<B>>().expect("checked above");
+                return self.detach_task(&handle, span);
+            }
             (RtVal::Node(_), "when") => {
                 if args.len() != 2 {
                     return self.fail(span, "`.when(cond, |el| ...)` expects 2 arguments");
@@ -2118,6 +2250,111 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.fail(span, format!("unknown method `.{method}()` on closure"))
             }
             RtVal::Moved => self.fail(span, format!("cannot call `.{method}()` on moved value")),
+        }
+    }
+
+    /// `cx.spawn(async move |cx| ..)` (`window` false) or `window.spawn(cx, async move |cx| ..)`:
+    /// a task, not yet running (`.detach()` hands it to the backend).
+    fn spawn_task(
+        &mut self,
+        mut args: Vec<RtVal<B>>,
+        window: bool,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let usage = if window {
+            "`window.spawn(cx, async move |cx| ..)`"
+        } else {
+            "`cx.spawn(async move |cx| ..)`"
+        };
+        let want = if window { 2 } else { 1 };
+        if args.len() != want {
+            return self.fail(span, format!("{usage} expects {want} argument(s)"));
+        }
+        let entry = args.pop().expect("checked above");
+        let RtVal::Closure(c) = entry else {
+            return self.fail(
+                span,
+                format!(
+                    "{usage} expects an async closure, got {}",
+                    entry.kind_name()
+                ),
+            );
+        };
+        if c.inner.proto.is_async {
+            return self.fail(
+                span,
+                format!("{usage} takes an async closure, not a future: write `async move |cx| ..`"),
+            );
+        }
+        match c.arity() {
+            1 => {}
+            2 => {
+                return self.fail(
+                    span,
+                    "a spawn closure that takes the view's handle (`async move |this, cx| ..`, \
+                     from `Context<T>`) is not supported in a hot view: spawn from `&mut App` \
+                     with `async move |cx| ..` and update keyed state inside",
+                )
+            }
+            n => {
+                return self.fail(
+                    span,
+                    format!("{usage}: the closure takes the async context only, not {n} arguments"),
+                )
+            }
+        }
+        if window && self.window.is_none() {
+            return self.fail(
+                span,
+                "`window.spawn` needs the window: call it where `window` is",
+            );
+        }
+        let task = coro::HotTask::new(c, window, span);
+        self.alloc(128, span)?;
+        Ok(RtVal::Data(HotVal::opaque(coro::TaskHandle(Rc::new(
+            RefCell::new(Some(task)),
+        )))))
+    }
+
+    /// `task.detach()`: hands the task to the backend's executor.
+    fn detach_task(&mut self, handle: &coro::TaskHandle<B>, span: Span) -> EResult<RtVal<B>> {
+        let Some(task) = handle.0.borrow_mut().take() else {
+            return self.fail(span, "this task was already detached");
+        };
+        let mut ctx = self.ctx_now();
+        let backend = ctx.backend;
+        backend
+            .spawn(task, &mut ctx)
+            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+        Ok(RtVal::Data(HotVal::Unit))
+    }
+
+    /// `cx.update(|cx| ..)` (an async app context) or `cx.update(|window, cx| ..)` (an async
+    /// window context, whose answer is a `Result`): runs the closure in this run's context.
+    fn cx_update(&mut self, mut args: Vec<RtVal<B>>, span: Span) -> EResult<RtVal<B>> {
+        let f = args.pop().expect("one argument");
+        let RtVal::Closure(c) = &f else {
+            return self.fail(
+                span,
+                format!("`cx.update` expects a closure, got {}", f.kind_name()),
+            );
+        };
+        match c.arity() {
+            1 => self.call_rt_closure(f, vec![RtVal::Cx], span),
+            2 => {
+                if self.window.is_none() {
+                    return self.fail(
+                        span,
+                        "`cx.update(|window, cx| ..)` needs a window context (`window.spawn`)",
+                    );
+                }
+                let v = self.call_rt_closure(f, vec![RtVal::Window, RtVal::Cx], span)?;
+                Ok(rt_ok(v))
+            }
+            n => self.fail(
+                span,
+                format!("`cx.update` takes a closure of 1 or 2 arguments, not {n}"),
+            ),
         }
     }
 
@@ -2653,6 +2890,18 @@ fn try_value<B: UiBackend>(v: RtVal<B>) -> Result<Result<RtVal<B>, RtVal<B>>, &'
     }
 }
 
+/// `Ok(v)`, for plain data (anything else is returned as it is: it cannot sit in a `Result`).
+fn rt_ok<B: UiBackend>(v: RtVal<B>) -> RtVal<B> {
+    match v.into_hot() {
+        Ok(h) => RtVal::Data(HotVal::Enum {
+            ty: Rc::from("Result"),
+            variant: Rc::from("Ok"),
+            fields: EnumFields::Tuple(vec![h]),
+        }),
+        Err(other) => other,
+    }
+}
+
 fn pat_matches_ref<B: UiBackend>(pat: &Pat, val: &RtVal<B>) -> bool {
     match pat {
         Pat::Wild | Pat::Rest | Pat::Bind(_, None) => true,
@@ -2718,10 +2967,28 @@ pub(crate) fn run_fn<B: UiBackend>(
         counted: false,
     });
     let res = vm.run();
+    let span = vm
+        .frames
+        .last()
+        .map_or(ir.span, |f| f.proto.span_at(f.pc.saturating_sub(1)));
+    let file = vm.cur_file();
     vm.finish();
     match res {
         Ok(v) => Ok(v),
         Err(Flow::Err(d)) => Err(d),
+        Err(Flow::Suspend(_)) => Err(suspended_outside_task(&file, span)),
+    }
+}
+
+/// The diagnostic of a host future awaited outside a spawned task (which the VM refuses before
+/// it suspends; kept for completeness).
+fn suspended_outside_task(file: &Path, span: Span) -> HotDiagnostic {
+    HotDiagnostic {
+        file: file.to_path_buf(),
+        line: span.line,
+        col: span.col,
+        message: "a host future can only be awaited in a spawned task".into(),
+        hint: None,
     }
 }
 
@@ -2748,13 +3015,97 @@ pub(crate) fn call_closure<B: UiBackend>(
     );
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
     vm.finish();
-    match res {
-        Ok(v) => Ok(v),
-        Err(Flow::Err(d)) => {
-            module.record_error(&d);
-            Err(d.one_line())
+    let d = match res {
+        Ok(v) => return Ok(v),
+        Err(Flow::Err(d)) => d,
+        Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
+    };
+    module.record_error(&d);
+    Err(d.one_line())
+}
+
+/// The stacks of a suspended task (see [`coro::HotTask`]).
+pub(crate) struct Coroutine<B: UiBackend> {
+    stack: Vec<Slot<B>>,
+    frames: Vec<Frame>,
+    iters: Vec<Iter<B>>,
+    depth: usize,
+}
+
+impl<B: UiBackend> Coroutine<B> {
+    fn empty() -> Self {
+        Coroutine {
+            stack: Vec::new(),
+            frames: Vec::new(),
+            iters: Vec::new(),
+            depth: 0,
         }
     }
+
+    /// Trades stacks with the run `vm`.
+    fn swap(&mut self, vm: &mut Vm<'_, B>) {
+        std::mem::swap(&mut self.stack, &mut vm.stack);
+        std::mem::swap(&mut self.frames, &mut vm.frames);
+        std::mem::swap(&mut self.iters, &mut vm.iters);
+        std::mem::swap(&mut self.depth, &mut vm.depth);
+    }
+}
+
+/// How a step of a task begins.
+pub(crate) enum StepIn<B: UiBackend> {
+    /// Call the spawned closure with the async context, then await the future it returns.
+    Start(Rc<HotClosure<B>>),
+    /// Go on from the `.await` the task is suspended at, with the host future's output.
+    Resume(Box<Coroutine<B>>, Result<HotVal, String>),
+}
+
+/// How a step of a task ended.
+pub(crate) enum StepOut<B: UiBackend> {
+    /// Suspended on this host future.
+    Wait(Box<Coroutine<B>>, coro::HostFuture),
+    /// Finished with this value.
+    Done(RtVal<B>),
+    /// Failed.
+    Failed(HotDiagnostic),
+}
+
+/// Runs one step of a spawned task as one callback run (see [`coro::HotTask::resume`]).
+pub(crate) fn run_task_step<B: UiBackend>(
+    backend: &B,
+    module: &Rc<VmModule>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+    step: StepIn<B>,
+    span: Span,
+) -> StepOut<B> {
+    let mut vm = Vm::new(
+        backend,
+        module.limits(),
+        FuelKind::Callback,
+        module.file.clone(),
+        None,
+        window,
+        cx,
+    );
+    vm.task = true;
+    let res = match step {
+        StepIn::Start(entry) => vm.start_task(&entry, span),
+        StepIn::Resume(mut co, input) => {
+            co.swap(&mut vm);
+            vm.resume_task(input, span)
+        }
+    };
+    let out = match res {
+        Ok(v) => StepOut::Done(v),
+        Err(Flow::Err(d)) => StepOut::Failed(d),
+        Err(Flow::Suspend(fut)) => {
+            let mut co = Box::new(Coroutine::empty());
+            co.swap(&mut vm);
+            StepOut::Wait(co, fut)
+        }
+    };
+    vm.finish();
+    out
 }
 
 /// The field `fd` names of plain data, when it has one: a struct's field through its slot when
