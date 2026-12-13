@@ -162,41 +162,51 @@ fn type_contains_ref(ty: &Type) -> bool {
 }
 
 fn struct_to_hot(name_str: &str, fields: &Fields) -> TokenStream2 {
-    match fields {
-        Fields::Named(named) => {
-            let entries = named.named.iter().map(|f| {
+    let (keys, convs): (Vec<String>, Vec<TokenStream2>) = match fields {
+        Fields::Named(named) => named
+            .named
+            .iter()
+            .map(|f| {
                 let ident = f.ident.as_ref().unwrap();
-                let key = ident.to_string();
-                let conv = field_to_hot_expr(quote!(&self.#ident), &f.ty);
-                quote! { (::std::rc::Rc::from(#key), #conv) }
-            });
-            quote! {
-                hot_ui::HotVal::new_struct(
-                    #name_str,
-                    vec![ #(#entries),* ],
+                (
+                    ident.to_string(),
+                    field_to_hot_expr(quote!(&self.#ident), &f.ty),
                 )
-            }
-        }
-        Fields::Unnamed(unnamed) => {
-            let entries = unnamed.unnamed.iter().enumerate().map(|(i, f)| {
+            })
+            .unzip(),
+        Fields::Unnamed(unnamed) => unnamed
+            .unnamed
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
                 let idx = syn::Index::from(i);
-                let key = i.to_string();
-                let conv = field_to_hot_expr(quote!(&self.#idx), &f.ty);
-                quote! { (::std::rc::Rc::from(#key), #conv) }
-            });
-            quote! {
+                (i.to_string(), field_to_hot_expr(quote!(&self.#idx), &f.ty))
+            })
+            .unzip(),
+        Fields::Unit => {
+            return quote! {
                 hot_ui::HotVal::new_struct(
                     #name_str,
-                    vec![ #(#entries),* ],
+                    ::std::vec::Vec::new(),
                 )
-            }
+            };
         }
-        Fields::Unit => quote! {
-            hot_ui::HotVal::new_struct(
-                #name_str,
-                ::std::vec::Vec::new(),
-            )
-        },
+    };
+    // One shape per type (and thread), made on first use: field reads in interpreted code go
+    // straight to their slot, and the field names are shared instead of allocated per value.
+    quote! {
+        {
+            ::std::thread_local! {
+                static __HOT_SHAPE: ::std::rc::Rc<hot_ui::StructShape> =
+                    hot_ui::StructShape::compiled(#name_str, &[ #(#keys),* ]);
+            }
+            let __fields = ::std::vec![ #(#convs),* ];
+            __HOT_SHAPE.with(|__shape| {
+                hot_ui::HotVal::Struct(::std::rc::Rc::new(
+                    hot_ui::StructVal::with_compiled_shape(__shape, __fields),
+                ))
+            })
+        }
     }
 }
 

@@ -1589,7 +1589,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.field_misses += 1;
                 match s.fields.iter().position(|(n, _)| &**n == member) {
                     Some(i) => {
-                        if let Some(shape) = s.shape() {
+                        if let Some(shape) = s.layout() {
                             *fd.ic.borrow_mut() = Some((shape.clone(), i));
                         }
                         Ok(RtVal::Data(s.fields[i].1.clone()))

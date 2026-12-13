@@ -19,7 +19,20 @@ pub struct StructVal {
     pub name: Rc<str>,
     /// Fields in declaration order.
     pub fields: Vec<(Rc<str>, HotVal)>,
-    shape: Option<Rc<StructShape>>,
+    layout: Layout,
+}
+
+/// Where the field layout of a [`StructVal`] comes from.
+#[derive(Clone, Debug)]
+enum Layout {
+    /// None known: fields are read by name.
+    ByName,
+    /// A struct type declared in interpreted code (registered with the type registry, so a
+    /// value can be carried over when the declaration changes).
+    Declared(Rc<StructShape>),
+    /// A Rust type compiled into the app (`#[derive(HotValue)]`): its layout lasts as long as
+    /// the binary, and the type registry knows nothing of it.
+    Compiled(Rc<StructShape>),
 }
 
 impl PartialEq for StructVal {
@@ -34,7 +47,7 @@ impl StructVal {
         StructVal {
             name: name.into(),
             fields,
-            shape: None,
+            layout: Layout::ByName,
         }
     }
 
@@ -44,20 +57,46 @@ impl StructVal {
         StructVal {
             name: shape.type_name.clone(),
             fields,
-            shape: Some(shape),
+            layout: Layout::Declared(shape),
+        }
+    }
+
+    /// A struct value of a Rust type compiled into the app, with the shape made once for that
+    /// type by [`StructShape::compiled`]: `fields` must be in the order of `shape`. Field reads
+    /// go straight to their slot, as for a declared type; [`StructVal::shape`] is `None`, since
+    /// no interpreted declaration describes it. Used by `#[derive(HotValue)]`.
+    #[doc(hidden)]
+    pub fn with_compiled_shape(shape: &Rc<StructShape>, fields: Vec<HotVal>) -> Self {
+        let fields = shape.names.iter().cloned().zip(fields).collect();
+        StructVal {
+            name: shape.type_name.clone(),
+            fields,
+            layout: Layout::Compiled(shape.clone()),
         }
     }
 
     /// The shape of the declared type this value was built from, if any.
     pub fn shape(&self) -> Option<&Rc<StructShape>> {
-        self.shape.as_ref()
+        match &self.layout {
+            Layout::Declared(shape) => Some(shape),
+            Layout::ByName | Layout::Compiled(_) => None,
+        }
+    }
+
+    /// The shape of the declared or compiled type this value was built from, if any: what an
+    /// indexed field read is guarded by.
+    pub(crate) fn layout(&self) -> Option<&Rc<StructShape>> {
+        match &self.layout {
+            Layout::Declared(shape) | Layout::Compiled(shape) => Some(shape),
+            Layout::ByName => None,
+        }
     }
 
     /// The field at `index` when this value has `shape` and that slot holds the field `name`
     /// expects: the guarded fast path of an indexed field read. `None` sends the reader to the
     /// by-name lookup, so a stale index never reads a wrong slot.
     pub fn field_at(&self, shape: &Rc<StructShape>, index: usize) -> Option<&HotVal> {
-        let mine = self.shape.as_ref()?;
+        let mine = self.layout()?;
         if !Rc::ptr_eq(mine, shape) {
             return None;
         }
@@ -84,6 +123,18 @@ impl StructShape {
     /// The slot of field `name`.
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.names.iter().position(|n| &**n == name)
+    }
+
+    /// The shape of a Rust type compiled into the app, for [`StructVal::with_compiled_shape`]:
+    /// made once per type (and thread) by `#[derive(HotValue)]`. Its `type_id` is `u32::MAX`,
+    /// which names no declaration.
+    #[doc(hidden)]
+    pub fn compiled(type_name: &str, names: &[&str]) -> Rc<StructShape> {
+        Rc::new(StructShape {
+            type_id: u32::MAX,
+            type_name: Rc::from(type_name),
+            names: names.iter().map(|n| Rc::from(*n)).collect(),
+        })
     }
 }
 
