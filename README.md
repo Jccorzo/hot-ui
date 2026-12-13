@@ -16,13 +16,24 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 
 ## Features
 
-- **Dual-mode `#[hot_ui]`:** Native compiled code when `not(feature = "dev")` (and while `generation == 0`); AST-interpreted on disk edits under `feature = "dev"`, with a `#[cold]` shadow function keeping `rust-analyzer` autocomplete, hover types, and `rustc` checks 100% active.
+- **Dual-mode `#[hot_ui]`:** Native compiled code when `not(feature = "dev")` (and while `generation == 0`); after a save under `feature = "dev"`, compiled to bytecode and run on the VM, with a `#[cold]` shadow function keeping `rust-analyzer` autocomplete, hover types, and `rustc` checks 100% active.
 - **Stateful child preservation (`HotSlots`):** Pass live `Input`, `Editor`, or child `Entity<V>` views through named slots (`slots.take("url_input")` / `slots.try_take("url_input")`) so typed text and focus survive layout reloads.
 - **Zero-compile local state (`window.use_keyed_state`):** Store ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier — live counts survive hot reloads, and brand-new `use_keyed_state` variables work without recompiling.
 - **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid frame stays rendered while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions.
 - **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
-- **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use`) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. `HOT_UI_ENGINE=vm` runs `#[hot_ui]` views on it instead of the tree-walking interpreter. See [Embedding the engine](docs/GUIDE.md#embedding-the-engine).
+- **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use`) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. The same engine runs `#[hot_ui]` views; a save re-parses only the items whose text changed. See [Embedding the engine](docs/GUIDE.md#embedding-the-engine).
+- **Values that outlive a reload:** keyed state whose struct changed is migrated field by field by name, or reset with a diagnostic when it cannot follow.
 - **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
+
+## Cargo features
+
+| Feature | What it adds | Dependencies |
+|---|---|---|
+| default | `#[hot_ui]`, `HotValue`, `HotAction`, `HotSlots`, `HotCallback`; views are plain compiled Rust | `hot-ui-macros` only |
+| `vm` | the bytecode compiler and VM (`HotEngine`), the GPUI bridge macros `bind_gpui!` / `bind_gpui_kit!` and `#[derive(HotWidget)]`; no files, threads or clock, builds for `wasm32-unknown-unknown` | `syn`, `proc-macro2`, `quote`, `rustc-hash` |
+| `dev` | `vm` plus the file watcher and `#[hot_ui]` dispatch to the reloaded source | adds `notify` |
+
+Turn `dev` on only in development builds (for example through a `hot-ui` feature of your app). `vm` alone embeds the engine in a release build without the watcher.
 
 ## Showcase and benchmarks
 
@@ -32,10 +43,10 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 |---|---:|
 | `cargo build`, incremental dev profile | 8.02 s |
 | `cargo build --release`, incremental | 12.02 s |
-| `hot-ui` reload of the edited view | **4.66 ms** |
-| `hot-theme.json` theme reload | **2.82 ms** |
+| `hot-ui` reload of the edited view | **4.44 ms** |
+| `hot-theme.json` theme reload | **2.63 ms** |
 
-Interpreting all 14 views costs about 2 ms more per 1440×900 frame than the compiled build (4.68 ms against 2.66 ms); release builds have no interpreter at all. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
+Interpreting all 14 views costs about 0.9 ms more per 1440×900 frame than the compiled build (3.48 ms against 2.59 ms; the tree-walking interpreter this VM replaced cost 2.0 ms more); release builds have no interpreter at all. On a generated 1,000-line module of 96 functions, re-upserting after a one-function edit takes about 0.2 ms in a release build (`crates/hot-ui/tests/vm_bench.rs`). The cargo timings are from the run of 2026-12-11. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
 
 ## Quickstart
 

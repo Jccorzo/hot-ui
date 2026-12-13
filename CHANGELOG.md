@@ -2,8 +2,27 @@
 
 ## Unreleased
 
+### Breaking
+
+- `#[hot_ui]` functions run on the bytecode VM; the tree-walking interpreter is gone. Removed with it: the `eval` module (`eval_fn`, `eval_fn_in_scope` and their helpers), `registry::set_engine`, `registry::engine`, `registry::EngineKind`, and the `HOT_UI_ENGINE` environment variable.
+- `HotClosure` holds a VM closure; its tree-walker variant is gone.
+- `bind_gpui!`, `bind_gpui_kit!` and `#[derive(HotWidget)]` need the `vm` feature of `hot-ui` (or `hot-ui-macros`), which `dev` includes. The generated code calls `hot_ui::invoke_event_closure`; `dispatch::invoke_event_closure` is now a re-export of it.
+- Watched files declare their structs, enums and type aliases to the engine, so a view can build a struct declared in its own file; reading a field that compiled props do not have asks for a recompile instead of reporting an unknown field.
+- An endless `loop` reports the fuel limit at the `loop` keyword.
+- `types::FieldDef::name` and `types::VariantDef::name` are `Arc<str>` (were `Rc<str>`), so declarations read on the watcher thread can be declared on the UI thread.
+
+### Added
+
 - New `vm` feature: a bytecode compiler and VM, with `HotEngine` to embed it (modules from source text, declared structs, enums, aliases and `impl` blocks, cross-module calls, `CompileConfig::sandboxed`, versioned types with `TypeRegistry` and `migrate_value`, a disassembler). It has no file, thread or clock access and builds for `wasm32-unknown-unknown`. `dev` now includes `vm`; the default build is unchanged.
-- `HOT_UI_ENGINE=vm` runs `#[hot_ui]` functions on the VM instead of the tree-walking interpreter, with the same diagnostics, limits and fallback. The tree-walker stays the default.
+- `hot-ui-macros` has features of its own: `vm` (the GPUI bridge macros and `HotWidget`) and `dev` (adds `#[hot_ui]` registry dispatch and the watcher glue). `hot-ui/vm` and `hot-ui/dev` turn them on.
+- Keyed state survives a reload that changes its struct: it is migrated field by field by name on its first read, or reset to its initializer with a diagnostic when it cannot follow the new type.
+- Upserts and file reloads parse and lower only the top-level items whose text changed (or whose line moved).
+- `UiBackend::node_method_in_place` lets a backend apply element methods without moving the element; the generated GPUI bridge implements it for `Styled` methods and `child`/`children`. `HotCustomNode::apply_method_in_place` does the same for custom nodes, and `register_node_transition_for` scopes a node transition to the methods it intercepts (`HotScopedTransition`).
+- `vm::stats` counts in-place element calls, by-value element calls and field cache hits per thread, for benchmarks.
+- `FileScope` records the types, aliases and `use` paths of its file (`types`, `aliases`, `uses`); `types::TypeDecl` is a declaration read from source.
+
+### Changed
+
 - `EvalLimits::max_heap_bytes` (default 64 MiB) bounds the bytes one VM run allocates; exceeding it is `HotEvalError::HeapLimitExceeded`.
 - Integer overflow in `+`, `-`, `*`, `/`, `%`, `<<`, `>>` and unary `-` is a diagnostic instead of wrapping, on both engines. Integer `as` casts truncate to the target width (`300 as u8` is 44), and float casts saturate.
 - `str::split` takes a `char` pattern.

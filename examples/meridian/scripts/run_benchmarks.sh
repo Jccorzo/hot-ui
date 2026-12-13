@@ -7,6 +7,11 @@ set -euo pipefail
 # Writes:
 #   benchmarks/results.json
 #   benchmarks/RESULTS.md
+#
+# `--hot-only` skips the cargo rebuild timings (which need a release build of the app) and
+# reuses the ones recorded in benchmarks/results.json, or in tree_walker_results.json.
+# The "before" column of RESULTS.md comes from benchmarks/tree_walker_results.json, the run
+# recorded with the tree-walking interpreter that came before the bytecode VM.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -16,6 +21,10 @@ INSPECTOR_FILE="${ROOT_DIR}/src/ui/inspector.rs"
 BACKUP_FILE="$(mktemp -t meridian-inspector-backup.XXXXXX)"
 BENCH_DIR="${ROOT_DIR}/benchmarks"
 mkdir -p "${BENCH_DIR}"
+HOT_ONLY=0
+if [[ "${1:-}" == "--hot-only" ]]; then
+  HOT_ONLY=1
+fi
 
 cp "${INSPECTOR_FILE}" "${BACKUP_FILE}"
 cleanup() {
@@ -30,11 +39,13 @@ now_ms() {
   python3 -c 'import time; print(f"{time.time() * 1000.0:.3f}")'
 }
 
+DEV_TIMES=()
+REL_TIMES=()
+if [[ "${HOT_ONLY}" == 0 ]]; then
 echo "==> [1/5] Warm baseline build (tuned dev profile, zero hot-ui)..."
 cargo +stable build --bin meridian >/dev/null
 
 echo "==> [2/5] Benchmarking 3 real 1-line UI edits with tuned incremental cargo build (split-debuginfo=unpacked)..."
-DEV_TIMES=()
 DEV_EDITS=(".gap_3()" ".gap_4()" ".gap_2()")
 for idx in 0 1 2; do
   iter=$((idx + 1))
@@ -57,7 +68,6 @@ cp "${BACKUP_FILE}" "${INSPECTOR_FILE}"
 
 echo "==> [3/5] Benchmarking 3 real 1-line UI edits with incremental cargo build (--release)..."
 cargo +stable build --release --bin meridian >/dev/null
-REL_TIMES=()
 for idx in 0 1 2; do
   iter=$((idx + 1))
   repl="${DEV_EDITS[$idx]}"
@@ -75,12 +85,15 @@ done
 
 # Restore clean inspector.rs before running hot-ui headless benchmark
 cp "${BACKUP_FILE}" "${INSPECTOR_FILE}"
+else
+  echo "==> [1-3/5] Skipped cargo rebuild timings (--hot-only)"
+fi
 
 echo "==> [4/5] Benchmarking hot-ui live source reload, hot-theme.json, and 1440x900 frame latency..."
 HOT_JSON="$(cargo +stable run --quiet --example bench_hot_ui --features capture,hot-ui)"
 
 echo "==> [5/5] Writing benchmarks/results.json and benchmarks/RESULTS.md..."
-python3 - "${BENCH_DIR}" "${DEV_TIMES[0]}" "${DEV_TIMES[1]}" "${DEV_TIMES[2]}" "${REL_TIMES[0]}" "${REL_TIMES[1]}" "${REL_TIMES[2]}" "${HOT_JSON}" <<'PY'
+python3 - "${BENCH_DIR}" "${DEV_TIMES[*]:-}" "${REL_TIMES[*]:-}" "${HOT_JSON}" <<'PY'
 import json
 import os
 import platform
@@ -90,15 +103,25 @@ import sys
 from datetime import datetime, timezone
 
 bench_dir = sys.argv[1]
-dev_runs = [float(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])]
-rel_runs = [float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7])]
-hot = json.loads(sys.argv[8])
+hot = json.loads(sys.argv[4])
+before = json.load(open(os.path.join(bench_dir, "tree_walker_results.json")))
+tw = before["hot_ui"]
+
+json_path = os.path.join(bench_dir, "results.json")
+if sys.argv[2].strip():
+    dev_runs = [float(x) for x in sys.argv[2].split()]
+    rel_runs = [float(x) for x in sys.argv[3].split()]
+    cargo_source = "this run"
+else:
+    prev = json.load(open(json_path)) if os.path.exists(json_path) else before
+    dev_runs = prev["cargo_dev_incremental_runs_s"]
+    rel_runs = prev["cargo_release_incremental_runs_s"]
+    cargo_source = "an earlier run (" + prev["timestamp_utc"][:10] + "), reused with --hot-only"
 
 dev_median_s = statistics.median(dev_runs)
 rel_median_s = statistics.median(rel_runs)
 insp_ms = hot["inspector_reload_median_ms"]
 theme_ms = hot["theme_json_reload_median_ms"]
-
 speedup_dev = (dev_median_s * 1000.0) / insp_ms if insp_ms > 0 else 0.0
 speedup_rel = (rel_median_s * 1000.0) / insp_ms if insp_ms > 0 else 0.0
 
@@ -109,6 +132,7 @@ combined = {
     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
     "machine": machine,
     "rustc": rustc_ver,
+    "cargo_timings_from": cargo_source,
     "cargo_dev_incremental_runs_s": dev_runs,
     "cargo_dev_incremental_median_s": round(dev_median_s, 3),
     "cargo_release_incremental_runs_s": rel_runs,
@@ -117,16 +141,17 @@ combined = {
     "speedup_vs_cargo_dev": round(speedup_dev, 1),
     "speedup_vs_cargo_release": round(speedup_rel, 1),
 }
-
-json_path = os.path.join(bench_dir, "results.json")
 with open(json_path, "w") as f:
     json.dump(combined, f, indent=2)
     f.write("\n")
 
+tw_by_file = {fr["file"]: fr for fr in tw["file_reloads"]}
 rows = []
 for fr in hot["file_reloads"]:
+    old = tw_by_file.get(fr["file"])
+    old_s = f"{old['median_ms']:.2f} ms" if old else "—"
     rows.append(
-        f"| `{fr['file']}` | {fr['lines']} | {fr['min_ms']:.2f} ms | **{fr['median_ms']:.2f} ms** | {fr['max_ms']:.2f} ms |"
+        f"| `{fr['file']}` | {fr['lines']} | {old_s} | {fr['cold_ms']:.2f} ms | **{fr['median_ms']:.2f} ms** | {fr['min_ms']:.2f} ms | {fr['max_ms']:.2f} ms |"
     )
 
 md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
@@ -134,6 +159,8 @@ md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
 - **Machine:** {machine}
 - **Toolchain:** `{rustc_ver}`
 - **Workload:** 1-line declarative UI spacing change in `src/ui/inspector.rs` (`.gap_2p5()` -> `.gap_3()`)
+- **Before:** the tree-walking interpreter (run of {before['timestamp_utc'][:10]}, `tree_walker_results.json`). **After:** the bytecode VM (this run).
+- **Cargo timings:** from {cargo_source}.
 
 ## Headline Iteration Loop Comparison
 
@@ -141,21 +168,26 @@ md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
 |---|---:|---:|:---:|
 | Traditional `cargo build` (tuned dev incremental, 3 runs: {', '.join(f'{x:.2f}s' for x in dev_runs)}) | **{dev_median_s:.2f} s** | 1.0x | No (full process relaunch) |
 | Traditional `cargo build --release` (incremental, 3 runs: {', '.join(f'{x:.2f}s' for x in rel_runs)}) | **{rel_median_s:.2f} s** | — | No (full process relaunch) |
-| **`hot-ui` live Rust UI reload (`inspector.rs`)** | **{insp_ms:.2f} ms** | **{speedup_dev:,.0f}x faster** ({speedup_rel:,.0f}x vs release) | **Yes** |
+| **`hot-ui` live Rust UI reload (`inspector.rs`, one-line edit)** | **{insp_ms:.2f} ms** | **{speedup_dev:,.0f}x faster** ({speedup_rel:,.0f}x vs release) | **Yes** |
 | **`hot-theme.json` live theme token reload** | **{theme_ms:.2f} ms** | **{(dev_median_s * 1000.0 / theme_ms):,.0f}x faster** | **Yes** |
 
-## Per-File `hot-ui` Source Reload Latency ({hot['reload_iterations']} iterations each)
+## Per-File `hot-ui` Source Reload Latency
 
-| View Module | Lines | Min | Median | Max |
-|---|---:|---:|---:|---:|
+"First" is the first reload of the file (every item parsed and lowered). The other columns are {hot['reload_iterations']} reloads alternating between the file and a copy with a comment appended to the signature line of its first `#[hot_ui]` function (a one-line edit: that item is parsed and lowered again). "Before" is the tree-walker's median for reloading the unchanged file.
+
+| View Module | Lines | Before (median) | First | Median | Min | Max |
+|---|---:|---:|---:|---:|---:|---:|
 {chr(10).join(rows)}
 
 ## 1440×900 Frame Render Cost ({hot['frame_iterations']} frames)
 
-| Mode | Avg Frame Build Time | Delta |
+| Mode | Before (tree-walker) | After (VM) |
 |---|---:|---:|
-| Compiled Rust (`default` / `gen #0`) | {hot['frame_compiled_us']:.1f} µs | baseline |
-| `hot-ui` Live Interpreted (all 14 declarative views active) | {hot['frame_hot_interpreted_us']:.1f} µs | +{hot['frame_overhead_us']:.1f} µs ({hot['frame_overhead_pct']:+.1f}%) |
+| Compiled Rust (`default` / `gen #0`) | {tw['frame_compiled_us']:.1f} µs | {hot['frame_compiled_us']:.1f} µs |
+| All 14 views interpreted | {tw['frame_hot_interpreted_us']:.1f} µs | {hot['frame_hot_interpreted_us']:.1f} µs |
+| Interpretation overhead | +{tw['frame_overhead_us']:.1f} µs ({tw['frame_overhead_pct']:+.1f}%) | +{hot['frame_overhead_us']:.1f} µs ({hot['frame_overhead_pct']:+.1f}%) |
+
+`size_of::<RtVal<GpuiBackend>>()` is {hot['rtval_size_bytes']} bytes (`BuiltNode` is {hot['built_node_size_bytes']}).
 """
 
 md_path = os.path.join(bench_dir, "RESULTS.md")
@@ -163,9 +195,7 @@ with open(md_path, "w") as f:
     f.write(md)
 
 print(f"\n==> Wrote {json_path} and {md_path}")
-print(f"    Cargo dev median:     {dev_median_s:.3f} s  (runs: {dev_runs})")
-print(f"    Cargo release median: {rel_median_s:.3f} s  (runs: {rel_runs})")
-print(f"    hot-ui inspector.rs:  {insp_ms:.2f} ms ({speedup_dev:,.0f}x faster than dev, {speedup_rel:,.0f}x faster than release)")
+print(f"    hot-ui inspector.rs:  {insp_ms:.2f} ms (one-line edit)")
 print(f"    hot-theme.json:       {theme_ms:.2f} ms")
 print(f"    1440x900 frame:       {hot['frame_compiled_us']:.1f} us compiled vs {hot['frame_hot_interpreted_us']:.1f} us hot-ui")
 PY

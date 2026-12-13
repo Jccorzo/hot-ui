@@ -153,9 +153,22 @@ A callback that trips a limit records the diagnostic and stops; nothing else hap
 
 Unoptimized builds use much more native stack per interpreted call than optimized ones. The interpreter keeps each run within 1 MiB of stack and reports a deeper recursion as the call-depth limit (at the depth it reached) instead of overflowing, so in a debug build a recursion can stop before `max_call_depth`.
 
-## Running on the bytecode VM
+## How interpreted views run
 
-`#[hot_ui]` functions run on the tree-walking interpreter by default. Setting `HOT_UI_ENGINE=vm` in the environment before the first render runs them on the bytecode compiler and VM instead. Everything above holds on both: the same source is accepted, the same diagnostics are reported at the same `file:line:col`, the same limits apply, and a failure falls back to the last version that rendered. On the VM, integer overflow, `-i64::MIN`, division by zero and `as` casts behave as they do in a debug build of Rust: the first three are diagnostics, and a cast truncates to the target width. (The tree-walker now does the same.) `max_heap_bytes` bounds the bytes a run allocates on the VM; the tree-walker does not count them.
+With `dev`, each watched file is one module of a bytecode engine. A save upserts the file's module: the new source is parsed and lowered, and its functions are compiled to bytecode the first time they are called. When the new source does not parse, the previous version stays live and the error is reported as described above. Only the top-level items whose text changed are parsed again; an item whose text is the same but whose line moved is lowered again so its diagnostics point at the right line.
+
+Integer overflow, `-i64::MIN`, division by zero and `as` casts behave as in a debug build of Rust: the first three are diagnostics, and a cast truncates to the target width. `max_heap_bytes` (default 64 MiB) bounds the bytes one run allocates.
+
+The backend can apply some element methods where the element stands instead of moving it through every call. The generated GPUI bridge does this for the `Styled` methods and `child`/`children` of `div`s and stateful `div`s, skipping any method that a node transition (such as the kit's `tooltip` or `context_menu`) intercepts. The calls happen in source order with the same arguments, so the element is the same as the one the method chain would build; only the copies are gone.
+
+### Values that outlive a reload
+
+Keyed state and props built by compiled code can be older than the source that reads them.
+
+- A value stored with `window.use_keyed_state` whose struct gained or lost fields is carried over field by field by name on its first read after the reload. New fields take their `Default` value, removed fields are dropped.
+- A stored value that cannot follow its type (a field whose type changed) is reset to the initializer, with a diagnostic naming the key.
+- Props come from compiled code, so a field added to a props struct in source does not exist in them yet. Reading it is a diagnostic that asks for a recompile, at the line and column of the read.
+- A closure handed to an element before a reload keeps running the version it came from until the element is rebuilt.
 
 ## Embedding the engine
 
@@ -192,6 +205,25 @@ let element = engine.render(&backend, "cards", "view", args, None, Some(window),
 - `EvalLimits` bound every run as for `#[hot_ui]` functions, plus `max_heap_bytes`. Change them with `set_limits`.
 - `CompileConfig::sandboxed()` rejects `unsafe`, `extern` blocks and functions, raw pointers, `env!`, `option_env!`, `include!`, `include_str!`, `include_bytes!`, and paths into `std::fs`, `std::process`, `std::net` and `std::env`, each with its location. What a module can reach is what the backend and its `HostTable` register.
 - `disassemble(module, function)` prints the bytecode of a function, one instruction per line with its source line and column.
+- `upsert_module` keeps the parsed and lowered form of each top-level item, so re-upserting after a one-function edit parses and lowers only that function (and items whose line moved).
+
+### A GPUI app embedding the engine
+
+`bind_gpui!` and `bind_gpui_kit!` only need `vm`, so a release build can embed the engine without the watcher or the `#[hot_ui]` dispatch of `dev`:
+
+```toml
+[features]
+scripting = ["hot-ui/vm"]       # the engine and the GPUI bridge
+hot-ui = ["scripting", "hot-ui/dev"]  # plus the watcher and #[hot_ui] dispatch
+```
+
+Under `vm` alone, `#[hot_ui]` functions stay compiled. The bridge's `GpuiBackend::current()` is the backend to pass to `HotEngine::render`; register your host functions and widgets first, as for `dev`. Inside `Render::render`, pass the window and context as `RtVal::Window` and `RtVal::Cx` arguments. MERIDIAN's `tests/embedded_engine.rs` renders a module this way, clicks it, and upserts an edited version.
+
+### Limits of the engine
+
+- Only the subset of Rust listed in the README runs. A function that uses anything else fails when it is called, with a diagnostic at the unsupported code; `compile_all` reports every such function at once.
+- An engine and its modules live on one thread (`HotEngine` is neither `Send` nor `Sync`).
+- Every run is bounded by `EvalLimits`; nothing reads a clock, so a run that trips a limit trips at the same place every time.
 
 ## Live theme files
 
