@@ -280,6 +280,85 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             }
         }
 
+        /// `InteractiveElement` (and `StatefulInteractiveElement`) through `&mut` access, so a
+        /// listener, `hover` or an accessibility property changes the element where it stands.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub struct HotInteractiveMut<'a, T: #gpui::InteractiveElement>(pub &'a mut T);
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        impl<T: #gpui::InteractiveElement> #gpui::InteractiveElement for HotInteractiveMut<'_, T> {
+            fn interactivity(&mut self) -> &mut #gpui::Interactivity {
+                self.0.interactivity()
+            }
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        impl<T: #gpui::StatefulInteractiveElement> #gpui::StatefulInteractiveElement
+            for HotInteractiveMut<'_, T>
+        {
+        }
+
+        /// Applies a style, parent or `InteractiveElement` method to `el` in place; `Ok(false)`
+        /// (arguments as they were) for any other method. `id` is the method's `method_id`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_interactive_in_place<T>(
+            el: &mut T,
+            method: &str,
+            id: ::std::option::Option<u32>,
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+            ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+        ) -> ::std::result::Result<bool, ::std::string::String>
+        where
+            T: #gpui::Styled + #gpui::ParentElement + #gpui::InteractiveElement,
+        {
+            if hot_apply_in_place_args(el, method, id, args)? {
+                return ::std::result::Result::Ok(true);
+            }
+            match id {
+                ::std::option::Option::Some(i) if (HOT_M_INTERACTIVE..HOT_M_STATEFUL).contains(&i) => {
+                    let vals = args.take_vec();
+                    match apply_interactive_method(HotInteractiveMut(el), method, vals, ctx)? {
+                        ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
+                        ::std::result::Result::Err((_, back)) => {
+                            args.restore(back);
+                            ::std::result::Result::Ok(false)
+                        }
+                    }
+                }
+                _ => ::std::result::Result::Ok(false),
+            }
+        }
+
+        /// `hot_interactive_in_place` and the `StatefulInteractiveElement` methods.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_stateful_in_place<T>(
+            el: &mut T,
+            method: &str,
+            id: ::std::option::Option<u32>,
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+            ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+        ) -> ::std::result::Result<bool, ::std::string::String>
+        where
+            T: #gpui::Styled + #gpui::ParentElement + #gpui::StatefulInteractiveElement,
+        {
+            if hot_interactive_in_place(el, method, id, args, ctx)? {
+                return ::std::result::Result::Ok(true);
+            }
+            match id {
+                ::std::option::Option::Some(i) if (HOT_M_STATEFUL..HOT_M_END).contains(&i) => {
+                    let vals = args.take_vec();
+                    match apply_stateful_method(HotInteractiveMut(el), method, vals, ctx)? {
+                        ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
+                        ::std::result::Result::Err((_, back)) => {
+                            args.restore(back);
+                            ::std::result::Result::Ok(false)
+                        }
+                    }
+                }
+                _ => ::std::result::Result::Ok(false),
+            }
+        }
+
         /// Fluent GPUI element builder node tracking exact Rust type transitions across chains.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub enum BuiltNode {
@@ -1356,7 +1435,28 @@ pub(super) fn styled_dispatch(gpui: &Path) -> TokenStream2 {
 
         /// The element methods with an id after the style methods' (`HOT_M_CHILD` is the first).
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
-        pub const HOT_ELEMENT_METHODS: &[&str] = &["child", "children", "id", "into_any_element", "into_element"];
+        pub const HOT_ELEMENT_METHODS: &[&str] = &[
+            "child", "children", "id", "into_any_element", "into_element",
+            // `InteractiveElement` (ids from `HOT_M_INTERACTIVE`)
+            "occlude", "hover", "on_mouse_down", "on_mouse_up", "on_mouse_up_out",
+            "capture_any_mouse_down", "on_key_down", "on_scroll",
+            // `StatefulInteractiveElement` (ids from `HOT_M_STATEFUL`)
+            "role", "aria_label", "aria_selected", "aria_description", "aria_expanded",
+            "aria_level", "on_hover", "overflow_y_scroll", "overflow_x_scroll", "overflow_scroll",
+            "active", "on_click",
+        ];
+
+        /// The first id of the `InteractiveElement` methods in `HOT_ELEMENT_METHODS`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_M_INTERACTIVE: u32 = HOT_M_CHILD + 5;
+
+        /// The first id of the `StatefulInteractiveElement` methods in `HOT_ELEMENT_METHODS`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_M_STATEFUL: u32 = HOT_M_INTERACTIVE + 8;
+
+        /// One past the last id.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_M_END: u32 = HOT_M_CHILD + HOT_ELEMENT_METHODS.len() as u32;
 
         /// The id of `.child(..)`.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
@@ -2206,24 +2306,33 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 args: &mut hot_ui::Args<'_, Self>,
                 ctx: &mut hot_ui::Ctx<'_, Self>,
             ) -> ::std::result::Result<hot_ui::NodeCall<Self>, ::std::string::String> {
-                if method == "id" || method == "into_any_element" || method == "into_element" {
-                    return ::std::result::Result::Ok(hot_ui::NodeCall::Declined);
-                }
-                let intercepted = self.intercepts(method, id);
-                let applied = match node {
-                    BuiltNode::Div(d) if !intercepted => hot_apply_in_place_args(d, method, id, args)?,
-                    BuiltNode::StatefulDiv(s) if !intercepted => {
-                        hot_apply_in_place_args(s, method, id, args)?
+                // A method a node transition intercepts goes to the transition (through
+                // `node_method` below) on a `Div` or `Stateful<Div>`.
+                let intercepted = matches!(node, BuiltNode::Div(_) | BuiltNode::StatefulDiv(_))
+                    && self.intercepts(method, id);
+                if !intercepted {
+                    let applied = match node {
+                        BuiltNode::Div(d) => hot_interactive_in_place(d, method, id, args, ctx)?,
+                        BuiltNode::StatefulDiv(s) => hot_stateful_in_place(s, method, id, args, ctx)?,
+                        BuiltNode::Style(st) => hot_style_in_place_args(st, method, id, args)?,
+                        BuiltNode::Custom(c) => c.apply_method_args(method, id, args, ctx)?,
+                        BuiltNode::Any(_) => false,
+                    };
+                    if applied {
+                        return ::std::result::Result::Ok(hot_ui::NodeCall::Applied);
                     }
-                    BuiltNode::Style(st) => hot_style_in_place_args(st, method, id, args)?,
-                    BuiltNode::Custom(c) => c.apply_method_args(method, id, args, ctx)?,
-                    _ => false,
-                };
-                ::std::result::Result::Ok(if applied {
-                    hot_ui::NodeCall::Applied
-                } else {
-                    hot_ui::NodeCall::Declined
-                })
+                }
+                // Everything else (a transition, `.id(..)`, `.into_any_element()`, a custom
+                // node's own methods, an unknown method) is `node_method` on the node taken out
+                // of its place, and what it returns goes back there.
+                let taken = ::std::mem::replace(node, BuiltNode::Style(::std::default::Default::default()));
+                match self.node_method(taken, method, args.take_vec(), ctx)? {
+                    hot_ui::RtVal::Node(next) => {
+                        *node = next;
+                        ::std::result::Result::Ok(hot_ui::NodeCall::Applied)
+                    }
+                    other => ::std::result::Result::Ok(hot_ui::NodeCall::Value(other)),
+                }
             }
 
             fn fn_call(

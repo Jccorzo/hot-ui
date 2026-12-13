@@ -157,7 +157,7 @@ pub(super) fn part(kit: &Path) -> KitPart {
                         | "overflow_scrollbar"
                 ) =>
             {
-                hot_apply_in_place_args(el, method, id, args)
+                hot_stateful_in_place(el, method, id, args, ctx)
             }
         },
         methods: vec![

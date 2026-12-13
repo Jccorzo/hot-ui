@@ -886,7 +886,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                                 Ok(NodeCall::Declined) => {}
                                 Err(msg) => {
-                                    return self.fail(span, msg);
+                                    return Err(self.node_method_error(span, &desc.name, msg));
                                 }
                             }
                         }
@@ -1397,6 +1397,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         rt::ctor_call(self, segs, args, span).map(CallOut::Value)
     }
 
+    /// The diagnostic for a builder method the backend refused: an unknown one gets a "did you
+    /// mean" hint.
+    fn node_method_error(&self, span: Span, method: &str, msg: String) -> Flow {
+        let hint = if msg.starts_with("unknown method") {
+            self.method_hint(method)
+        } else {
+            None
+        };
+        Flow::Err(self.mk_diag(span, msg, hint))
+    }
+
     /// Whether the host table has no function for the call's path (by
     /// [`crate::HostTable::function`] when `any_match`, else by exact path), remembered at the
     /// call site until the table changes.
@@ -1893,17 +1904,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.node_calls += 1;
                 let backend = self.backend;
                 let mut ctx = self.ctx_now();
-                match backend.node_method(node, method, args, &mut ctx) {
-                    Ok(v) => Ok(v),
-                    Err(msg) => {
-                        let hint = if msg.starts_with("unknown method") {
-                            self.method_hint(method)
-                        } else {
-                            None
-                        };
-                        Err(Flow::Err(self.mk_diag(span, msg, hint)))
-                    }
-                }
+                backend
+                    .node_method(node, method, args, &mut ctx)
+                    .map_err(|msg| self.node_method_error(span, method, msg))
             }
             RtVal::Element(_) if method == "into_any_element" || method == "into" => Ok(recv),
             RtVal::Element(_) => Err(Flow::Err(self.mk_diag(
