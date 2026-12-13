@@ -389,8 +389,7 @@ pub fn terrain_height(sector: SectorId, x: f32, z: f32) -> f32 {
             let plateau = 0.46 + 0.12 * (-((x + 0.32).powi(2) + (z + 0.48).powi(2)) * 3.2).exp()
                 + 0.10 * (-((x - 0.38).powi(2) + (z - 0.40).powi(2)) * 3.4).exp();
             let fine = 0.028 * (x * 8.0 + z * 7.0).sin() + 0.02 * (x * 13.0 - z * 9.0).cos();
-            let h = (0.04 + plateau * terraced + fine) * edge_fade;
-            h
+            (0.04 + plateau * terraced + fine) * edge_fade
         }
     };
 
@@ -613,6 +612,7 @@ fn paint_scene(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_backdrop(
     window: &mut Window,
     ox: f32,

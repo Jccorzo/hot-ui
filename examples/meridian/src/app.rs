@@ -827,7 +827,7 @@ impl MeridianApp {
             format!("T+04:06:18 · Ephemeris Doppler tracked ({:+.1} kHz)", budget.doppler_khz),
             format!("T+04:05:44 · Thermal louver telemetry {:+}°C", b.thermal_c),
             format!("T+04:04:50 · LDPC frame block CRC verified ({loss:.2}% loss)"),
-            format!("T+04:03:12 · Handover completed from MRD-SAT-09 -> MRD-SAT-01"),
+            "T+04:03:12 · Handover completed from MRD-SAT-09 -> MRD-SAT-01".to_string(),
         ];
 
         InspectorProps {
@@ -1525,11 +1525,11 @@ impl MeridianApp {
                 SettingsAction::ExportThemeJson => {
                     let path = hot_bridge::default_hot_theme_path();
                     let active = theme::active_file(cx);
-                    if let Ok(json) = serde_json::to_string_pretty(&active) {
-                        if std::fs::write(&path, json).is_ok() {
-                            this.settings_saved_note =
-                                format!("Exported active theme to {}", path.display());
-                        }
+                    if let Ok(json) = serde_json::to_string_pretty(&active)
+                        && std::fs::write(&path, json).is_ok()
+                    {
+                        this.settings_saved_note =
+                            format!("Exported active theme to {}", path.display());
                     }
                     cx.notify();
                 }

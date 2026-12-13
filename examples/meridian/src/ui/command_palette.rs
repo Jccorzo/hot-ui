@@ -37,7 +37,7 @@ pub fn fuzzy_rank_beacons(query: &str, labels: &[String]) -> Vec<(usize, u32)> {
                 .map(|score| (i, score))
         })
         .collect();
-    scored.sort_by(|a, b| b.1.cmp(&a.1));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
     scored
 }
 
