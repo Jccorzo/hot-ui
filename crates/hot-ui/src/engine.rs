@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-mod items;
+use crate::items;
 
 use crate::backend::{Ctx, RtVal, UiBackend};
 use crate::compiler::{sandbox_item_violations, sandbox_violations, CompileConfig, CompileDiag};
@@ -144,7 +144,7 @@ impl HotEngine {
                 }
                 let mut builder = crate::scope::ScopeBuilder::default();
                 for (shift, parsed) in &items {
-                    builder.extend(parsed.lowered(&path, *shift));
+                    builder.extend(parsed.lowered(&path, *shift, items::LowerMode::Module).0);
                 }
                 builder.build(&path)
             }

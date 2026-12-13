@@ -1,6 +1,7 @@
-//! Headless micro-benchmark measuring real `hot-ui` source reloads, live `hot-theme.json`
-//! reloads, and full `1440 x 900` `MeridianApp` frame render latency (`compiled` vs `hot-ui`
-//! interpreted across all 5 views). Prints structured JSON to stdout.
+//! Headless micro-benchmark measuring real `hot-ui` source reloads (the first reload of each
+//! view file, and reloads after a one-line edit), live `hot-theme.json` reloads, and full
+//! `1440 x 900` `MeridianApp` frame render latency (`compiled` vs every view interpreted).
+//! Prints structured JSON to stdout.
 //!
 //! Run with:
 //! `cargo +stable run --example bench_hot_ui --features capture,hot-ui`
@@ -22,6 +23,9 @@ const FRAME_ITERS: usize = 60;
 struct FileReloadBench {
     file: String,
     lines: usize,
+    /// The first reload of the file (nothing cached).
+    cold_ms: f64,
+    /// Reloads alternating between the file and a copy with one line edited.
     min_ms: f64,
     median_ms: f64,
     max_ms: f64,
@@ -34,7 +38,9 @@ struct BenchReport {
     frame_iterations: usize,
     file_reloads: Vec<FileReloadBench>,
     inspector_reload_median_ms: f64,
+    inspector_reload_cold_ms: f64,
     all_views_median_ms: f64,
+    all_views_cold_median_ms: f64,
     theme_json_reload_min_ms: f64,
     theme_json_reload_median_ms: f64,
     theme_json_reload_max_ms: f64,
@@ -54,6 +60,17 @@ fn median(samples: &mut [f64]) -> f64 {
     } else {
         (samples[n / 2 - 1] + samples[n / 2]) * 0.5
     }
+}
+
+/// `source` with a comment appended to the line after its first `#[hot_ui` attribute.
+fn one_line_edit(source: &str) -> String {
+    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("#[hot_ui"))
+        .map_or(0, |i| i + 1);
+    lines[at].push_str(" // edited");
+    lines.join("\n") + "\n"
 }
 
 fn main() {
@@ -81,22 +98,24 @@ fn main() {
         "src/ui/launch_control.rs",
     ];
 
-    // 1. Measure real `hot-ui` syn parse + IR lower latency on every declarative view file
+    // 1. Reload latency of every view file: the first reload (parse + lower of every item), then
+    //    reloads alternating with a copy whose first `#[hot_ui]` signature line has a comment
+    //    appended (a one-line edit: only that item is parsed and lowered again).
     let mut file_reloads = Vec::new();
     for rel in view_files {
-        let full = manifest.join(rel);
-        let lines = std::fs::read_to_string(&full)
-            .map(|s| s.lines().count())
-            .unwrap_or(0);
-        // Warmup
-        hot_ui::HotRegistry::global()
-            .reload_file(&full)
-            .expect("warmup reload must succeed");
+        let full = std::fs::canonicalize(manifest.join(rel)).expect("view file exists");
+        let source = std::fs::read_to_string(&full).expect("view file reads");
+        let lines = source.lines().count();
+        let edited = one_line_edit(&source);
+        let t0 = Instant::now();
+        hot_ui::HotRegistry::reload_source_for_test(&full, &source)
+            .expect("first reload must succeed");
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut times = Vec::with_capacity(RELOAD_ITERS);
-        for _ in 0..RELOAD_ITERS {
+        for i in 0..RELOAD_ITERS {
+            let text = if i % 2 == 0 { &edited } else { &source };
             let t0 = Instant::now();
-            hot_ui::HotRegistry::global()
-                .reload_file(&full)
+            hot_ui::HotRegistry::reload_source_for_test(&full, text)
                 .expect("view file reloads cleanly");
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -104,6 +123,7 @@ fn main() {
         file_reloads.push(FileReloadBench {
             file: rel.to_string(),
             lines,
+            cold_ms,
             min_ms: times[0],
             median_ms: med,
             max_ms: *times.last().unwrap(),
@@ -111,8 +131,11 @@ fn main() {
     }
 
     let inspector_reload_median_ms = file_reloads[0].median_ms;
+    let inspector_reload_cold_ms = file_reloads[0].cold_ms;
     let mut all_medians: Vec<f64> = file_reloads.iter().map(|r| r.median_ms).collect();
     let all_views_median_ms = median(&mut all_medians);
+    let mut all_cold: Vec<f64> = file_reloads.iter().map(|r| r.cold_ms).collect();
+    let all_views_cold_median_ms = median(&mut all_cold);
 
     // 2. Mount full 1440x900 MeridianApp in headless GPUI
     hot_ui::HotRegistry::global().reset_for_test();
@@ -251,7 +274,9 @@ fn main() {
         frame_iterations: FRAME_ITERS,
         file_reloads,
         inspector_reload_median_ms,
+        inspector_reload_cold_ms,
         all_views_median_ms,
+        all_views_cold_median_ms,
         theme_json_reload_min_ms: theme_min,
         theme_json_reload_median_ms: theme_med,
         theme_json_reload_max_ms: theme_max,

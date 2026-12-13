@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use crate::diag::HotDiagnostic;
 use crate::scope::ScopeBuilder;
 
 /// One top-level item of a source text.
@@ -249,22 +250,37 @@ fn skip_char(b: &[u8], i: usize) -> Option<usize> {
     (b.get(j) == Some(&b'\'') && b.get(i + 1) != Some(&b'\'')).then_some(j + 1)
 }
 
-/// One parsed item, and what lowering it gave at the line it was last at.
+/// How an item is lowered: for an embedded engine's module, or for a watched file (whose
+/// helpers are collected only when the file has a `#[hot_ui]` function).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LowerMode {
+    Module,
+    File { collect_helpers: bool },
+}
+
+/// One parsed item, and what lowering it gave the last time, at which line and in which mode.
 pub(crate) struct ParsedItem {
     pub(crate) item: syn::Item,
-    lowered: RefCell<Option<(u32, ScopeBuilder)>>,
+    #[allow(clippy::type_complexity)]
+    lowered: RefCell<Option<((u32, LowerMode), ScopeBuilder, Vec<HotDiagnostic>)>>,
 }
 
 impl ParsedItem {
-    /// The item lowered with `shift` lines before it; reused while the item stays on its line.
-    pub(crate) fn lowered(&self, path: &Path, shift: u32) -> ScopeBuilder {
+    /// The item lowered with `shift` lines before it, and the errors of its `#[hot_ui]`
+    /// functions; reused while the item stays on its line.
+    pub(crate) fn lowered(
+        &self,
+        path: &Path,
+        shift: u32,
+        mode: LowerMode,
+    ) -> (ScopeBuilder, Vec<HotDiagnostic>) {
         let mut slot = self.lowered.borrow_mut();
         match &*slot {
-            Some((at, b)) if *at == shift => b.clone(),
+            Some((key, b, e)) if *key == (shift, mode) => (b.clone(), e.clone()),
             _ => {
-                let b = crate::lower::lower_module_item(path, shift, &self.item);
-                *slot = Some((shift, b.clone()));
-                b
+                let (b, e) = crate::lower::lower_item(path, shift, &self.item, mode);
+                *slot = Some(((shift, mode), b.clone(), e.clone()));
+                (b, e)
             }
         }
     }

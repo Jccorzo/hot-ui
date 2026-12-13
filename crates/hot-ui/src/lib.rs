@@ -35,6 +35,8 @@ pub mod intern;
 #[cfg(feature = "vm")]
 pub mod ir;
 #[cfg(feature = "vm")]
+mod items;
+#[cfg(feature = "vm")]
 pub mod limits;
 #[cfg(feature = "vm")]
 pub mod lower;

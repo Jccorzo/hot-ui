@@ -516,3 +516,26 @@ fn a_reload_swaps_the_file_scope_as_a_whole() {
     assert_eq!(render(), "div(five-broken|five)");
     assert_clean();
 }
+
+#[test]
+fn a_reload_that_moves_unchanged_items_reports_their_new_lines() {
+    let _g = fresh();
+    let body = r#"
+fn crash(items: &[String]) -> String {
+    items[9].clone()
+}
+
+#[hot_ui::hot_ui]
+fn view(props: &ViewProps, window: &mut FakeWindow, cx: &mut FakeCx) -> FakeElement {
+    div().child(crash(&props.items)).into_any_element()
+}
+"#;
+    for prefix in ["", "// a comment\n\n\n", "const GAP: i64 = 2;\n"] {
+        let src = format!("{prefix}{body}");
+        reload(&src).expect("reloads");
+        render();
+        let diag = hot_ui::latest_diagnostic().expect("runtime diagnostic");
+        assert_eq!(diag.line, line_of(&src, "items[9]"), "{prefix:?}: {diag}");
+        reset_registry();
+    }
+}

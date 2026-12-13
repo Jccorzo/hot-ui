@@ -60,10 +60,39 @@ pub fn lower_file_scope(
     Ok((builder.build(path), errors))
 }
 
+std::thread_local! {
+    /// The parsed items of each watched file, by path, kept between reloads on this thread.
+    static FILE_ITEMS: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, crate::items::ItemCache>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn collect_file(
     path: &Path,
     source: &str,
 ) -> Result<(ScopeBuilder, Vec<HotDiagnostic>), HotDiagnostic> {
+    // Items whose text did not change since the last reload of this file are not parsed or
+    // lowered again; a source the item scanner cannot cut is parsed whole.
+    let cached = FILE_ITEMS.with(|files| {
+        let mut files = files.borrow_mut();
+        let cache = files.entry(path.to_path_buf()).or_default();
+        let items = cache.parse(source);
+        if items.is_none() {
+            cache.clear();
+        }
+        items
+    });
+    if let Some(items) = cached {
+        let collect_helpers = items_have_hot_fn(items.iter().map(|(_, p)| &p.item));
+        let mode = crate::items::LowerMode::File { collect_helpers };
+        let mut builder = ScopeBuilder::default();
+        let mut errors = Vec::new();
+        for (shift, parsed) in &items {
+            let (b, e) = parsed.lowered(path, *shift, mode);
+            builder.extend(b);
+            errors.extend(e);
+        }
+        return Ok((builder, errors));
+    }
     let file = syn::parse_file(source).map_err(|e| {
         let start = e.span().start();
         HotDiagnostic {
@@ -101,13 +130,13 @@ fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
-fn items_have_hot_fn(items: &[syn::Item]) -> bool {
-    items.iter().any(|item| match item {
+fn items_have_hot_fn<'a>(items: impl IntoIterator<Item = &'a syn::Item>) -> bool {
+    items.into_iter().any(|item| match item {
         syn::Item::Fn(f) => has_hot_attr(&f.attrs),
         syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => m
             .content
             .as_ref()
-            .is_some_and(|(_, inner)| items_have_hot_fn(inner)),
+            .is_some_and(|(_, inner)| items_have_hot_fn(inner.iter())),
         _ => false,
     })
 }
@@ -133,22 +162,31 @@ pub(crate) fn lower_module_scope(path: &Path, file: &syn::File) -> FileScope {
     builder.build(path)
 }
 
-/// [`lower_module_scope`] for one item parsed on its own, with `shift` lines before it in the
-/// file; [`ScopeBuilder::extend`] joins the items in order.
-pub(crate) fn lower_module_item(path: &Path, shift: u32, item: &syn::Item) -> ScopeBuilder {
+/// Lowers one item parsed on its own, with `shift` lines before it in the file;
+/// [`ScopeBuilder::extend`] joins the items in order.
+pub(crate) fn lower_item(
+    path: &Path,
+    shift: u32,
+    item: &syn::Item,
+    mode: crate::items::LowerMode,
+) -> (ScopeBuilder, Vec<HotDiagnostic>) {
+    let (collect_helpers, engine) = match mode {
+        crate::items::LowerMode::Module => (true, true),
+        crate::items::LowerMode::File { collect_helpers } => (collect_helpers, false),
+    };
     let mut builder = ScopeBuilder::default();
     let mut errors = Vec::new();
     with_line_shift(shift, || {
         collect_items_mode(
             path,
             std::slice::from_ref(item),
-            true,
-            true,
+            collect_helpers,
+            engine,
             &mut builder,
             &mut errors,
         )
     });
-    builder
+    (builder, errors)
 }
 
 fn collect_items(
