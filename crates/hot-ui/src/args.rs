@@ -138,12 +138,35 @@ impl<'a, B: UiBackend> Args<'a, B> {
 
     /// Takes argument `i` when it is an element under construction (it is left moved).
     pub fn take_node(&mut self, i: usize) -> Option<B::Node> {
-        if !self.is_node(i) {
-            return None;
-        }
-        match self.take(i)? {
-            RtVal::Node(n) => Some(n),
-            _ => None,
+        match &mut self.repr {
+            // Straight out of its box: an element is large, and every intermediate value
+            // would copy it.
+            Repr::Slots(s) => {
+                let slot = s.get_mut(i)?;
+                let boxed = match slot {
+                    Slot::Node(_) => true,
+                    Slot::Other(b) if matches!(**b, RtVal::Node(_)) => false,
+                    _ => return None,
+                };
+                match (boxed, std::mem::replace(slot, Slot::Moved)) {
+                    (true, Slot::Node(n)) => Some(*n),
+                    (false, Slot::Other(b)) => match *b {
+                        RtVal::Node(n) => Some(n),
+                        _ => unreachable!("checked above"),
+                    },
+                    _ => unreachable!("checked above"),
+                }
+            }
+            Repr::Vals(v) => {
+                let val = v.get_mut(i)?;
+                if !matches!(val, RtVal::Node(_)) {
+                    return None;
+                }
+                match std::mem::replace(val, RtVal::Moved) {
+                    RtVal::Node(n) => Some(n),
+                    _ => unreachable!("checked above"),
+                }
+            }
         }
     }
 
