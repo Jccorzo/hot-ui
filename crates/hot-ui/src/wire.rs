@@ -97,25 +97,25 @@ impl WireLimits {
     };
 
     /// These limits with `max_bytes` set.
-    pub fn with_max_bytes(mut self, n: usize) -> Self {
+    pub const fn with_max_bytes(mut self, n: usize) -> Self {
         self.max_bytes = n;
         self
     }
 
     /// These limits with `max_depth` set.
-    pub fn with_max_depth(mut self, n: u32) -> Self {
+    pub const fn with_max_depth(mut self, n: u32) -> Self {
         self.max_depth = n;
         self
     }
 
     /// These limits with `max_collection_len` set.
-    pub fn with_max_collection_len(mut self, n: usize) -> Self {
+    pub const fn with_max_collection_len(mut self, n: usize) -> Self {
         self.max_collection_len = n;
         self
     }
 
     /// These limits with `max_values` set.
-    pub fn with_max_values(mut self, n: usize) -> Self {
+    pub const fn with_max_values(mut self, n: usize) -> Self {
         self.max_values = n;
         self
     }
