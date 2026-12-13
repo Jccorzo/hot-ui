@@ -53,11 +53,11 @@ ops! {
     Pop,
     /// Keep the top value and drop the `bx` values under it.
     Squash,
-    /// Jump to `bx`.
+    /// Jump to the target (`bx`, with `a >> 1` as bits 16..23; see [`jump_target`]).
     Jump,
-    /// Pop a condition; jump to `bx` when false. `a` = 1: a non-bool counts as false.
+    /// Pop a condition; jump to the target when false. `a & 1`: a non-bool counts as false.
     JumpIfFalse,
-    /// `&&` (`a` = 0) / `||` (`a` = 1): when the top bool decides, jump to `bx` keeping it,
+    /// `&&` (`a & 1` = 0) / `||` (`a & 1` = 1): when the top bool decides, jump to the target keeping it,
     /// otherwise pop it.
     ShortCircuit,
     /// The top value must be a bool (right side of `&&` (`a` = 0) / `||` (`a` = 1)).
@@ -82,7 +82,7 @@ ops! {
     CallMethod,
     /// Read field descriptor `bx` (with its inline cache) of the top value.
     GetField,
-    /// Index: pops index, then base.
+    /// Index: pops the base, then the index (the index is evaluated first).
     GetIndex,
     /// Slice with range flags `a` (1 start, 2 end, 4 inclusive).
     Slice,
@@ -113,7 +113,7 @@ ops! {
     /// Begin a `for` loop over the popped list (`a` = 0) or the popped integer range
     /// (`a` = 1 exclusive, 2 inclusive).
     IterStart,
-    /// Push the next item of the innermost loop and count an operation, or jump to `bx`.
+    /// Push the next item of the innermost loop and count an operation, or jump to the target.
     IterNext,
     /// End the innermost `for` loop.
     IterEnd,
