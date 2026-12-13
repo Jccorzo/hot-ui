@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4 (2026-12-13)
+
+### Added
+
+- `HotEngine::set_outside_filter` and `OutsideItem`: the embedder decides which items outside the engine guest code reaches. Until now only the methods of `window` and `cx` could be limited (`set_context_filter`); everything else the backend and its host table answer was reachable by any guest module, and an embedder could not wrap the backend to stop it. The filter is asked about each function (`Function { path, host_table }`: host functions, async functions and widget constructors, and the backend's own, such as `div`, `px`, `Duration::from_secs`), value (`Value`: host constants, `Role::Button`, `FontWeight::BOLD`, in expressions, patterns and `format!` names), element method (`ElementMethod`: applied in place, by value, or folded into a style batch), host method (`HostMethod`), backend value method (`ValueMethod`), opaque field (`Field`) and operator on a host value (`BinOp`). A host table item is named by the path it was registered at, whatever spelling the guest wrote. A refused item is absent: guest code gets the diagnostic of an item that does not exist, at the same place, "did you mean" hints and near misses offer only allowed items, ambiguities count only allowed items, and the backend is never asked for it. Names a module of the engine declares are resolved first and never asked about. The filter applies from the next call on to views, event handlers and other closures handed to the backend, and spawned tasks, including those made before it was set. Without a filter nothing changes.
+- `UiBackend::node_type_name` (default `None`): the element type a backend's "unknown method" messages name, so a refused element method reads as a missing one ("unknown method `.hover()` on Stateful<Div>"). The GPUI bridges implement it, and the `HotCustomNode` trait `bind_gpui!` generates has `type_name` (default `None`) for custom nodes; `bind_gpui_kit!`'s nodes give theirs.
+
 ## 0.2.3 (2026-12-13)
 
 ### Fixed
