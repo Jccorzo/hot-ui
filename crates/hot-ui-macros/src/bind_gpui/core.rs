@@ -5,6 +5,21 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::Path;
 
+/// `install_hot_ui_backend`'s body: registers the runner of `#[hot_ui]` dispatch with the `dev`
+/// feature, nothing without it (no registry exists then).
+fn register_runner() -> TokenStream2 {
+    if cfg!(feature = "dev") {
+        quote! {
+            static ONCE: ::std::sync::Once = ::std::sync::Once::new();
+            ONCE.call_once(|| {
+                hot_ui::register_backend_runner(GpuiBackend::current);
+            });
+        }
+    } else {
+        quote! {}
+    }
+}
+
 /// `start_hot_ui_watcher` (only with the `dev` feature).
 pub(super) fn watcher(gpui: &Path) -> TokenStream2 {
     #[cfg(feature = "dev")]
@@ -38,7 +53,10 @@ pub(super) fn watcher(gpui: &Path) -> TokenStream2 {
     };
 
     #[cfg(not(feature = "dev"))]
-    let watcher_fn = quote! {};
+    let watcher_fn = {
+        let _ = gpui;
+        quote! {}
+    };
     watcher_fn
 }
 
@@ -291,6 +309,7 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
 
 /// `GpuiBackend`, its thread-local instance and `install_hot_ui_backend`.
 pub(super) fn backend_struct() -> TokenStream2 {
+    let register_runner = register_runner();
     quote! {
         /// Consumer-local GPUI [`hot_ui::UiBackend`] bound to `#gpui`.
         #[derive(Clone)]
@@ -348,10 +367,7 @@ pub(super) fn backend_struct() -> TokenStream2 {
         /// headless tests without starting an OS watcher thread).
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn install_hot_ui_backend() {
-            static ONCE: ::std::sync::Once = ::std::sync::Once::new();
-            ONCE.call_once(|| {
-                hot_ui::register_backend_runner(GpuiBackend::current);
-            });
+            #register_runner
         }
     }
 }
@@ -1318,7 +1334,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1354,7 +1370,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1390,7 +1406,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1426,7 +1442,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1459,7 +1475,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1498,7 +1514,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1599,7 +1615,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -1668,7 +1684,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 hot_ui::RtVal::Cx,
                             ],
                         };
-                        let _ = hot_ui::dispatch::invoke_event_closure(
+                        let _ = hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -2229,7 +2245,7 @@ pub(super) fn arg_and_callback_helpers(gpui: &Path) -> TokenStream2 {
                 2 => vec![hot_ui::RtVal::Data(payload), hot_ui::RtVal::Cx],
                 _ => vec![hot_ui::RtVal::Data(payload), hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
             };
-            hot_ui::dispatch::invoke_event_closure(
+            hot_ui::invoke_event_closure(
                 backend,
                 closure,
                 call_args,
@@ -2256,7 +2272,7 @@ pub(super) fn arg_and_callback_helpers(gpui: &Path) -> TokenStream2 {
                     hot_ui::RtVal::Cx,
                 ],
             };
-            hot_ui::dispatch::invoke_event_closure(
+            hot_ui::invoke_event_closure(
                 backend,
                 closure,
                 call_args,

@@ -59,7 +59,9 @@ pub use value::{
 };
 
 #[cfg(feature = "vm")]
-pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin};
+pub use backend::{
+    invoke_event_closure, Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin,
+};
 #[cfg(feature = "vm")]
 pub use compiler::{CompileConfig, CompileDiag};
 #[cfg(feature = "vm")]

@@ -457,13 +457,4 @@ fn eval_entry<B: UiBackend>(
         })
 }
 
-/// Invokes a captured event handler closure (e.g. `.on_click`) from a backend listener.
-pub fn invoke_event_closure<B: UiBackend>(
-    backend: &B,
-    closure: &crate::backend::HotClosure<B>,
-    args: Vec<RtVal<B>>,
-    window: Option<&mut B::Window>,
-    cx: &mut B::Cx,
-) -> Result<RtVal<B>, String> {
-    crate::rt::call_closure_any(backend, closure, args, window, cx)
-}
+pub use crate::backend::invoke_event_closure;

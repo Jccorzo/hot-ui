@@ -16,7 +16,12 @@ proc-macro = true
 
 [features]
 default = []
-dev = []
+# `bind_gpui!`, `bind_gpui_kit!` and `#[derive(HotWidget)]`: a GPUI backend for the embedded
+# engine. `#[hot_ui]` stays a pass-through.
+vm = []
+# On top of `vm`: `#[hot_ui]` dispatches through the registry, and the bridge emits the watcher
+# glue (`start_hot_ui_watcher` and the refresh loop).
+dev = ["vm"]
 
 [dependencies]
 proc-macro2 = "1.0.107"

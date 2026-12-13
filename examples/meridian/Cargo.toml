@@ -11,7 +11,10 @@ publish = false
 
 [features]
 default = []
-hot-ui = ["hot-ui/dev"]
+# The GPUI bridge and the embedded engine only: no watcher, no registry, `#[hot_ui]` compiled.
+hot-ui-vm = ["hot-ui/vm"]
+# The development loop: watched files reload into the running app.
+hot-ui = ["hot-ui-vm", "hot-ui/dev"]
 capture = ["gpui-kit/test-support"]
 
 [dependencies]
@@ -48,6 +51,10 @@ required-features = ["capture"]
 [[test]]
 name = "control_deck"
 required-features = ["capture"]
+
+[[test]]
+name = "embedded_engine"
+required-features = ["capture", "hot-ui-vm"]
 
 [profile.dev]
 opt-level = 1

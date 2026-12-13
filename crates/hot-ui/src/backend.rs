@@ -194,6 +194,20 @@ impl<B: UiBackend> HotClosure<B> {
     }
 }
 
+/// Invokes a captured event handler closure (e.g. `.on_click`) from a backend listener, as one
+/// callback run on the version of the module the closure was created in. A failure is recorded
+/// (in the registry for a watched file, in [`crate::HotEngine::take_callback_errors`] for an
+/// engine module) and returned as one line.
+pub fn invoke_event_closure<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, String> {
+    crate::rt::call_closure_any(backend, closure, args, window, cx)
+}
+
 /// A value during an interpreted run: plain data, or something only the backend can hold
 /// (an element under construction, a finished element, a state handle), or a closure.
 pub enum RtVal<B: UiBackend> {

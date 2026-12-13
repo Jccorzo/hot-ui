@@ -392,7 +392,7 @@ fn helpers(kit: &Path) -> TokenStream2 {
                             1 => vec![hot_ui::RtVal::Cx],
                             _ => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
                         };
-                        match hot_ui::dispatch::invoke_event_closure(
+                        match hot_ui::invoke_event_closure(
                             &backend,
                             &cl,
                             call_args,
@@ -506,7 +506,7 @@ fn element_dispatch(kit: &Path) -> TokenStream2 {
                         .into_iter()
                         .take(cl.arity())
                         .collect();
-                let out = hot_ui::dispatch::invoke_event_closure(
+                let out = hot_ui::invoke_event_closure(
                     &backend,
                     &cl,
                     call_args,

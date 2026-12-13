@@ -15,7 +15,7 @@ categories = ["gui", "development-tools"]
 default = []
 # The embeddable compiler and bytecode VM (`HotEngine`), the backend traits and the run limits.
 # Pure computation: no files, threads or clocks, so it builds for `wasm32-unknown-unknown`.
-vm = ["dep:syn", "dep:proc-macro2", "dep:quote", "dep:rustc-hash"]
+vm = ["dep:syn", "dep:proc-macro2", "dep:quote", "dep:rustc-hash", "hot-ui-macros/vm"]
 # The development loop on top of `vm`: the file watcher and the `#[hot_ui]` registry dispatch,
 # which runs watched files on the VM. Without it every #[hot_ui] function is the plain compiled
 # function.

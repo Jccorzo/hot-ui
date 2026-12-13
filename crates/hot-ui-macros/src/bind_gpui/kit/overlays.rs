@@ -69,7 +69,7 @@ fn window_builder(
                         .into_iter()
                         .take(cl.arity())
                         .collect();
-                let out = hot_ui::dispatch::invoke_event_closure(
+                let out = hot_ui::invoke_event_closure(
                     &backend,
                     &cl,
                     call_args,
@@ -165,7 +165,7 @@ pub(super) fn part(kit: &Path) -> KitPart {
                 .into_iter()
                 .take(cl.arity())
                 .collect();
-                match hot_ui::dispatch::invoke_event_closure(
+                match hot_ui::invoke_event_closure(
                     &backend,
                     &cl,
                     call_args,
