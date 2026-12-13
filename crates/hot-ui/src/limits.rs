@@ -63,6 +63,7 @@ pub enum FuelKind {
 /// A limit that stopped an interpreted run. Each carries the source position where it tripped;
 /// [`HotEvalError::to_diagnostic`] turns it into the [`HotDiagnostic`] the registry records.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HotEvalError {
     /// The run used up its operation budget.
     FuelExhausted {
