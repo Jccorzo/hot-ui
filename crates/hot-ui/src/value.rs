@@ -276,10 +276,9 @@ impl HotVal {
         self.as_i128().and_then(|v| u64::try_from(v).ok())
     }
 
-    /// The value when this is an integer (an `Int`, or an unsigned integer above `i64::MAX`):
-    /// a `Float` is not one.
     /// Whether `self` is `other` itself (the same shared list, struct, string or tuple), or an
     /// equal plain value: cheap, and `false` only means "may differ".
+    #[cfg(feature = "vm")]
     pub(crate) fn same_as(&self, other: &HotVal) -> bool {
         match (self, other) {
             (HotVal::List(a), HotVal::List(b)) => Rc::ptr_eq(a, b),
