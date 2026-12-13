@@ -1072,6 +1072,9 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             if let Some(v) = self.env.read_var(name) {
                 return Ok(v);
             }
+            if matches!(self.env.lookup_ref(name), Some(RtVal::Moved)) {
+                return self.err(span, format!("use of moved value `{name}`"));
+            }
             if name == "None" {
                 return Ok(RtVal::Data(HotVal::none()));
             }
@@ -1912,6 +1915,21 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             if let Some(var) = unwrap_deref_var(recv_expr) {
                 if let Some(v) = self.eval_mut_method(var, method, arg_exprs, span)? {
                     return Ok(v);
+                }
+            }
+        }
+
+        // `len` and `is_empty` borrow: on a variable holding a list of elements they read the
+        // length without moving the list out of the variable.
+        if arg_exprs.is_empty() && matches!(method, "len" | "is_empty") {
+            if let Some(var) = unwrap_deref_var(recv_expr) {
+                if let Some(RtVal::List(items)) = self.env.lookup_ref(var) {
+                    let n = items.len();
+                    return Ok(RtVal::Data(if method == "len" {
+                        HotVal::Int(n as i64)
+                    } else {
+                        HotVal::Bool(n == 0)
+                    }));
                 }
             }
         }

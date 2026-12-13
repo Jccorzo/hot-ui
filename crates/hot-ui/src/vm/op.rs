@@ -162,7 +162,22 @@ pub fn bx_of(w: u32) -> u32 {
     w >> 16
 }
 
-/// Disassembles `code` one instruction per line: `pc  line:col  OP  a  bx`, with the extension
+/// Whether `op` jumps: its target is `bx`, plus `a >> 1` as bits 16..23 (or an `Ext` word), and
+/// its flag is `a & 1`.
+pub fn is_jump(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Jump | Op::JumpIfFalse | Op::ShortCircuit | Op::IterNext
+    )
+}
+
+/// The target of jump word `w` (`ext` holds the bits of a preceding `Ext` word).
+#[inline]
+pub fn jump_target(w: u32, ext: u32) -> usize {
+    (bx_of(w) | ext | (u32::from(a_of(w) >> 1) << 16)) as usize
+}
+
+/// Disassembles `code` one instruction per line: `pc  line:col  OP  a  bx` (`a  -> target` for jumps), with the extension
 /// words folded into the operand they widen.
 pub fn disassemble(code: &[u32], line_at: &dyn Fn(usize) -> (u32, u32)) -> String {
     let mut out = String::new();
@@ -177,6 +192,19 @@ pub fn disassemble(code: &[u32], line_at: &dyn Fn(usize) -> (u32, u32)) -> Strin
             Some(op) => {
                 let (line, col) = line_at(pc);
                 let bx = bx_of(w) | ext;
+                if is_jump(op) {
+                    let _ = writeln!(
+                        out,
+                        "{pc:04} {:>4}:{:<3} {:<12} a={:<3} -> {:04}",
+                        line,
+                        col,
+                        op.name(),
+                        a_of(w) & 1,
+                        jump_target(w, ext)
+                    );
+                    ext = 0;
+                    continue;
+                }
                 ext = 0;
                 let _ = writeln!(
                     out,

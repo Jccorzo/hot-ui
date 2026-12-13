@@ -100,7 +100,9 @@ pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "try_take_indexed",
 ];
 
-/// How evaluation leaves an expression early.
+/// How evaluation leaves an expression early. (The VM only raises errors through it; the other
+/// variants are the tree-walker's.)
+#[cfg_attr(not(feature = "dev"), allow(dead_code))]
 pub(crate) enum Flow<B: UiBackend> {
     Err(HotDiagnostic),
     Return(RtVal<B>),
@@ -1340,7 +1342,12 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 return Ok(RtVal::Data(HotVal::str(s.repeat(n as usize))));
             }
             "split" => {
-                let pat = args.first().and_then(RtVal::as_str).unwrap_or(" ");
+                let pat_owned = match args.first().and_then(RtVal::as_hot) {
+                    Some(HotVal::Str(p)) => p.to_string(),
+                    Some(HotVal::Char(c)) => c.to_string(),
+                    _ => " ".to_string(),
+                };
+                let pat = pat_owned.as_str();
                 let count = if pat.is_empty() {
                     s.chars().count() + 2
                 } else {
@@ -1753,6 +1760,34 @@ pub(crate) fn into_rt_opt<B: UiBackend>(v: RtVal<B>) -> Option<Option<RtVal<B>>>
     }
 }
 
+/// `op` on two integers, the fast path of [`apply_binop`]: comparisons and checked arithmetic.
+/// `None` for the operators left to the general path.
+#[inline]
+pub(crate) fn int_binop(op: BinOp, a: i64, b: i64) -> Option<Result<HotVal, &'static str>> {
+    let checked = |v: Option<i64>, msg: &'static str| Some(v.map(HotVal::Int).ok_or(msg));
+    Some(Ok(match op {
+        BinOp::Eq => HotVal::Bool(a == b),
+        BinOp::Ne => HotVal::Bool(a != b),
+        BinOp::Lt => HotVal::Bool(a < b),
+        BinOp::Le => HotVal::Bool(a <= b),
+        BinOp::Gt => HotVal::Bool(a > b),
+        BinOp::Ge => HotVal::Bool(a >= b),
+        BinOp::Add => return checked(a.checked_add(b), "attempt to add with overflow"),
+        BinOp::Sub => return checked(a.checked_sub(b), "attempt to subtract with overflow"),
+        BinOp::Mul => return checked(a.checked_mul(b), "attempt to multiply with overflow"),
+        BinOp::Div if b == 0 => return Some(Err("division by zero")),
+        BinOp::Div => return checked(a.checked_div(b), "attempt to divide with overflow"),
+        BinOp::Rem if b == 0 => return Some(Err("remainder by zero")),
+        BinOp::Rem => {
+            return checked(
+                a.checked_rem(b),
+                "attempt to calculate the remainder with overflow",
+            )
+        }
+        _ => return None,
+    }))
+}
+
 pub(crate) fn apply_binop<B: UiBackend>(
     backend: &B,
     op: BinOp,
@@ -1766,6 +1801,11 @@ pub(crate) fn apply_binop<B: UiBackend>(
             rhs.kind_name()
         ));
     };
+    if let (HotVal::Int(a), HotVal::Int(b)) = (l, r) {
+        if let Some(res) = int_binop(op, *a, *b) {
+            return res.map(RtVal::Data).map_err(String::from);
+        }
+    }
     if matches!(l, HotVal::Opaque(_)) || matches!(r, HotVal::Opaque(_)) {
         if let Some(val) = backend.binop(op, l, r)? {
             return Ok(RtVal::Data(val));
@@ -1910,13 +1950,37 @@ pub(crate) fn cast_val<B: UiBackend>(v: RtVal<B>, ty: &str) -> Result<RtVal<B>, 
             .map(|f| RtVal::Data(HotVal::Float(f)))
             .ok_or_else(|| format!("cannot cast {} to `{ty}`", h.type_name())),
         "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
-            match h {
-                HotVal::Int(i) => Ok(RtVal::Data(HotVal::Int(*i))),
-                HotVal::Float(f) => Ok(RtVal::Data(HotVal::Int(*f as i64))),
-                HotVal::Bool(b) => Ok(RtVal::Data(HotVal::Int(i64::from(*b)))),
-                HotVal::Char(c) => Ok(RtVal::Data(HotVal::Int(*c as i64))),
-                _ => Err(format!("cannot cast {} to `{ty}`", h.type_name())),
-            }
+            let i = match h {
+                HotVal::Int(i) => *i,
+                HotVal::Float(f) => {
+                    // Float to integer saturates at the target's bounds, as in Rust.
+                    let f = *f;
+                    return Ok(RtVal::Data(HotVal::Int(match ty {
+                        "i8" => f as i8 as i64,
+                        "i16" => f as i16 as i64,
+                        "i32" => f as i32 as i64,
+                        "u8" => f as u8 as i64,
+                        "u16" => f as u16 as i64,
+                        "u32" => f as u32 as i64,
+                        "u64" | "usize" => (f as u64).min(i64::MAX as u64) as i64,
+                        _ => f as i64,
+                    })));
+                }
+                HotVal::Bool(b) => i64::from(*b),
+                HotVal::Char(c) => *c as i64,
+                _ => return Err(format!("cannot cast {} to `{ty}`", h.type_name())),
+            };
+            // Integer to integer truncates to the target width, as in Rust. Values are 64-bit,
+            // so a `u64` above `i64::MAX` cannot be represented and keeps its bits.
+            Ok(RtVal::Data(HotVal::Int(match ty {
+                "i8" => i as i8 as i64,
+                "i16" => i as i16 as i64,
+                "i32" => i as i32 as i64,
+                "u8" => i as u8 as i64,
+                "u16" => i as u16 as i64,
+                "u32" => i as u32 as i64,
+                _ => i,
+            })))
         }
         _ => Ok(v),
     }

@@ -145,6 +145,14 @@ impl TypeHint {
 
     /// The value a field of this type takes under `#[derive(Default)]`, when it is known.
     pub fn default_value(&self, registry: &TypeRegistry, module: &str) -> Option<HotVal> {
+        self.default_in(registry, module, 0)
+    }
+
+    fn default_in(&self, registry: &TypeRegistry, module: &str, depth: u32) -> Option<HotVal> {
+        if depth > 32 {
+            return None;
+        }
+        let d = depth + 1;
         Some(match self {
             TypeHint::Unit => HotVal::Unit,
             TypeHint::Bool => HotVal::Bool(false),
@@ -156,20 +164,25 @@ impl TypeHint {
                 HotVal::list(Vec::new())
             }
             TypeHint::Option(_) => HotVal::none(),
-            TypeHint::Box(inner) => inner.default_value(registry, module)?,
+            TypeHint::Box(inner) => inner.default_in(registry, module, d)?,
             TypeHint::Tuple(items) => HotVal::tuple(
                 items
                     .iter()
-                    .map(|t| t.default_value(registry, module))
+                    .map(|t| t.default_in(registry, module, d))
                     .collect::<Option<Vec<_>>>()?,
             ),
             TypeHint::Array(item, n) => {
-                let v = item.default_value(registry, module)?;
+                let v = item.default_in(registry, module, d)?;
                 HotVal::list(vec![v; *n])
             }
             TypeHint::Named(segs) => {
-                let id = registry.lookup(module, segs.last()?)?;
-                registry.default_value(id)?
+                let name = segs.last()?;
+                match registry.lookup(module, name) {
+                    Some(id) => registry.default_value(id)?,
+                    None => registry
+                        .alias(module, name)?
+                        .default_in(registry, module, d)?,
+                }
             }
             TypeHint::Other(_) => return None,
         })
@@ -291,12 +304,31 @@ impl TypeDef {
 pub struct TypeRegistry {
     defs: Vec<Rc<TypeDef>>,
     current: FxHashMap<(Rc<str>, Rc<str>), TypeId>,
+    aliases: FxHashMap<(Rc<str>, Rc<str>), TypeHint>,
 }
 
 impl TypeRegistry {
     /// An empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Declares `type Name = ...;` of `module` (replacing an earlier alias of that name).
+    pub fn declare_alias(&mut self, module: &str, item: &syn::ItemType) {
+        self.aliases.insert(
+            (Rc::from(module), Rc::from(item.ident.to_string())),
+            TypeHint::from_syn(&item.ty),
+        );
+    }
+
+    /// Forgets every alias of `module` (before its aliases are declared again).
+    pub fn clear_aliases(&mut self, module: &str) {
+        self.aliases.retain(|(m, _), _| &**m != module);
+    }
+
+    /// What alias `name` of `module` stands for.
+    pub fn alias(&self, module: &str, name: &str) -> Option<&TypeHint> {
+        self.aliases.get(&(Rc::from(module), Rc::from(name)))
     }
 
     /// Declares (or redeclares) a struct or enum of `module` from its source item. An unchanged

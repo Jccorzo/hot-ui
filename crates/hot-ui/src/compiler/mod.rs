@@ -181,6 +181,44 @@ pub(crate) struct CallDesc {
     pub local: Option<u16>,
     /// For each argument, the caller's local it names (`&mut total`), for `&mut` write-back.
     pub arg_locals: Vec<Option<u16>>,
+    /// The path cannot name a builtin (`Some`, `String::from`, ..) or a core constructor
+    /// (`div`, `px`, ..), so a closure in a local or a function of the module is called with its
+    /// arguments left on the stack.
+    pub direct: bool,
+    /// The function of the module this call resolved to last time (the module's scope never
+    /// changes, so neither does the answer).
+    pub target: std::cell::RefCell<std::rc::Weak<Proto>>,
+}
+
+/// Whether a call path may name a builtin call or a core constructor, which take their
+/// arguments as a list.
+fn may_be_builtin(path: &[String]) -> bool {
+    let last = path.last().map(String::as_str).unwrap_or("");
+    matches!(last, "Some" | "Ok" | "Err" | "new" | "from" | "default")
+        || matches!(
+            path,
+            [one] if matches!(
+                one.as_str(),
+                "div" | "v_flex" | "h_flex" | "px" | "rems" | "relative" | "rgb" | "rgba"
+                    | "hsla" | "size" | "point"
+            )
+        )
+}
+
+impl CallDesc {
+    pub(crate) fn new(
+        path: Rc<[String]>,
+        local: Option<u16>,
+        arg_locals: Vec<Option<u16>>,
+    ) -> Self {
+        CallDesc {
+            direct: !may_be_builtin(&path),
+            path,
+            local,
+            arg_locals,
+            target: Default::default(),
+        }
+    }
 }
 
 /// A method call.

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- New `vm` feature: a bytecode compiler and VM, with `HotEngine` to embed it (modules from source text, declared structs, enums, aliases and `impl` blocks, cross-module calls, `CompileConfig::sandboxed`, versioned types with `TypeRegistry` and `migrate_value`, a disassembler). It has no file, thread or clock access and builds for `wasm32-unknown-unknown`. `dev` now includes `vm`; the default build is unchanged.
+- `HOT_UI_ENGINE=vm` runs `#[hot_ui]` functions on the VM instead of the tree-walking interpreter, with the same diagnostics, limits and fallback. The tree-walker stays the default.
+- `EvalLimits::max_heap_bytes` (default 64 MiB) bounds the bytes one VM run allocates; exceeding it is `HotEvalError::HeapLimitExceeded`.
+- Integer overflow in `+`, `-`, `*`, `/`, `%`, `<<`, `>>` and unary `-` is a diagnostic instead of wrapping, on both engines. Integer `as` casts truncate to the target width (`300 as u8` is 44), and float casts saturate.
+- `str::split` takes a `char` pattern.
+- Reading a variable whose value was moved (an element under construction used twice) is reported as "use of moved value" instead of an unknown variable.
+- `StructVal` has a private field (its shape); build one with `StructVal::new` or `HotVal::new_struct`. `HotDiagnostic`, `Span`, `BinOp`, `levenshtein` and `closest_match` move to the `diag` module and are re-exported where they were.
 - `bind_gpui_kit!` binds more `gpui-kit` widgets: `Switch`, `Radio`, `RadioGroup`, `Toggle`, `ToggleGroup`, `ButtonGroup`, `TabBar`, `Tab`, `Badge`, `Tag`, `Spinner`, `Skeleton`, `Kbd` (with `Keystroke::parse`), `Label`, `Separator`, `Progress`, `ProgressCircle`, `Avatar`, `Popover`, context menus (`PopupMenuItem`), `Dialog`, `AlertDialog`, `Notification`, and the window helpers `open_dialog`, `open_alert_dialog`, `push_notification`, `close_dialog`, `close_all_dialogs`, `has_active_dialog` and `clear_notifications`.
 - Every kit widget takes the methods of the traits it implements (`Styled`, `ParentElement`, `Sizable`, `Disableable`, `Selectable`, the variant traits), so `Button` and `Checkbox` gain methods such as `tooltip_show_delay`, `tab_index` and `indeterminate`, and `Alert` gains `success`, `warning`, `error`, `icon`, `banner` and `on_close`.
 - Typed callback payloads (`&bool`, `&usize`, `&Vec<usize>`, `&Vec<bool>`) reach interpreted closures, written as `|value, ..| *value` or `|&value, ..|`.

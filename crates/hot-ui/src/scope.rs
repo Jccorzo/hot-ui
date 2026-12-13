@@ -80,6 +80,7 @@ impl FileScope {
         self.generation
     }
 
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     pub(crate) fn set_generation(&mut self, generation: u64) {
         self.generation = generation;
     }
@@ -112,6 +113,28 @@ impl FileScope {
     /// The const `key`: `NAME` at the top level, `Type::NAME` in an `impl` block.
     pub fn const_item(&self, key: &str) -> Option<&ScopeConst> {
         self.consts.get(key)
+    }
+
+    /// Every function of the scope (entry, helper and associated, `Type::name` for the last),
+    /// lowered or not.
+    pub(crate) fn all_fns(
+        &self,
+    ) -> impl Iterator<Item = (String, Result<&Arc<HotFnIr>, &NotLowerable>)> {
+        fn ready(f: &ScopeFn) -> Result<&Arc<HotFnIr>, &NotLowerable> {
+            match f {
+                ScopeFn::Ready(ir) => Ok(ir),
+                ScopeFn::NotLowerable(n) => Err(n),
+            }
+        }
+        self.entry_fns
+            .iter()
+            .map(|(n, ir)| (n.clone(), Ok(ir)))
+            .chain(self.helper_fns.iter().map(|(n, f)| (n.clone(), ready(f))))
+            .chain(
+                self.assoc_fns
+                    .iter()
+                    .map(|((t, n), f)| (format!("{t}::{n}"), ready(f))),
+            )
     }
 
     /// The function a call path names in this file: `name` / `self::name` (an entry function,

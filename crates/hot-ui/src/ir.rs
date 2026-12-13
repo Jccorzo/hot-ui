@@ -25,7 +25,7 @@ pub struct LoweredFile {
     /// Best-effort lowered module-level `const` items.
     pub consts: HotFileConsts,
     /// Lowering diagnostics collected for `#[hot_ui]` functions in this file.
-    pub errors: Vec<crate::registry::HotDiagnostic>,
+    pub errors: Vec<crate::diag::HotDiagnostic>,
 }
 
 /// One condition inside an `if` / `while` `let`-chain (`if cond && let pat = expr && cond2`).

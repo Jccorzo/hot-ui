@@ -15,6 +15,10 @@ use crate::vm::op::{abx, Op};
 
 type R<T> = Result<T, HotDiagnostic>;
 
+/// The most instructions one function compiles to: jump targets have 23 bits (16 in `bx`, 7 in
+/// `a` above its flag bit).
+pub(crate) const MAX_INSTRUCTIONS: usize = 1 << 23;
+
 /// What code generation reads besides the function: the module's items and declared types.
 pub(crate) struct ModuleCtx<'a> {
     pub scope: &'a FileScope,
@@ -96,8 +100,12 @@ struct Gen<'c, 'a> {
     /// Bindings of the current pattern start at this index of the innermost scope (an
     /// or-pattern binds the same name to the same slot in every alternative).
     pat_mark: usize,
+    /// The furthest position taken as a jump target so far.
+    label: usize,
 }
 
+/// Methods that work on a local variable in place: the mutating ones, plus `len` and `is_empty`
+/// (which borrow, so a list of elements stays in its variable).
 const MUT_METHODS: &[&str] = &["push", "pop", "extend", "push_str", "retain", "sort_by_key"];
 
 impl<'c, 'a> Gen<'c, 'a> {
@@ -127,20 +135,13 @@ impl<'c, 'a> Gen<'c, 'a> {
             depth: 0,
             loops: Vec::new(),
             pat_mark: 0,
+            label: 0,
         }
     }
 
     fn finish(self) -> R<Proto> {
-        if self.code.len() > u16::MAX as usize + 1 {
-            return Err(self.error(
-                self.span,
-                format!(
-                    "`{}` is too large to compile ({} instructions, at most 65536); split it into \
-                     smaller functions",
-                    self.name,
-                    self.code.len()
-                ),
-            ));
+        if self.code.len() > MAX_INSTRUCTIONS {
+            return Err(self.too_large());
         }
         Ok(Proto {
             name: self.name,
@@ -200,23 +201,57 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn patch(&mut self, at: usize, target: usize) -> R<()> {
-        if target > u16::MAX as usize {
-            return Err(self.error(
-                self.span,
-                format!(
-                    "`{}` is too large to compile (a jump past instruction 65535); split it into \
-                     smaller functions",
-                    self.name
-                ),
-            ));
+        if target > MAX_INSTRUCTIONS - 1 {
+            return Err(self.too_large());
         }
         let w = self.code[at];
-        self.code[at] = (w & 0xFFFF) | ((target as u32) << 16);
+        let flag = u32::from(crate::vm::op::a_of(w) & 1);
+        let a = flag | (((target >> 16) as u32) << 1);
+        self.code[at] = (w & 0xFF) | (a << 8) | (((target & 0xFFFF) as u32) << 16);
         Ok(())
     }
 
-    fn here(&self) -> usize {
+    fn too_large(&self) -> HotDiagnostic {
+        self.error(
+            self.span,
+            format!(
+                "`{}` is too large to compile ({} instructions, at most {MAX_INSTRUCTIONS}); split \
+                 it into smaller functions",
+                self.name,
+                self.code.len()
+            ),
+        )
+    }
+
+    /// The current position, as a jump target: the instruction emitted next must stay there.
+    fn here(&mut self) -> usize {
+        self.label = self.label.max(self.code.len());
         self.code.len()
+    }
+
+    /// Drops the value on top of the stack. When the value was a `Unit` just pushed (by an
+    /// assignment, a block without a tail, a loop) and nothing jumps to it, the `Unit` is taken
+    /// back instead of emitting `Pop` after it.
+    fn discard(&mut self, span: Span) -> R<()> {
+        let n = self.code.len();
+        if n > 0
+            && self.label < n - 1
+            && crate::vm::op::op_of(self.code[n - 1]) == Op::Unit as u8
+            && (n < 2 || crate::vm::op::op_of(self.code[n - 2]) != Op::Ext as u8)
+        {
+            self.code.pop();
+            if self
+                .lines
+                .last()
+                .is_some_and(|(at, _)| *at as usize == n - 1)
+            {
+                self.lines.pop();
+            }
+        } else {
+            self.emit(Op::Pop, 0, 0, span)?;
+        }
+        self.depth -= 1;
+        Ok(())
     }
 
     fn konst(&mut self, v: HotVal, span: Span) -> R<()> {
@@ -320,8 +355,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 }
                 StmtIr::Expr(e) => {
                     self.expr(e)?;
-                    self.emit(Op::Pop, 0, 0, e.span)?;
-                    self.depth -= 1;
+                    self.discard(e.span)?;
                 }
             }
         }
@@ -724,8 +758,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let done = self.jump(Op::JumpIfFalse, 1, cond.span);
                 self.depth -= 1;
                 self.block(body)?;
-                self.emit(Op::Pop, 0, 0, span)?;
-                self.depth -= 1;
+                self.discard(span)?;
                 self.emit(Op::Jump, 0, top as u32, span)?;
                 let d = self.here();
                 self.patch(done, d)?;
@@ -743,8 +776,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     breaks: Vec::new(),
                 });
                 self.block(body)?;
-                self.emit(Op::Pop, 0, 0, span)?;
-                self.depth -= 1;
+                self.discard(span)?;
                 self.emit(Op::Jump, 0, top as u32, span)?;
                 self.depth += 1;
                 self.end_loop()
@@ -877,6 +909,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.emit(Op::StoreLocal, 0, slot as u32, span)?;
                 self.depth -= 1;
             }
+            PatIr::Wild => {
+                self.emit(Op::Pop, 0, 0, span)?;
+                self.depth -= 1;
+            }
             _ => {
                 let p = self.pattern(pat)?;
                 self.pats.push(p);
@@ -891,8 +927,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
         }
         self.block(body)?;
-        self.emit(Op::Pop, 0, 0, span)?;
-        self.depth -= 1;
+        self.discard(span)?;
         self.scopes.pop();
         self.emit(Op::Jump, 0, top as u32, span)?;
         let done = self.here();
@@ -951,11 +986,8 @@ impl<'c, 'a> Gen<'c, 'a> {
                 .iter()
                 .map(|a| mut_ref_target(a).and_then(|v| self.local(v)))
                 .collect();
-            self.calls.push(CallDesc {
-                path: Rc::from(segs.as_slice()),
-                local,
-                arg_locals,
-            });
+            self.calls
+                .push(CallDesc::new(Rc::from(segs.as_slice()), local, arg_locals));
             let ix = (self.calls.len() - 1) as u32;
             self.emit(Op::Call, argc, ix, span)?;
             self.depth += 1 - i32::from(argc);
@@ -976,7 +1008,9 @@ impl<'c, 'a> Gen<'c, 'a> {
         span: Span,
     ) -> R<()> {
         let argc = self.argc(args.len(), span)?;
-        let mut_local = if MUT_METHODS.contains(&method) {
+        let in_place = MUT_METHODS.contains(&method)
+            || (args.is_empty() && matches!(method, "len" | "is_empty"));
+        let mut_local = if in_place {
             unwrap_deref_var(recv).and_then(|v| self.local(v))
         } else {
             None

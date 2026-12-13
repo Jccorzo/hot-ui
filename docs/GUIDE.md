@@ -153,6 +153,46 @@ A callback that trips a limit records the diagnostic and stops; nothing else hap
 
 Unoptimized builds use much more native stack per interpreted call than optimized ones. The interpreter keeps each run within 1 MiB of stack and reports a deeper recursion as the call-depth limit (at the depth it reached) instead of overflowing, so in a debug build a recursion can stop before `max_call_depth`.
 
+## Running on the bytecode VM
+
+`#[hot_ui]` functions run on the tree-walking interpreter by default. Setting `HOT_UI_ENGINE=vm` in the environment before the first render runs them on the bytecode compiler and VM instead. Everything above holds on both: the same source is accepted, the same diagnostics are reported at the same `file:line:col`, the same limits apply, and a failure falls back to the last version that rendered. On the VM, integer overflow, `-i64::MIN`, division by zero and `as` casts behave as they do in a debug build of Rust: the first three are diagnostics, and a cast truncates to the target width. (The tree-walker now does the same.) `max_heap_bytes` bounds the bytes a run allocates on the VM; the tree-walker does not count them.
+
+## Embedding the engine
+
+The `vm` feature, without `dev`, is the compiler and VM on their own: no file watcher, no threads, no clock and no file access, so it also builds for `wasm32-unknown-unknown`. A `HotEngine` holds named modules given as source text and runs their functions on any `UiBackend`:
+
+```rust
+use hot_ui::{CompileConfig, EvalLimits, HotEngine};
+
+let mut engine = HotEngine::with_config(EvalLimits::DEFAULT, CompileConfig::sandboxed());
+engine.upsert_module("theme", "pub const GAP: i64 = 4;")?;
+engine.upsert_module("cards", r#"
+    use theme::GAP;
+
+    #[derive(Clone, Default)]
+    pub struct Card { pub title: String, pub done: bool }
+
+    impl Card {
+        pub fn label(&self) -> String {
+            if self.done { format!("{} (done)", self.title) } else { self.title.clone() }
+        }
+    }
+
+    pub fn view(cards: Vec<Card>) -> impl IntoElement {
+        v_flex().gap(px(GAP as f32)).children(cards.iter().map(|c| div().child(c.label())))
+    }
+"#)?;
+let element = engine.render(&backend, "cards", "view", args, None, Some(window), cx)?;
+```
+
+- A module declares free functions, `const`s, structs and enums (`#[derive(Default)]` and `#[default]` give `Type::default()` and `..Default::default()`), type aliases, inherent `impl` blocks and trait `impl` blocks, whose methods are called like inherent ones. Modules call each other by path (`theme::accent()`) or through `use`.
+- `upsert_module` replaces a module as a whole. When the new source does not parse, or breaks the sandbox, the previous version stays live and every error comes back as a `CompileDiag` (module, line, column, message, hint). A function the engine cannot run fails only when it is called; `compile_all` reports all of them at once.
+- A changed struct or enum gets a new type id (`TypeRegistry`, through `with_types`); the old one records what superseded it, and `migrate_value` carries an old value over field by field by name. Field reads of declared structs go straight to the field's slot when the value has the shape the code was compiled for, and by name otherwise, so a value built before a change never reads the wrong field.
+- `call` runs a function and returns its value, `render` also turns it into the backend's element. Both borrow the engine immutably. A closure handed to the backend (an event handler) keeps the version of the module it was made in and runs later through `Ctx::call_closure`; `take_callback_errors` returns the errors of closures that failed.
+- `EvalLimits` bound every run as for `#[hot_ui]` functions, plus `max_heap_bytes`. Change them with `set_limits`.
+- `CompileConfig::sandboxed()` rejects `unsafe`, `extern` blocks and functions, raw pointers, `env!`, `option_env!`, `include!`, `include_str!`, `include_bytes!`, and paths into `std::fs`, `std::process`, `std::net` and `std::env`, each with its location. What a module can reach is what the backend and its `HostTable` register.
+- `disassemble(module, function)` prints the bytecode of a function, one instruction per line with its source line and column.
+
 ## Live theme files
 
 `WatchConfig::watch_extra_file` (or `hot_ui::watch_extra_file`) watches a non-Rust file, such as a JSON theme, next to your sources. Your wake handler receives the change event; parse the file on the GPUI main thread, apply it, and refresh the windows. Leave the old theme in place when the new file does not parse.

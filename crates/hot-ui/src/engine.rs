@@ -144,8 +144,14 @@ impl HotEngine {
                     types.remove(name, &old);
                 }
             }
+            types.clear_aliases(name);
             for item in &declared {
-                types.declare(name, item);
+                match item {
+                    syn::Item::Type(alias) => types.declare_alias(name, alias),
+                    _ => {
+                        types.declare(name, item);
+                    }
+                }
             }
         }
         let has_types = !declared.is_empty();
@@ -194,6 +200,39 @@ impl HotEngine {
     /// The errors of closures that failed in callbacks since the last call, oldest first.
     pub fn take_callback_errors(&self) -> Vec<HotDiagnostic> {
         std::mem::take(&mut *self.shared.errors.borrow_mut())
+    }
+
+    /// Compiles every function of `module` now instead of at its first call, and returns how
+    /// many there are, or every function that cannot run (unsupported syntax, or too large) with
+    /// its location. Upserting never fails for those: a function that cannot run only fails when
+    /// it is called.
+    pub fn compile_all(&self, module: &str) -> Result<usize, Vec<HotDiagnostic>> {
+        let m = self.module(module).map_err(|d| vec![d])?;
+        let mut errors = Vec::new();
+        let mut count = 0;
+        let mut fns: Vec<_> = m.scope.all_fns().collect();
+        fns.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, f) in fns {
+            count += 1;
+            let res = match f {
+                Ok(ir) => m.proto(ir).map(|_| ()),
+                Err(why) => Err(HotDiagnostic {
+                    file: m.file.to_path_buf(),
+                    line: why.span.line,
+                    col: why.span.col,
+                    message: format!("`{name}` cannot run: {}", why.reason),
+                    hint: None,
+                }),
+            };
+            if let Err(d) = res {
+                errors.push(d);
+            }
+        }
+        if errors.is_empty() {
+            Ok(count)
+        } else {
+            Err(errors)
+        }
     }
 
     /// A readable listing of the bytecode of function `fn_name` (`name` or `Type::name`) of
@@ -314,7 +353,9 @@ fn collect_items(
     for item in items {
         match item {
             syn::Item::Use(u) => collect_use(&u.tree, &mut Vec::new(), uses),
-            syn::Item::Struct(_) | syn::Item::Enum(_) => declared.push(item.clone()),
+            syn::Item::Struct(_) | syn::Item::Enum(_) | syn::Item::Type(_) => {
+                declared.push(item.clone())
+            }
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
                     collect_items(inner, uses, declared);

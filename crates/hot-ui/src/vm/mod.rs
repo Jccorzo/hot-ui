@@ -14,6 +14,9 @@
 //! Elements under construction can only move: reading one moves it out of its slot, and reading
 //! the slot again is a "use of moved value" diagnostic.
 
+// Without `dev` there is one closure kind and one module origin.
+#![cfg_attr(not(feature = "dev"), allow(irrefutable_let_patterns))]
+
 pub mod op;
 
 use std::any::{Any, TypeId as AnyTypeId};
@@ -525,6 +528,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 pc += 1;
                 let a = a_of(w);
                 let bx = (bx_of(w) | ext) as usize;
+                let target = op::jump_target(w, ext);
                 ext = 0;
                 let Some(op) = Op::from_u8(op_of(w)) else {
                     return self.fail(proto.span_at(pc - 1), "invalid instruction");
@@ -536,16 +540,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::Unit => self.stack.push(RtVal::Data(HotVal::Unit)),
                     Op::LoadLocal => {
                         let slot = &mut self.stack[base + bx];
-                        let v = match slot.try_clone() {
-                            Some(v) => v,
-                            None if matches!(slot, RtVal::Moved) => {
-                                let name = proto.slot_names[bx].clone();
-                                return self.fail(
-                                    proto.span_at(pc - 1),
-                                    format!("use of moved value `{name}`"),
-                                );
-                            }
-                            None => std::mem::replace(slot, RtVal::Moved),
+                        let v = match slot {
+                            RtVal::Data(HotVal::Int(i)) => RtVal::Data(HotVal::Int(*i)),
+                            RtVal::Data(HotVal::Bool(b)) => RtVal::Data(HotVal::Bool(*b)),
+                            RtVal::Data(HotVal::Float(f)) => RtVal::Data(HotVal::Float(*f)),
+                            _ => match slot.try_clone() {
+                                Some(v) => v,
+                                None if matches!(slot, RtVal::Moved) => {
+                                    let name = proto.slot_names[bx].clone();
+                                    return self.fail(
+                                        proto.span_at(pc - 1),
+                                        format!("use of moved value `{name}`"),
+                                    );
+                                }
+                                None => std::mem::replace(slot, RtVal::Moved),
+                            },
                         };
                         self.stack.push(v);
                     }
@@ -562,12 +571,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.stack.truncate(len - bx);
                         self.stack.push(top);
                     }
-                    Op::Jump => pc = bx,
+                    Op::Jump => pc = target,
                     Op::JumpIfFalse => {
                         let c = self.pop();
                         let b = match c.as_bool() {
                             Some(b) => b,
-                            None if a == 1 => false,
+                            None if a & 1 == 1 => false,
                             None => {
                                 return self.fail(
                                     proto.span_at(pc - 1),
@@ -576,11 +585,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             }
                         };
                         if !b {
-                            pc = bx;
+                            pc = target;
                         }
                     }
                     Op::ShortCircuit | Op::ExpectBool => {
-                        let sym = if a == 1 { "||" } else { "&&" };
+                        let or = a & 1 == 1;
+                        let sym = if or { "||" } else { "&&" };
                         let top = self.stack.last().expect("operand");
                         let Some(b) = top.as_bool() else {
                             let kind = top.kind_name();
@@ -591,16 +601,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         };
                         if op == Op::ExpectBool {
                             *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
-                        } else if b == (a == 1) {
+                        } else if b == or {
                             *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
-                            pc = bx;
+                            pc = target;
                         } else {
                             self.stack.pop();
                         }
                     }
-                    Op::CheckFuel => self.tick(proto.span_at(pc - 1))?,
+                    Op::CheckFuel => {
+                        if self.fuel == 0 {
+                            self.tick(proto.span_at(pc - 1))?;
+                        }
+                        self.fuel -= 1;
+                    }
                     Op::Binary => {
-                        let span = proto.span_at(pc - 1);
                         let (l, r) = if bx == 1 {
                             let l = self.pop();
                             let r = self.pop();
@@ -611,6 +625,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             (l, r)
                         };
                         let bop = BINOPS[a as usize];
+                        if let (RtVal::Data(HotVal::Int(x)), RtVal::Data(HotVal::Int(y))) = (&l, &r)
+                        {
+                            if let Some(res) = rt::int_binop(bop, *x, *y) {
+                                match res {
+                                    Ok(v) => self.stack.push(RtVal::Data(v)),
+                                    Err(m) => return self.fail(proto.span_at(pc - 1), m),
+                                }
+                                continue;
+                            }
+                        }
+                        let span = proto.span_at(pc - 1);
                         if let (
                             crate::diag::BinOp::Add,
                             Some(HotVal::Str(x)),
@@ -667,6 +692,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let desc = &proto.calls[bx];
                         let argc = a as usize;
+                        // A closure in a local or a function of this module: the arguments stay
+                        // where they are and become the callee's first locals.
+                        if desc.direct && self.backend.host().exact_function(&desc.path).is_none() {
+                            if let Some(slot) = desc.local {
+                                if let RtVal::Closure(c) = &self.stack[base + slot as usize] {
+                                    let c = c.clone();
+                                    self.frames[fi].pc = pc;
+                                    self.push_closure_frame(&c, argc, span, false)?;
+                                    continue 'frames;
+                                }
+                            }
+                            let cached = desc.target.borrow().upgrade();
+                            let target = match cached {
+                                Some(p) => Some(p),
+                                None => match module.scope.resolve_fn(&desc.path) {
+                                    Some(Ok(ir)) => {
+                                        let p = module.proto(ir).map_err(Flow::Err)?;
+                                        *desc.target.borrow_mut() = Rc::downgrade(&p);
+                                        Some(p)
+                                    }
+                                    Some(Err(why)) => {
+                                        return Err(self.not_lowerable(&desc.path, why, span))
+                                    }
+                                    None => None,
+                                },
+                            };
+                            if let Some(p) = target {
+                                self.frames[fi].pc = pc;
+                                self.push_fn_frame(
+                                    module.clone(),
+                                    p,
+                                    argc,
+                                    &desc.arg_locals,
+                                    span,
+                                    false,
+                                )?;
+                                continue 'frames;
+                            }
+                        }
                         let args = self.stack.split_off(self.stack.len() - argc);
                         let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
                             Ok(v) => {
@@ -709,6 +773,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let argc = a as usize;
                         let args = self.stack.split_off(self.stack.len() - argc);
                         if let Some(slot) = desc.mut_local {
+                            if matches!(self.stack[base + slot as usize], RtVal::Moved) {
+                                let name = proto.slot_names[slot as usize].clone();
+                                return self.fail(span, format!("use of moved value `{name}`"));
+                            }
                             let v =
                                 self.mut_method(base + slot as usize, &desc.name, args, span)?;
                             self.stack.push(v);
@@ -904,7 +972,6 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                     }
                     Op::IterNext => {
-                        let span = proto.span_at(pc - 1);
                         let next = match self.iters.last_mut() {
                             Some(Iter::List(it)) => it.next(),
                             Some(Iter::Range(i, end)) => {
@@ -920,10 +987,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         };
                         match next {
                             Some(v) => {
-                                self.tick(span)?;
+                                if self.fuel == 0 {
+                                    self.tick(proto.span_at(pc - 1))?;
+                                }
+                                self.fuel -= 1;
                                 self.stack.push(v);
                             }
-                            None => pc = bx,
+                            None => pc = target,
                         }
                     }
                     Op::IterEnd => {
@@ -1747,6 +1817,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         };
         let unit = RtVal::Data(HotVal::Unit);
         match method {
+            "len" | "is_empty" => {
+                if let RtVal::List(items) = &self.stack[at] {
+                    let n = items.len();
+                    return Ok(RtVal::Data(if method == "len" {
+                        HotVal::Int(n as i64)
+                    } else {
+                        HotVal::Bool(n == 0)
+                    }));
+                }
+                let v = match self.stack[at].try_clone() {
+                    Some(v) => v,
+                    None => std::mem::replace(&mut self.stack[at], RtVal::Moved),
+                };
+                self.method(v, method, args, None, span)
+            }
             "push" => {
                 let Some(item) = args.into_iter().next() else {
                     return self.fail(span, "`.push()` expects 1 argument");
