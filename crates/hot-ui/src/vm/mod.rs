@@ -83,7 +83,6 @@ impl EngineShared {
     fn is_registry(&self) -> bool {
         self.registry
     }
-
 }
 
 /// One version of one module (a watched file or an engine module), with its functions compiled
