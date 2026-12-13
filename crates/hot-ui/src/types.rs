@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
+pub use crate::serde_attrs::{SerdeAttrs, UnsupportedSerdeAttr};
 use crate::value::{EnumFields, HotVal, StructShape, StructVal};
 
 /// The id of one version of one type declaration.
@@ -61,6 +62,8 @@ pub enum TypeHint {
     HashMap(Box<TypeHint>, Box<TypeHint>),
     /// `BTreeMap<K, V>`.
     BTreeMap(Box<TypeHint>, Box<TypeHint>),
+    /// `Result<T, E>`.
+    Result(Box<TypeHint>, Box<TypeHint>),
     /// Another named type (`Card`, `theme::Color`), with its path segments.
     Named(Vec<String>),
     /// A type not described above, as written.
@@ -97,6 +100,7 @@ impl TypeHint {
             TypeHint::Array(h, n) => format!("[{}; {n}]", h.display()),
             TypeHint::HashMap(k, v) => format!("HashMap<{}, {}>", k.display(), v.display()),
             TypeHint::BTreeMap(k, v) => format!("BTreeMap<{}, {}>", k.display(), v.display()),
+            TypeHint::Result(t, e) => format!("Result<{}, {}>", t.display(), e.display()),
             TypeHint::Named(path) => path.join("::"),
             TypeHint::Other(s) => s.clone(),
         }
@@ -171,6 +175,7 @@ impl TypeHint {
                     "Box" | "Rc" | "Arc" => TypeHint::Box(arg(0)),
                     "HashMap" => TypeHint::HashMap(arg(0), arg(1)),
                     "BTreeMap" => TypeHint::BTreeMap(arg(0), arg(1)),
+                    "Result" if args.len() == 2 => TypeHint::Result(arg(0), arg(1)),
                     _ => TypeHint::Named(segs),
                 }
             }
@@ -219,7 +224,7 @@ impl TypeHint {
                         .default_in(registry, module, d)?,
                 }
             }
-            TypeHint::Other(_) => return None,
+            TypeHint::Result(..) | TypeHint::Other(_) => return None,
         })
     }
 }
@@ -318,6 +323,8 @@ pub struct TypeDecl {
     pub kind: TypeKind,
     /// Whether it has `#[derive(Default)]`.
     pub derives_default: bool,
+    /// Its `#[serde(..)]` attributes, for the wire codec.
+    pub serde: SerdeAttrs,
 }
 
 impl TypeDecl {
@@ -365,6 +372,7 @@ impl TypeDecl {
             name: ident.to_string(),
             kind,
             derives_default,
+            serde: SerdeAttrs::from_item(item, derives_default),
         })
     }
 }
@@ -384,6 +392,8 @@ pub struct TypeDef {
     pub derives_default: bool,
     /// The struct shape values of this version carry (structs with named fields only).
     pub shape: Option<Rc<StructShape>>,
+    /// Its `#[serde(..)]` attributes, for the wire codec.
+    pub serde: SerdeAttrs,
     superseded: Cell<Option<TypeId>>,
 }
 
@@ -452,7 +462,10 @@ impl TypeRegistry {
             .get(&key)
             .map(|id| self.defs[id.0 as usize].clone())
         {
-            if old.kind == decl.kind && old.derives_default == decl.derives_default {
+            if old.kind == decl.kind
+                && old.derives_default == decl.derives_default
+                && old.serde == decl.serde
+            {
                 return old.id;
             }
         }
@@ -478,6 +491,7 @@ impl TypeRegistry {
             kind: decl.kind.clone(),
             derives_default: decl.derives_default,
             shape,
+            serde: decl.serde.clone(),
             superseded: Cell::new(None),
         }));
         self.current.insert(key, id);
@@ -803,6 +817,18 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
         }
         (TypeHint::Option(_), HotVal::Opt(None)) => true,
         (TypeHint::Option(h), HotVal::Opt(Some(v))) => hint_fits(reg, module, h, v),
+        (
+            TypeHint::Result(ok, err),
+            HotVal::Enum {
+                variant,
+                fields: EnumFields::Tuple(items),
+                ..
+            },
+        ) if items.len() == 1 => match &**variant {
+            "Ok" => hint_fits(reg, module, ok, &items[0]),
+            "Err" => hint_fits(reg, module, err, &items[0]),
+            _ => false,
+        },
         (TypeHint::Tuple(hs), HotVal::Tuple(items)) => {
             hs.len() == items.len()
                 && hs
@@ -839,6 +865,7 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
             | TypeHint::Vec(_)
             | TypeHint::Array(..)
             | TypeHint::Option(_)
+            | TypeHint::Result(..)
             | TypeHint::Tuple(_),
             _,
         ) => false,

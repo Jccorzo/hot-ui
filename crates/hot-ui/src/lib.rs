@@ -49,11 +49,15 @@ pub(crate) mod rt;
 #[cfg(feature = "vm")]
 pub mod scope;
 #[cfg(feature = "vm")]
+mod serde_attrs;
+#[cfg(feature = "vm")]
 pub mod types;
 #[cfg(feature = "vm")]
 pub mod vm;
 #[cfg(feature = "dev")]
 pub mod watcher;
+#[cfg(feature = "wire")]
+pub mod wire;
 
 pub use callback::{ErasedCallback, HotCallback};
 pub use hot_ui_macros::*;
@@ -87,6 +91,10 @@ pub use registry::{
 pub use scope::FileScope;
 #[cfg(feature = "dev")]
 pub use watcher::{start_watching, watch_extra_file, WatchConfig};
+#[cfg(feature = "wire")]
+pub use wire::{
+    decode_json, decode_postcard, encode_json, encode_postcard, WireError, WireLimits, WireType,
+};
 
 /// Whether the interpreter and file watcher are compiled into this build.
 pub const IS_DEV: bool = cfg!(feature = "dev");
