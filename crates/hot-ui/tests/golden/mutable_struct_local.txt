@@ -1,6 +1,5 @@
 == reload
 Ok(())
 == tree
-div#compiled(Ledger)
+div((10, [1, 2, 3, 4]))
 == diagnostics
-golden.rs:7:84: unknown method `.push()` on list/iterator

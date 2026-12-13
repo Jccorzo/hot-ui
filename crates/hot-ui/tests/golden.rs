@@ -368,6 +368,26 @@ const VIEWS: &[(&str, &str, &str)] = &[
     "#,
     ),
     (
+        "keyed state struct field mutation",
+        "#[derive(Clone, Debug, Default)]\nstruct Cart { items: Vec<i64>, note: String }",
+        r#"
+    let cart = window.use_keyed_state("cart", cx, |_, _| Cart::default());
+    let c = cart.read(cx).clone();
+    div()
+        .id("cart")
+        .child(format!("{:?} {}", c.items, c.note))
+        .on_click(move |_, _w, cx| {
+            cart.update(cx, |c, cx| {
+                c.items.push(c.items.len() as i64 + 1);
+                c.items.push(7);
+                c.note.push_str("+");
+                cx.notify();
+            });
+        })
+        .into_any_element()
+    "#,
+    ),
+    (
         "emit actions",
         "",
         r#"
@@ -561,6 +581,12 @@ const MORE_CASES: &[(&str, &str, &str, &str)] = &[
         "#[derive(Clone, Debug)]\nstruct Acc { total: i64, seen: Vec<i64> }",
         "let mut acc = Acc { total: 0, seen: Vec::new() }; for i in 1..=4 { acc.total += i; acc.seen.push(i); }",
         "(acc.total, acc.seen)",
+    ),
+    (
+        "mutation of nested places",
+        "#[derive(Clone, Debug, Default)]\nstruct Row { cells: Vec<i64>, label: String }\n#[derive(Clone, Debug, Default)]\nstruct Sheet { rows: Vec<Row> }\nfn fill(v: &mut Vec<i64>) { v.push(9); }",
+        "let mut s = Sheet::default(); s.rows.push(Row::default()); s.rows[0].cells.push(1); s.rows[0].cells.push(2); fill(&mut s.rows[0].cells); s.rows[0].label.push_str(\"r\"); let last = s.rows[0].cells.pop();",
+        "(s.rows[0].cells.clone(), s.rows[0].label.clone(), last)",
     ),
 ];
 

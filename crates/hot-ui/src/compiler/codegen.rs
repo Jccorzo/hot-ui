@@ -5,8 +5,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::{
-    CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, Proto, StructDesc, StyleRun,
-    StyleRunCall,
+    CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto,
+    StructDesc, StyleRun, StyleRunCall,
 };
 use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::{FmtPiece, FmtRef};
@@ -93,6 +93,7 @@ struct Gen<'c, 'a> {
     pats: Vec<Pat>,
     protos: Vec<Rc<Proto>>,
     style_runs: Vec<StyleRun>,
+    places: Vec<PlaceDesc>,
     slot_names: Vec<Rc<str>>,
     nparams: u16,
     captures: Vec<u16>,
@@ -133,6 +134,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             pats: Vec::new(),
             protos: Vec::new(),
             style_runs: Vec::new(),
+            places: Vec::new(),
             slot_names: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
@@ -179,6 +181,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             pats: self.pats,
             protos: self.protos,
             style_runs: self.style_runs,
+            places: self.places,
             nslots: self.slot_names.len() as u16,
             slot_names: self.slot_names,
             nparams: self.nparams,
@@ -1024,30 +1027,59 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn call(&mut self, func: &ExprIr, args: &[ExprIr], span: Span) -> R<()> {
         let argc = self.argc(args.len(), span)?;
-        for a in args {
-            self.expr(a)?;
-        }
-        if let ExprKind::Path(segs) = &func.kind {
-            let local = if segs.len() == 1 {
-                self.local(&segs[0])
-            } else {
-                None
-            };
-            let arg_locals = args
-                .iter()
-                .map(|a| mut_ref_target(a).and_then(|v| self.local(v)))
-                .collect();
-            self.calls
-                .push(CallDesc::new(Rc::from(segs.as_slice()), local, arg_locals));
-            let ix = (self.calls.len() - 1) as u32;
-            self.emit(Op::Call, argc, ix, span)?;
-            self.depth += 1 - i32::from(argc);
+        let ExprKind::Path(segs) = &func.kind else {
+            for a in args {
+                self.expr(a)?;
+            }
+            self.expr(func)?;
+            self.emit(Op::CallValue, argc, 0, span)?;
+            self.depth -= i32::from(argc);
             return Ok(());
+        };
+        let (arg_locals, places) = self.args(args, span)?;
+        let local = if segs.len() == 1 {
+            self.local(&segs[0])
+        } else {
+            None
+        };
+        self.calls
+            .push(CallDesc::new(Rc::from(segs.as_slice()), local, arg_locals));
+        let ix = (self.calls.len() - 1) as u32;
+        self.emit(Op::Call, argc, ix, span)?;
+        self.depth += 1 - i32::from(argc);
+        for ix in places {
+            self.emit(Op::PutPlace, 0, ix, span)?;
         }
-        self.expr(func)?;
-        self.emit(Op::CallValue, argc, 0, span)?;
-        self.depth -= i32::from(argc);
         Ok(())
+    }
+
+    /// Pushes call arguments. A reference to a local, or to a place below one
+    /// (`&mut o.lines[i]`), records the slot a `&mut` parameter writes back to: a place is passed
+    /// as a copy held in a slot, put back in the place after the call (returned: the places).
+    fn args(&mut self, args: &[ExprIr], span: Span) -> R<(Vec<Option<u16>>, Vec<u32>)> {
+        let mut arg_locals = Vec::with_capacity(args.len());
+        let mut places = Vec::new();
+        for a in args {
+            let place = match &a.kind {
+                ExprKind::Ref(inner) => self.place_path(inner),
+                _ => None,
+            };
+            match place {
+                Some((root, steps)) => {
+                    let (ix, held) = self.place(root, &steps, span)?;
+                    self.emit(Op::TakePlace, 1, ix, span)?;
+                    self.emit(Op::LoadLocal, 0, held as u32, span)?;
+                    self.depth += 1;
+                    arg_locals.push(Some(held));
+                    places.push(ix);
+                }
+                None => {
+                    self.expr(a)?;
+                    arg_locals.push(mut_ref_target(a).and_then(|v| self.local(v)));
+                }
+            }
+        }
+        Ok((arg_locals, places))
     }
 
     fn method_call(
@@ -1084,19 +1116,132 @@ impl<'c, 'a> Gen<'c, 'a> {
         let in_place = MUT_METHODS.contains(&method)
             || (args.is_empty() && matches!(method, "len" | "is_empty"));
         let recv_local = unwrap_deref_var(recv).and_then(|v| self.local(v));
+        // A mutating method on a field or list element of a local changes it where it is.
+        if recv_local.is_none() && MUT_METHODS.contains(&method) {
+            if let Some((root, steps)) = self.place_path(recv) {
+                return self.place_method(root, &steps, method, args, turbofish, argc, span);
+            }
+        }
         let mut_local = if in_place { recv_local } else { None };
         if mut_local.is_none() {
             self.expr(recv)?;
         }
+        let (arg_locals, places) = self.args(args, span)?;
+        self.emit_method(
+            method,
+            turbofish,
+            argc,
+            mut_local,
+            recv_local,
+            &arg_locals,
+            span,
+        )?;
+        for ix in places {
+            self.emit(Op::PutPlace, 0, ix, span)?;
+        }
+        Ok(())
+    }
+
+    /// `recv` as a place below a local (`o.lines[i].tags`, `(*o).notes`): the local's slot and
+    /// the steps down from it. `None` when `recv` is a local itself or not a place.
+    fn place_path<'e>(&self, recv: &'e ExprIr) -> Option<(u16, Vec<PlaceIr<'e>>)> {
+        let mut steps = Vec::new();
+        let mut cur = recv;
+        loop {
+            match &cur.kind {
+                ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr,
+                } => cur = expr,
+                ExprKind::Field { base, member } => {
+                    steps.push(PlaceIr::Field(member));
+                    cur = base;
+                }
+                // A range is a slice, not a place.
+                ExprKind::Index { base, index }
+                    if !matches!(index.kind, ExprKind::Range { .. }) =>
+                {
+                    steps.push(PlaceIr::Index(index));
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        if steps.is_empty() {
+            return None;
+        }
+        let root = self.local(cur.as_var()?)?;
+        steps.reverse();
+        Some((root, steps))
+    }
+
+    /// A mutating method on a place below a local: the indexes, then the arguments, are
+    /// evaluated; the value is moved out of the place, changed as a local is, and moved back.
+    #[allow(clippy::too_many_arguments)]
+    fn place_method(
+        &mut self,
+        root: u16,
+        steps: &[PlaceIr<'_>],
+        method: &str,
+        args: &[ExprIr],
+        turbofish: Option<&str>,
+        argc: u8,
+        span: Span,
+    ) -> R<()> {
+        let (ix, held) = self.place(root, steps, span)?;
         for a in args {
             self.expr(a)?;
         }
-        self.emit_method(method, turbofish, argc, mut_local, recv_local, span)?;
+        self.emit(Op::TakePlace, 0, ix, span)?;
+        self.emit_method(method, turbofish, argc, Some(held), Some(held), &[], span)?;
+        self.emit(Op::PutPlace, 0, ix, span)?;
         Ok(())
+    }
+
+    /// Records place `steps` below local `root`, evaluating its indexes into slots now; returns
+    /// the place's index and its holding slot.
+    fn place(&mut self, root: u16, steps: &[PlaceIr<'_>], span: Span) -> R<(u32, u16)> {
+        let mut text = self.slot_names[root as usize].to_string();
+        let mut down = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                PlaceIr::Field(member) => {
+                    text.push('.');
+                    text.push_str(member);
+                    self.fields.push(FieldDesc {
+                        name: Rc::from(*member),
+                        local: None,
+                        known: None,
+                        ic: RefCell::new(None),
+                    });
+                    let fd = (self.fields.len() - 1) as u32;
+                    down.push(PlaceStep::Field(Rc::from(*member), fd));
+                }
+                PlaceIr::Index(index) => {
+                    text.push_str("[..]");
+                    self.expr(index)?;
+                    let slot = self.new_slot("<index>")?;
+                    self.emit(Op::StoreLocal, 0, slot as u32, span)?;
+                    self.depth -= 1;
+                    down.push(PlaceStep::Index(slot));
+                }
+            }
+        }
+        let held = self.new_slot(&text)?;
+        let orig = self.new_slot(&text)?;
+        self.places.push(PlaceDesc {
+            root,
+            steps: down.into_boxed_slice(),
+            held,
+            orig,
+            text: Rc::from(text),
+        });
+        Ok(((self.places.len() - 1) as u32, held))
     }
 
     /// Emits the call of `method` on the receiver and `argc` arguments on the stack; returns
     /// its [`MethodDesc`] index.
+    #[allow(clippy::too_many_arguments)]
     fn emit_method(
         &mut self,
         method: &str,
@@ -1104,14 +1249,19 @@ impl<'c, 'a> Gen<'c, 'a> {
         argc: u8,
         mut_local: Option<u16>,
         recv_local: Option<u16>,
+        arg_locals: &[Option<u16>],
         span: Span,
     ) -> R<u32> {
+        let back = std::iter::once(mut_local.or(recv_local))
+            .chain(arg_locals.iter().copied())
+            .collect();
         self.methods.push(MethodDesc {
             name: Rc::from(method),
             turbofish: turbofish.map(Rc::from),
             mut_local,
             recv_local,
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
+            back,
             id: Default::default(),
         });
         let ix = (self.methods.len() - 1) as u32;
@@ -1148,7 +1298,8 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.expr(a)?;
             }
             let recv_local = if i == 0 { base_local } else { None };
-            let method_ix = self.emit_method(method, *turbofish, argc, None, recv_local, *span)?;
+            let method_ix =
+                self.emit_method(method, *turbofish, argc, None, recv_local, &[], *span)?;
             let values = literal_call(method, args).unwrap_or_default();
             calls.push((method_ix, values, self.code.len() as u32));
         }
@@ -1416,6 +1567,12 @@ fn mut_ref_target(arg: &ExprIr) -> Option<&str> {
         ExprKind::Ref(inner) => unwrap_deref_var(inner),
         _ => unwrap_deref_var(arg),
     }
+}
+
+/// One step of a place as written: a field, or a list element at an index expression.
+enum PlaceIr<'e> {
+    Field(&'e str),
+    Index(&'e ExprIr),
 }
 
 fn unwrap_deref_var(expr: &ExprIr) -> Option<&str> {

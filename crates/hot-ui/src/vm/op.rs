@@ -129,6 +129,12 @@ ops! {
     /// `.await` the popped future: run an interpreted one here, or suspend the task on a host
     /// one; push its output.
     Await,
+    /// Move the value at place `bx` (a local and the fields and list elements below it) into
+    /// the place's holding slot, for a method that changes it; `a` = 1: copy it there, for a
+    /// `&mut` argument.
+    TakePlace,
+    /// Move the value in place `bx`'s holding slot back to the place.
+    PutPlace,
 }
 
 impl Op {

@@ -278,6 +278,56 @@ impl HotVal {
 
     /// The value when this is an integer (an `Int`, or an unsigned integer above `i64::MAX`):
     /// a `Float` is not one.
+    /// Whether `self` is `other` itself (the same shared list, struct, string or tuple), or an
+    /// equal plain value: cheap, and `false` only means "may differ".
+    pub(crate) fn same_as(&self, other: &HotVal) -> bool {
+        match (self, other) {
+            (HotVal::List(a), HotVal::List(b)) => Rc::ptr_eq(a, b),
+            (HotVal::Struct(a), HotVal::Struct(b)) => Rc::ptr_eq(a, b),
+            (HotVal::Str(a), HotVal::Str(b)) => Rc::ptr_eq(a, b),
+            (HotVal::Tuple(a), HotVal::Tuple(b)) => Rc::ptr_eq(a, b),
+            (HotVal::Unit, HotVal::Unit) => true,
+            (HotVal::Bool(a), HotVal::Bool(b)) => a == b,
+            (HotVal::Int(a), HotVal::Int(b)) => a == b,
+            (HotVal::Char(a), HotVal::Char(b)) => a == b,
+            (HotVal::Float(a), HotVal::Float(b)) => a.to_bits() == b.to_bits(),
+            (HotVal::Opt(a), HotVal::Opt(b)) => match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_as(b),
+                _ => false,
+            },
+            (
+                HotVal::Enum {
+                    ty: ta,
+                    variant: va,
+                    fields: fa,
+                },
+                HotVal::Enum {
+                    ty: tb,
+                    variant: vb,
+                    fields: fb,
+                },
+            ) => {
+                ta == tb
+                    && va == vb
+                    && match (fa, fb) {
+                        (EnumFields::Unit, EnumFields::Unit) => true,
+                        (EnumFields::Tuple(a), EnumFields::Tuple(b)) => {
+                            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_as(y))
+                        }
+                        (EnumFields::Named(a), EnumFields::Named(b)) => {
+                            a.len() == b.len()
+                                && a.iter()
+                                    .zip(b)
+                                    .all(|((n, x), (m, y))| n == m && x.same_as(y))
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn int_value(&self) -> Option<i128> {
         match self {
             HotVal::Int(i) => Some(i128::from(*i)),

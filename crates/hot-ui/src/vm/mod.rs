@@ -34,7 +34,7 @@ use rustc_hash::FxHashMap;
 use crate::args::{Args, NodeCall};
 use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
-use crate::compiler::{FormatDesc, NameRef, Pat, Proto};
+use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
@@ -1064,7 +1064,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     let n = args.len() + 1;
                                     self.push(recv);
                                     self.push_all(args);
-                                    self.push_fn_frame(m, p, n, &[back], span, false)?;
+                                    self.push_fn_frame(m, p, n, &desc.back, span, false)?;
                                     continue 'frames;
                                 }
                                 Declared::CannotRun(why) => {
@@ -1409,9 +1409,198 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.await_value(v, span, false)?;
                         continue 'frames;
                     }
+                    Op::TakePlace => {
+                        let span = proto.span_at(pc - 1);
+                        let pd = &proto.places[bx];
+                        if a == 1 {
+                            // A reference passed to a call: the place read as any read is, kept
+                            // in `orig` to tell afterwards whether the callee changed it.
+                            let v = self.read_place(&proto, base, pd, span)?;
+                            let kept = match v.try_clone() {
+                                Some(c) => Slot::from_rt(c),
+                                None => Slot::Moved,
+                            };
+                            self.stack[base + pd.orig as usize] = kept;
+                            self.stack[base + pd.held as usize] = Slot::from_rt(v);
+                            continue;
+                        }
+                        let v = match self
+                            .with_place(&proto, base, pd, |at| std::mem::replace(at, HotVal::Unit))
+                        {
+                            Ok(v) => v,
+                            Err(msg) => return self.fail(span, msg),
+                        };
+                        self.stack[base + pd.held as usize] = Slot::Data(v);
+                    }
+                    Op::PutPlace => {
+                        let pd = &proto.places[bx];
+                        let held = std::mem::replace(
+                            &mut self.stack[base + pd.held as usize],
+                            Slot::Moved,
+                        );
+                        let orig = if a == 1 {
+                            std::mem::replace(&mut self.stack[base + pd.orig as usize], Slot::Moved)
+                        } else {
+                            Slot::Moved
+                        };
+                        let v = match held {
+                            Slot::Data(h) => h,
+                            // A reference to a value that is not data (an element) was passed
+                            // as before: a callee cannot write one back into data.
+                            _ if a == 1 => continue,
+                            other => match other.into_rt().into_hot() {
+                                Ok(h) => h,
+                                Err(o) => {
+                                    return self.fail(
+                                        proto.span_at(pc - 1),
+                                        format!(
+                                            "cannot keep {} in `{}`: a field or list element \
+                                             holds data only",
+                                            o.kind_name(),
+                                            pd.text
+                                        ),
+                                    )
+                                }
+                            },
+                        };
+                        // After a call that took a copy (`a` = 1), a place the callee did not
+                        // change is left as it is.
+                        if a == 1 && matches!(&orig, Slot::Data(o) if o.same_as(&v)) {
+                            continue;
+                        }
+                        if let Err(msg) = self.with_place(&proto, base, pd, |at| *at = v) {
+                            return self.fail(proto.span_at(pc - 1), msg);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// The value at place `pd` of the frame at `base`, or why there is none; `ixs` gets the
+    /// list indexes on the way down.
+    fn place_ref<'s>(
+        &'s self,
+        proto: &Proto,
+        base: usize,
+        pd: &PlaceDesc,
+        ixs: &mut Vec<usize>,
+    ) -> Result<&'s HotVal, String> {
+        let name = &proto.slot_names[pd.root as usize];
+        let mut cur = match &self.stack[base + pd.root as usize] {
+            Slot::Data(h) => h,
+            Slot::Moved => return Err(format!("use of moved value `{name}`")),
+            Slot::Node(_) => {
+                return Err(format!(
+                    "cannot change `{}` in place: `{name}` holds an element",
+                    pd.text
+                ))
+            }
+            Slot::Other(_) => {
+                return Err(format!(
+                    "cannot change `{}` in place: `{name}` holds a value that is not data",
+                    pd.text
+                ))
+            }
+        };
+        for step in pd.steps.iter() {
+            cur = match step {
+                PlaceStep::Field(member, _) => match cur.field(member) {
+                    Some(f) => f,
+                    None => {
+                        return Err(match cur {
+                            HotVal::Struct(s) => {
+                                format!("unknown field `.{member}` on `{}`", s.name)
+                            }
+                            h => format!("unknown field `.{member}` on {}", h.type_name()),
+                        })
+                    }
+                },
+                PlaceStep::Index(slot) => {
+                    let raw = match &self.stack[base + *slot as usize] {
+                        Slot::Data(h) => h.int_value(),
+                        _ => None,
+                    };
+                    let Some(raw) = raw else {
+                        return Err("a list index must be an integer".to_string());
+                    };
+                    let HotVal::List(items) = cur else {
+                        return Err(format!("cannot index into {}", cur.type_name()));
+                    };
+                    match usize::try_from(raw) {
+                        Ok(i) if i < items.len() => {
+                            ixs.push(i);
+                            &items[i]
+                        }
+                        _ => {
+                            return Err(format!("index {raw} out of bounds (len {})", items.len()))
+                        }
+                    }
+                }
+            };
+        }
+        Ok(cur)
+    }
+
+    /// The value at place `pd` of the frame at `base`, read as `o.lines[i].tags` reads it.
+    fn read_place(
+        &mut self,
+        proto: &Proto,
+        base: usize,
+        pd: &PlaceDesc,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let mut v = match self.stack[base + pd.root as usize].try_clone() {
+            Some(v) => v.into_rt(),
+            None => {
+                let name = proto.slot_names[pd.root as usize].clone();
+                return self.fail(span, format!("use of moved value `{name}`"));
+            }
+        };
+        for step in pd.steps.iter() {
+            v = match step {
+                PlaceStep::Field(_, fd) => self.get_field(proto, *fd as usize, v, span)?,
+                PlaceStep::Index(slot) => {
+                    let ix = match &self.stack[base + *slot as usize] {
+                        Slot::Data(h) => RtVal::Data(h.clone()),
+                        _ => RtVal::Data(HotVal::Unit),
+                    };
+                    self.get_index(v, ix, span)?
+                }
+            };
+        }
+        Ok(v)
+    }
+
+    /// Runs `f` on the value at place `pd` of the frame at `base`, or says why there is none.
+    fn with_place<T>(
+        &mut self,
+        proto: &Proto,
+        base: usize,
+        pd: &PlaceDesc,
+        f: impl FnOnce(&mut HotVal) -> T,
+    ) -> Result<T, String> {
+        let mut ixs = Vec::new();
+        self.place_ref(proto, base, pd, &mut ixs)?;
+        // The way down exists: follow it again for writing.
+        let Slot::Data(root) = &mut self.stack[base + pd.root as usize] else {
+            unreachable!("checked by place_ref")
+        };
+        let mut cur = root;
+        let mut ixs = ixs.into_iter();
+        for step in pd.steps.iter() {
+            cur = match step {
+                PlaceStep::Field(member, _) => cur.field_mut(member).expect("checked by place_ref"),
+                PlaceStep::Index(_) => {
+                    let HotVal::List(items) = cur else {
+                        unreachable!("checked by place_ref")
+                    };
+                    let i = ixs.next().expect("checked by place_ref");
+                    &mut Rc::make_mut(items)[i]
+                }
+            };
+        }
+        Ok(f(cur))
     }
 
     /// Returns from the top frame with the value on top of the stack. `Some` when the frame

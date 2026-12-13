@@ -1,0 +1,12 @@
+== reload
+Ok(())
+== tree
+div#cart([] )
+== diagnostics
+== events
+click cart
+actions []
+repaints 1
+== tree after events
+div#cart([1, 7] +)
+== diagnostics after events

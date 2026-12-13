@@ -131,6 +131,8 @@ pub(crate) struct Proto {
     pub protos: Vec<Rc<Proto>>,
     /// Runs of builder calls with constant arguments, for [`crate::vm::op::Op::StyleRun`].
     pub style_runs: Vec<StyleRun>,
+    /// Places changed in place by a method (`o.lines[i].tags.push(t)`).
+    pub places: Vec<PlaceDesc>,
     /// The name of each slot, for diagnostics.
     pub slot_names: Vec<Rc<str>>,
     pub nslots: u16,
@@ -279,6 +281,32 @@ impl CallDesc {
     }
 }
 
+/// A place a method changes in place: a local, then the fields and list elements below it
+/// (`o.lines[i].tags`). [`crate::vm::op::Op::TakePlace`] moves its value into `held`, the
+/// method changes it there as it changes a local, and [`crate::vm::op::Op::PutPlace`] moves it
+/// back.
+pub(crate) struct PlaceDesc {
+    /// The local the place starts at.
+    pub root: u16,
+    /// The way down from the local.
+    pub steps: Box<[PlaceStep]>,
+    /// The slot holding the value while the method runs.
+    pub held: u16,
+    /// For a reference passed to a call: the slot keeping the value as it was passed, to tell
+    /// whether the callee changed it.
+    pub orig: u16,
+    /// The place as written, for diagnostics (`o.lines[..].tags`).
+    pub text: Rc<str>,
+}
+
+/// One step down a [`PlaceDesc`].
+pub(crate) enum PlaceStep {
+    /// A field, or a tuple index, with the [`FieldDesc`] that reads it.
+    Field(Rc<str>, u32),
+    /// A list element, at the index held in this slot (evaluated once, before the arguments).
+    Index(u16),
+}
+
 /// A method call.
 pub(crate) struct MethodDesc {
     pub name: Rc<str>,
@@ -291,6 +319,9 @@ pub(crate) struct MethodDesc {
     /// On an element, the backend may apply it in place (every method but the ones the VM runs
     /// itself: `when`, `when_some`, `when_none`, `map`).
     pub node_in_place: bool,
+    /// For a method declared in interpreted code: the caller's slot each `&mut` parameter writes
+    /// back to, the receiver first (`mut_local`, else `recv_local`), then the arguments.
+    pub back: Box<[Option<u16>]>,
     /// The backend's [`crate::UiBackend::method_id`] for the name, asked once per backend type.
     pub id: BackendId,
 }
