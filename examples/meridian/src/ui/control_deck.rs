@@ -4,6 +4,9 @@
 //! `Label`, `Separator`, `Spinner`, `Skeleton`, `Progress`, `ProgressCircle`, `Avatar`), a
 //! `Popover`, tooltips, a context menu, a notification and an alert dialog.
 //!
+//! The Sync button runs an async callback: it waits on a background timer, then bumps a
+//! keyed counter (`cx.spawn(async move |cx| ..).detach()`), compiled or interpreted.
+//!
 //! Each interactive control carries a small `test_support()` marker so headless tests can
 //! click it. The view also calls a plain helper function and the associated functions and
 //! consts of [`DeckText`]; a hot reload interprets those along with the view.
@@ -32,6 +35,8 @@ use gpui_kit::{
     AnyElement, App, Axis, FontWeight, Keystroke, Role, TestSupportExt as _, Window, div,
     prelude::*, px,
 };
+
+use std::time::Duration;
 
 use crate::hot_bridge::UiCallback;
 use crate::icons::MeridianIcon;
@@ -67,6 +72,8 @@ pub fn render_control_deck(
     let _ = window;
     let t = theme::current(cx);
     let mono = theme::mono_font();
+    let syncs = window.use_keyed_state("deck-syncs", cx, |_, _| 0usize);
+    let syncs_now = *syncs.read(cx);
 
     let arm_cb = on_action.clone();
     let polar_cb = on_action.clone();
@@ -334,6 +341,30 @@ pub fn render_control_deck(
                                 Notification::success("Uplink deck saved").title("Control deck"),
                                 cx,
                             );
+                        }),
+                )
+                .child(
+                    Button::new("deck-sync-btn")
+                        .xsmall()
+                        .child(
+                            div()
+                                .id("deck-sync")
+                                .test_support()
+                                .aria_label(format!("Synced {syncs_now}"))
+                                .child("Sync"),
+                        )
+                        .on_click(move |_, _, cx| {
+                            let syncs = syncs.clone();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(250))
+                                    .await;
+                                syncs.update(cx, |n, cx| {
+                                    *n += 1;
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
                         }),
                 )
                 .child(

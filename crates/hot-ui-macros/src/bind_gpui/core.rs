@@ -2159,6 +2159,22 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 let last = path.last().map(::std::string::String::as_str).unwrap_or("");
                 let joined = path.join("::");
                 match (joined.as_str(), last) {
+                    ("Duration::from_millis" | "Duration::from_secs", _) => {
+                        let n = args
+                            .first()
+                            .and_then(hot_ui::RtVal::as_hot)
+                            .and_then(hot_ui::HotVal::as_int)
+                            .and_then(|i| u64::try_from(i).ok())
+                            .ok_or_else(|| format!("`{joined}` expects a u64"))?;
+                        let d = if last == "from_secs" {
+                            ::std::time::Duration::from_secs(n)
+                        } else {
+                            ::std::time::Duration::from_millis(n)
+                        };
+                        ::std::result::Result::Ok(::std::option::Option::Some(hot_ui::RtVal::Data(
+                            hot_ui::HotVal::opaque(d),
+                        )))
+                    }
                     (_, "div") if path.len() == 1 || joined.ends_with("::div") => {
                         ::std::result::Result::Ok(::std::option::Option::Some(hot_ui::RtVal::Node(
                             BuiltNode::Div(#gpui::div()),
@@ -2572,6 +2588,13 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                         hot_ui::RtVal::Data(hot_ui::HotVal::Unit),
                     ));
                 }
+                if method == "background_executor" {
+                    return ::std::result::Result::Ok(::std::option::Option::Some(
+                        hot_ui::RtVal::Data(hot_ui::HotVal::opaque(
+                            ctx.cx.background_executor().clone(),
+                        )),
+                    ));
+                }
                 if let ::std::option::Option::Some(f) =
                     self.host.exact_function(&[format!("__cx::{method}")])
                 {
@@ -2639,6 +2662,28 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
                 _ctx: &mut hot_ui::Ctx<'_, Self>,
             ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
+                if let ::std::option::Option::Some(exec) =
+                    recv.downcast_opaque::<#gpui::BackgroundExecutor>()
+                {
+                    if method == "timer" {
+                        let d = args
+                            .first()
+                            .and_then(hot_ui::RtVal::as_hot)
+                            .and_then(|v| v.downcast_opaque::<::std::time::Duration>())
+                            .copied()
+                            .ok_or_else(|| {
+                                "`timer` expects a Duration (e.g. `Duration::from_millis(300)`)"
+                                    .to_string()
+                            })?;
+                        let timer = exec.timer(d);
+                        return ::std::result::Result::Ok(::std::option::Option::Some(
+                            hot_ui::RtVal::Data(hot_ui::host_future(async move {
+                                timer.await;
+                                ::std::result::Result::Ok(hot_ui::HotVal::Unit)
+                            })),
+                        ));
+                    }
+                }
                 if let ::std::option::Option::Some(p) = recv.downcast_opaque::<#gpui::Pixels>() {
                     match method {
                         "as_f32" => {
@@ -2789,6 +2834,7 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                     "xsmall", "small", "medium", "large", "with_size", "disabled", "loading",
                     "compact", "selected", "checked", "label", "icon", "tooltip", "left", "right",
                     "accessibility_label", "accessibility_id", "build",
+                    "spawn", "detach", "update", "background_executor", "timer",
                 ];
                 for (methods, _) in self.known.iter() {
                     names.extend_from_slice(methods);
@@ -2800,6 +2846,7 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 let mut names = vec![
                     "div", "v_flex", "h_flex", "px", "rems", "relative",
                     "SharedString::from", "ElementId::from", "ElementId::Name", "ElementId::Integer",
+                    "Duration::from_millis", "Duration::from_secs",
                     "ElementId::NamedInteger", "Button::new", "Checkbox::new",
                     "DialogFooter::new", "StatusBar::new", "Alert::info", "Tooltip::new",
                 ];
@@ -2807,6 +2854,61 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                     names.extend_from_slice(fns);
                 }
                 names
+            }
+
+            /// Runs the task on GPUI's foreground executor: each step inside `update`, each
+            /// host future awaited between steps. A window task whose window is gone is
+            /// cancelled.
+            fn spawn(
+                &self,
+                mut task: hot_ui::HotTask<Self>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                let backend = self.clone();
+                if task.needs_window() {
+                    let window = ctx
+                        .window
+                        .as_deref_mut()
+                        .ok_or_else(|| "`window.spawn` needs the window".to_string())?;
+                    window
+                        .spawn(ctx.cx, async move |acx: &mut #gpui::AsyncWindowContext| {
+                            let mut input = ::std::option::Option::None;
+                            loop {
+                                let step = acx.update(|window, cx| {
+                                    task.resume(&backend, ::std::option::Option::Some(window), cx, input.take())
+                                });
+                                match step {
+                                    ::std::result::Result::Ok(hot_ui::TaskStep::Wait(fut)) => {
+                                        input = ::std::option::Option::Some(fut.await);
+                                    }
+                                    ::std::result::Result::Ok(_) => break,
+                                    ::std::result::Result::Err(_) => {
+                                        task.cancel();
+                                        break;
+                                    }
+                                }
+                            }
+                        })
+                        .detach();
+                } else {
+                    ctx.cx
+                        .spawn(async move |acx: &mut #gpui::AsyncApp| {
+                            let mut input = ::std::option::Option::None;
+                            loop {
+                                let step = acx.update(|cx| {
+                                    task.resume(&backend, ::std::option::Option::None, cx, input.take())
+                                });
+                                match step {
+                                    hot_ui::TaskStep::Wait(fut) => {
+                                        input = ::std::option::Option::Some(fut.await);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        })
+                        .detach();
+                }
+                ::std::result::Result::Ok(())
             }
         }
     }

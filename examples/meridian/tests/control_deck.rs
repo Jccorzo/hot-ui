@@ -137,6 +137,73 @@ fn exercise(cx: &mut TestAppContext, window: AnyWindowHandle, deck: &Entity<Deck
     .unwrap();
 }
 
+/// Clicks Sync twice: nothing changes until the background timer fires, then the async
+/// callback has bumped the keyed counter once per click.
+fn sync_twice(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    let label = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("deck-sync").label().map(str::to_string)
+        })
+        .unwrap()
+    };
+    assert_eq!(label(cx).as_deref(), Some("Synced 0"));
+    cx.update_window(window, |_, window, cx| {
+        window.click("deck-sync", cx);
+        window.click("deck-sync", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(label(cx).as_deref(), Some("Synced 0"), "the timer has not fired");
+    cx.executor().advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    assert_eq!(label(cx).as_deref(), Some("Synced 2"));
+}
+
+#[gpui_kit::test]
+fn the_sync_button_counts_after_its_async_step(cx: &mut TestAppContext) {
+    #[cfg(feature = "hot-ui")]
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "hot-ui")]
+    hot_ui::HotRegistry::global().reset_for_test();
+
+    let (window, _deck) = open_deck(cx);
+    sync_twice(cx, window);
+}
+
+#[cfg(feature = "hot-ui")]
+#[gpui_kit::test]
+fn the_interpreted_sync_button_counts_after_its_async_step(cx: &mut TestAppContext) {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hot_ui::HotRegistry::global().reset_for_test();
+    let src = deck_source().replace(
+        ".aria_label(\"Uplink control deck\")",
+        ".aria_label(\"Uplink control deck (hot)\")",
+    );
+    hot_ui::HotRegistry::reload_file_for_test(
+        env!("CARGO_MANIFEST_DIR"),
+        "src/ui/control_deck.rs",
+        &src,
+    )
+    .expect("control deck reloads");
+
+    let (window, _deck) = open_deck(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("Uplink control deck (hot)")
+        );
+    })
+    .unwrap();
+    sync_twice(cx, window);
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
+}
+
 #[gpui_kit::test]
 fn control_deck_widgets_hand_typed_payloads_to_actions(cx: &mut TestAppContext) {
     #[cfg(feature = "hot-ui")]
