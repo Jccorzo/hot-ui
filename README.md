@@ -21,6 +21,7 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 - **Zero-compile local state (`window.use_keyed_state`):** Store ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier — live counts survive hot reloads, and brand-new `use_keyed_state` variables work without recompiling.
 - **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid frame stays rendered while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions.
 - **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
+- **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use`) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. `HOT_UI_ENGINE=vm` runs `#[hot_ui]` views on it instead of the tree-walking interpreter. See [Embedding the engine](docs/GUIDE.md#embedding-the-engine).
 - **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
 
 ## Showcase and benchmarks
