@@ -171,7 +171,7 @@ An interpreted run is counted and bounded, so an endless `loop`, a runaway recur
 | `max_string_bytes` | 262,144 | bytes in one string (`format!`, `repeat`, `push_str`, `+`, `join`) |
 | `max_heap_bytes` | 64 MiB | bytes of lists, strings, structs and closures one run allocates in all |
 | `max_live_tasks` | 1,024 | spawned tasks of one engine alive at once (made and not yet ended) |
-| `max_task_chain` | 10,000,000 | generations of tasks spawned by tasks: a task that spawns its successor forever stops there |
+| `max_task_chain` | 10,000 | tasks spawned one from another without waiting for the host: a busy loop that spawns its successor stops there. A task that has suspended on a host future that was not ready (a timer, I/O) starts a new chain, so a loop paced by the host is never stopped; awaiting a ready future or an `async` block does not count as waiting |
 
 Sizes are checked before anything is allocated, so `(0..1_000_000_000).collect()` fails at once. A `for i in 0..n` loop counts without building the range. No limit reads a clock: the same code trips at the same place every time.
 

@@ -324,6 +324,23 @@ fn next(cx: &mut App, n: i64) {
     .detach();
 }
 pub fn respawn(cx: &mut App) -> i64 { next(cx, 0); 0 }
+fn paced(cx: &mut App, n: i64) {
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(1)).await;
+        if n < 40 {
+            let _ = cx.update(|cx| paced(cx, n + 1));
+        }
+    })
+    .detach();
+}
+pub fn start_paced(cx: &mut App) -> i64 { paced(cx, 0); 0 }
+// Two tasks that end on their first step: refused while two others are alive.
+pub fn pair(cx: &mut App) -> i64 {
+    for _ in 0..2 {
+        cx.spawn(async move |cx| {}).detach();
+    }
+    2
+}
 pub fn sleepers(cx: &mut App) -> i64 {
     for _ in 0..3 {
         cx.spawn(async move |cx| {
@@ -373,4 +390,31 @@ fn task_limits_hold_on_gpuis_executor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let err = call_tasks(cx, &engine, "sleepers").expect_err("two at most again");
     assert!(err.contains("live tasks"), "{err}");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+
+    // A loop paced by GPUI's timer is never counted as a chain: it runs past the limit of 20.
+    assert_eq!(call_tasks(cx, &engine, "start_paced"), Ok(0));
+    for _ in 0..25 {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+    }
+    let err = call_tasks(cx, &engine, "pair").expect_err("the loop is still alive");
+    assert!(err.contains("live tasks"), "{err}");
+    cx.run_until_parked();
+    for _ in 0..20 {
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+    }
+    let errors: Vec<String> = engine
+        .take_callback_errors()
+        .iter()
+        .map(|d| d.one_line())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        call_tasks(cx, &engine, "pair"),
+        Ok(2),
+        "the loop ended by itself"
+    );
 }

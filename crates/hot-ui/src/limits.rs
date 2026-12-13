@@ -42,16 +42,21 @@ pub struct EvalLimits {
     /// Tasks (`cx.spawn(..)`, `window.spawn(..)`) of one engine alive at once: made and not yet
     /// finished, failed or cancelled. Default: 1,024.
     pub max_live_tasks: u32,
-    /// How many times a task may be spawned from a task spawned from a task ..: a task that
-    /// spawns its successor (a loop over tasks) ends after this many generations. Default:
-    /// 10,000,000.
+    /// Tasks spawned one from another without waiting for the host: a task that spawns its
+    /// successor without ever suspending on a host future that was not ready yet (a busy loop
+    /// over tasks) stops with a diagnostic at this many generations. A task that has waited
+    /// for the host (a timer, I/O) starts a new chain for the tasks it spawns, so a loop paced
+    /// by the host runs for as long as the app does. Awaiting a future that is ready at once,
+    /// or an `async` block that never reaches a pending host future, is not waiting. Default:
+    /// 10,000: a busy loop gets there in milliseconds, and UI code has no reason to nest that
+    /// many spawns without ever waiting.
     pub max_task_chain: u32,
 }
 
 impl EvalLimits {
     /// The defaults: 100,000 render operations, 250,000 callback operations, call depth 64,
     /// 16,384 items per collection, 262,144 bytes per string, 64 MiB of heap per run, 1,024
-    /// live tasks and task chains of 10,000,000 generations.
+    /// live tasks and chains of 10,000 tasks spawned without waiting for the host.
     pub const DEFAULT: EvalLimits = EvalLimits {
         max_render_ops: 100_000,
         max_callback_ops: 250_000,
@@ -60,7 +65,7 @@ impl EvalLimits {
         max_string_bytes: 262_144,
         max_heap_bytes: 64 * 1024 * 1024,
         max_live_tasks: 1_024,
-        max_task_chain: 10_000_000,
+        max_task_chain: 10_000,
     };
 
     /// These limits with [`EvalLimits::max_render_ops`] set to `n`.
@@ -184,7 +189,8 @@ pub enum HotEvalError {
         /// The limit.
         max: u32,
     },
-    /// A task spawned by tasks more than [`EvalLimits::max_task_chain`] generations deep.
+    /// A task spawned by tasks, none of which waited for the host, more than
+    /// [`EvalLimits::max_task_chain`] generations deep.
     TaskChainExceeded {
         /// The `spawn`.
         span: Span,
@@ -285,8 +291,8 @@ impl fmt::Display for HotEvalError {
             ),
             HotEvalError::TaskChainExceeded { max, .. } => write!(
                 f,
-                "limit exceeded: task chain (a task spawned by tasks {max} generations deep); \
-                 a task that spawns itself forever?"
+                "limit exceeded: task chain ({max} tasks spawned one from another without \
+                 waiting for the host); a task that spawns itself forever?"
             ),
         }
     }
@@ -307,7 +313,7 @@ mod tests {
         assert_eq!(d.max_collection_len, 16_384);
         assert_eq!(d.max_string_bytes, 262_144);
         assert_eq!(d.max_live_tasks, 1_024);
-        assert_eq!(d.max_task_chain, 10_000_000);
+        assert_eq!(d.max_task_chain, 10_000);
     }
 
     #[test]

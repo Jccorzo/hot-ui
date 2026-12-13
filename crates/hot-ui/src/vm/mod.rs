@@ -350,8 +350,8 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     batches: u64,
     /// This run is a step of a spawned task: `.await` of a host future suspends it.
     task: bool,
-    /// In a task step: how many tasks spawned it, one from another (0 for a task spawned
-    /// outside any task).
+    /// In a task step: where in its chain a task spawned by this step is
+    /// ([`EvalLimits::max_task_chain`]), as the running task decided.
     task_chain: u32,
 }
 
@@ -2744,7 +2744,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             );
         }
         // The one place a task is made: its engine's live count and its chain are checked here.
-        let chain = if self.task { self.task_chain + 1 } else { 0 };
+        let chain = if self.task { self.task_chain } else { 0 };
         if chain >= self.limits.max_task_chain {
             return Err(self.limit(HotEvalError::TaskChainExceeded {
                 span,
@@ -3609,7 +3609,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
     cx: &mut B::Cx,
     step: StepIn<B>,
     span: Span,
-    chain: u32,
+    child_chain: u32,
 ) -> StepOut<B> {
     let mut vm = Vm::new(
         backend,
@@ -3621,7 +3621,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
         cx,
     );
     vm.task = true;
-    vm.task_chain = chain;
+    vm.task_chain = child_chain;
     let res = match step {
         StepIn::Start(entry) => vm.start_task(&entry, span),
         StepIn::Resume(mut co, input) => {

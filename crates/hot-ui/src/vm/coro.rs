@@ -18,6 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
 use super::{run_task_step, Coroutine, StepIn, StepOut, VmModule};
 use crate::backend::{HotClosure, RtVal, UiBackend};
@@ -92,8 +93,13 @@ pub struct HotTask<B: UiBackend> {
     module: Rc<VmModule>,
     needs_window: bool,
     span: Span,
-    /// How many tasks spawned this one, one from another.
+    /// Where this task is in a chain of tasks spawned one from another without yielding to the
+    /// host ([`crate::EvalLimits::max_task_chain`]): 0 for a task spawned outside a task or by
+    /// a task that has yielded.
     chain: u32,
+    /// Whether the task has suspended on a host future that was not ready yet: it waited for
+    /// the host (a timer, I/O), so the tasks it spawns from then on start a new chain.
+    yielded: bool,
     /// Counts this task among its engine's live tasks until it ends or is dropped.
     live: Option<LiveTask>,
 }
@@ -129,6 +135,7 @@ impl<B: UiBackend> HotTask<B> {
             needs_window,
             span,
             chain,
+            yielded: false,
             live: live.map(LiveTask::new),
         }
     }
@@ -211,6 +218,12 @@ impl<B: UiBackend> HotTask<B> {
             self.state = TaskState::Cancelled;
             return TaskStep::Cancelled;
         }
+        // The chain a task spawned in this step joins.
+        let child_chain = if self.yielded {
+            0
+        } else {
+            self.chain.saturating_add(1)
+        };
         match run_task_step(
             backend,
             &self.module,
@@ -218,9 +231,20 @@ impl<B: UiBackend> HotTask<B> {
             cx,
             step,
             self.span,
-            self.chain,
+            child_chain,
         ) {
-            StepOut::Wait(co, fut) => {
+            StepOut::Wait(co, mut fut) => {
+                // Poll once: a future that is ready already did not make the task wait for the
+                // host. The executor polls it again either way (a future may be polled with a
+                // new waker), so it drives the task exactly as before.
+                let poll = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                let fut = match poll {
+                    Poll::Pending => {
+                        self.yielded = true;
+                        fut
+                    }
+                    Poll::Ready(out) => Box::pin(std::future::ready(out)) as HostFuture,
+                };
                 self.state = TaskState::Suspended(co);
                 TaskStep::Wait(fut)
             }

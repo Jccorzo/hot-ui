@@ -32,6 +32,10 @@ fn backend() -> (FakeBackend, Gates) {
             g.borrow_mut().push((n, gate.clone()));
             Ok(gate.wait())
         });
+        // A host future that is ready the moment it is made.
+        t.register_async_fn("api::ready", |_args, _ctx| {
+            Ok(std::future::ready(Ok(HotVal::Int(1))))
+        });
     });
     (backend, gates)
 }
@@ -612,18 +616,81 @@ fn next(cx: &mut App, n: i64) {
     cx.spawn(async move |cx| { next(cx, n + 1); }).detach();
 }
 pub fn start(window: &mut Window, cx: &mut App) { next(cx, 0); }
+
+// Paced by the host: each task waits on a pending host future before spawning the next.
+fn paced(cx: &mut App, n: i64) {
+    cx.spawn(async move |cx| {
+        let _ = fetch(n).await;
+        if n < 40 { paced(cx, n + 1); }
+    })
+    .detach();
+}
+pub fn start_paced(window: &mut Window, cx: &mut App) { paced(cx, 0); }
+
+// Awaits only futures that are ready at once, an interpreted one and a host one: still busy.
+async fn one() -> i64 { 1 }
+fn ready_loop(cx: &mut App, n: i64) {
+    cx.spawn(async move |cx| {
+        let a = one().await;
+        let b = ready().await;
+        ready_loop(cx, n + a + b);
+    })
+    .detach();
+}
+pub fn start_ready(window: &mut Window, cx: &mut App) { ready_loop(cx, 0); }
 "#;
 
+fn chain_limit_error(w: &World) {
+    let errors = w.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let (line, col) = place_of(RESPAWN, "cx.spawn(async move |cx| { next");
+    assert!(
+        errors[0].starts_with(&format!("app.rs:{line}:{col}:")) && errors[0].contains("task chain"),
+        "{errors:?}"
+    );
+}
+
+fn count(w: &World, how: &str) -> usize {
+    w.cx.ended.iter().filter(|e| **e == how).count()
+}
+
 #[test]
-fn a_task_that_spawns_its_successor_forever_ends_at_the_chain_limit() {
+fn a_busy_respawn_loop_stops_at_the_chain_limit_and_tasks_can_be_spawned_again() {
     let mut w = World::with_limits(RESPAWN, EvalLimits::DEFAULT.with_max_task_chain(50));
     w.call("start").expect("starts");
     assert_eq!(w.run(), 0, "the chain ended");
-    assert_eq!(w.cx.ended.iter().filter(|e| **e == "done").count(), 49);
-    assert_eq!(w.cx.ended.iter().filter(|e| **e == "failed").count(), 1);
+    assert_eq!((count(&w, "done"), count(&w, "failed")), (49, 1));
+    chain_limit_error(&w);
+
+    // A new chain starts from the beginning.
+    w.call("start").expect("starts again");
+    assert_eq!(w.run(), 0);
+    assert_eq!((count(&w, "done"), count(&w, "failed")), (98, 2));
+    chain_limit_error(&w);
+}
+
+#[test]
+fn a_respawn_loop_paced_by_host_futures_runs_past_the_chain_limit() {
+    let mut w = World::with_limits(RESPAWN, EvalLimits::DEFAULT.with_max_task_chain(5));
+    w.call("start_paced").expect("starts");
+    for i in 0..=40 {
+        assert_eq!(w.run(), 1, "task {i} waits on its future");
+        w.open(i, Ok(HotVal::Unit));
+    }
+    assert_eq!(w.run(), 0, "the loop ended by itself");
+    assert_eq!((count(&w, "done"), count(&w, "failed")), (41, 0));
+    assert!(w.errors().is_empty(), "{:?}", w.errors());
+}
+
+#[test]
+fn a_respawn_loop_that_awaits_only_ready_futures_counts_as_busy() {
+    let mut w = World::with_limits(RESPAWN, EvalLimits::DEFAULT.with_max_task_chain(30));
+    w.call("start_ready").expect("starts");
+    assert_eq!(w.run(), 0, "the chain ended");
+    assert_eq!((count(&w, "done"), count(&w, "failed")), (29, 1));
     let errors = w.errors();
     assert_eq!(errors.len(), 1, "{errors:?}");
-    let (line, col) = place_of(RESPAWN, "cx.spawn(");
+    let (line, col) = place_of(RESPAWN, "cx.spawn(async move |cx| {\n        let a");
     assert!(
         errors[0].starts_with(&format!("app.rs:{line}:{col}:")) && errors[0].contains("task chain"),
         "{errors:?}"

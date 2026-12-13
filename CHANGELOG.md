@@ -19,7 +19,7 @@
 - Names resolve in the engine before the host table: a function, const or associated function a module declares or imports is no longer answered by a host item registered under a path that ends with the same name (`use a::make; make()` with a host `Other::make`), nor by one registered under the same exact name. The host answers only paths nothing in the engine names, by registered path first, then by its last-segment alias; a path into a loaded engine module that lacks the item is a diagnostic. The order is in the guide under "Host items".
 - A capitalized name imported from a module that is not loaded yet is a diagnostic naming the import, not a unit variant of an unknown type.
 - A sandboxed engine no longer writes guest output to the host's stdout and stderr: `println!`, `eprintln!`, `print!`, `eprint!` and `dbg!` are refused at their place unless the engine has an output sink (`HotEngine::set_output`). The sandbox also refuses paths into `std::io`, `std::os`, `std::thread` and `std::time` (except `Duration`). An engine that is not sandboxed, and `#[hot_ui]` views, print as before.
-- The number of live tasks and the length of a chain of tasks spawning tasks are bounded (`max_live_tasks`, `max_task_chain`): before, a task that spawned its successor ran forever, each step within its fuel. The defaults leave ordinary apps unchanged.
+- The number of live tasks and the length of a busy chain of tasks spawning tasks are bounded (`max_live_tasks`, `max_task_chain`): before, a task that spawned its successor without ever waiting ran forever, each step within its fuel. A loop paced by the host (a task that waits on a timer or I/O before spawning the next) is not counted, and the defaults leave ordinary apps unchanged.
 - A capitalized name a `use` brings in (`use Status::*;` then `Open =>`) is matched as the variant or const it names, not bound as a new variable.
 
 ### Added
@@ -28,7 +28,7 @@
 - `LitIr::UInt`, a literal above `i64::MAX` (`LitIr` is `#[non_exhaustive]`).
 - `HotEngine::remove_module`.
 - `HotEngine::set_output` and `OutputStream`: route guest output to the embedder.
-- `EvalLimits::max_live_tasks` (default 1,024) and `EvalLimits::max_task_chain` (default 10,000,000), with `with_max_live_tasks` and `with_max_task_chain`, and `HotEvalError::LiveTaskLimitExceeded` and `HotEvalError::TaskChainExceeded`: a spawn beyond either is a diagnostic at the `spawn`, on every backend.
+- `EvalLimits::max_live_tasks` (default 1,024) and `EvalLimits::max_task_chain` (default 10,000; only tasks spawned one from another without any of them waiting on a pending host future count, so a loop paced by a timer or I/O is never stopped), with `with_max_live_tasks` and `with_max_task_chain`, and `HotEvalError::LiveTaskLimitExceeded` and `HotEvalError::TaskChainExceeded`: a spawn beyond either is a diagnostic at the `spawn`, on every backend.
 - `HotEngine::set_context_filter` and `ContextKind`: decide which `window` and `cx` methods guest code may call (for example refuse `cx.background_executor()` in a sandboxed engine, so guest code cannot start host timers). Without a filter every method is allowed, as in 0.2.0.
 - `TypeRegistry::lookup` and `TypeRegistry::alias` take a path (`"models::Order"`) as well as a name.
 
