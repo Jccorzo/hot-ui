@@ -145,6 +145,9 @@ pub(super) fn part(kit: &Path) -> KitPart {
                 hot_apply_in_place(el, method, args)
             }
         },
+        style_mut: quote! {
+            KitNode::AccessibleStatefulDiv(el) => ::std::option::Option::Some(#kit::Styled::style(el)),
+        },
         in_place_args: quote! {
             KitNode::AccessibleStatefulDiv(el)
                 if !matches!(

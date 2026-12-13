@@ -9,7 +9,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::args::{Args, NodeCall};
+use crate::args::{Args, NodeCall, StyleBatch};
 use crate::callback::ErasedCallback;
 use crate::diag::HotDiagnostic;
 use crate::value::{HotVal, LocalStateHandle, OpaqueVal};
@@ -129,6 +129,35 @@ pub trait UiBackend: Clone + 'static {
     ) -> Result<Option<RtVal<Self>>, String> {
         let _ = id;
         self.call_fn(path, args.take_vec(), ctx)
+    }
+
+    /// Whether a call of builder method `method` with the constant arguments `args` may be
+    /// applied as part of a [`StyleBatch`], and under which id: the first of the two hooks of
+    /// style fusion. `None` (the default) keeps every call of the method separate.
+    ///
+    /// The compiler finds runs of consecutive builder calls whose arguments are literals; the
+    /// first time a run is reached on an element, the VM asks this for each call, and folds the
+    /// longest prefix of at least two calls the backend declares. Declare only methods whose
+    /// effect on the element depends on nothing but `args`, and only arguments they accept, so
+    /// applying the batch does what the calls one by one would. The answer must depend on
+    /// `method` and `args` alone: the VM keeps it for the backend type.
+    fn style_op(&self, method: &str, args: &[HotVal]) -> Option<u32> {
+        let _ = (method, args);
+        None
+    }
+
+    /// Applies the calls of `batch`, in order, to an element under construction where it
+    /// stands: the second hook of style fusion (see [`UiBackend::style_op`]). `Ok(false)` (the
+    /// default) when it cannot for this element: the element must then be as it was, and the
+    /// calls run one by one.
+    fn apply_style_batch(
+        &self,
+        node: &mut Self::Node,
+        batch: &StyleBatch,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<bool, String> {
+        let _ = (node, batch, ctx);
+        Ok(false)
     }
 
     /// Calls `method` on a host value (an opaque value or an enum the host knows, such as an

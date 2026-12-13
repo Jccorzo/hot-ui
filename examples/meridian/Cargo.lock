@@ -4333,6 +4333,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "hot-ui",
+ "libc",
  "nucleo-matcher",
  "plotters",
  "regex",

@@ -42,6 +42,8 @@ pub(super) struct KitPart {
     pub in_place: TokenStream2,
     /// Arms of `HotCustomNode::apply_method_args` (`KitNode::X(el) => ..`).
     pub in_place_args: TokenStream2,
+    /// Arms of `HotCustomNode::style_mut` (`KitNode::X(el) => Some(..)`).
+    pub style_mut: TokenStream2,
     /// Method names for hints.
     pub methods: Vec<&'static str>,
     /// Function paths for hints.
@@ -60,6 +62,7 @@ impl KitPart {
         self.transition_methods.extend(other.transition_methods);
         self.in_place.extend(other.in_place);
         self.in_place_args.extend(other.in_place_args);
+        self.style_mut.extend(other.style_mut);
         self.methods.extend(other.methods);
         self.fns.extend(other.fns);
     }
@@ -488,6 +491,7 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
         transition_methods,
         in_place,
         in_place_args,
+        style_mut,
         mut methods,
         mut fns,
     } = all;
@@ -546,6 +550,13 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
                 match self {
                     #in_place
                     _ => ::std::result::Result::Ok(false),
+                }
+            }
+
+            fn style_mut(&mut self) -> ::std::option::Option<&mut #kit::StyleRefinement> {
+                match self {
+                    #style_mut
+                    _ => ::std::option::Option::None,
                 }
             }
 

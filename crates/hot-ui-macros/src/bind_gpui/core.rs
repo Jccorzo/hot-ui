@@ -139,6 +139,14 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             /// `hot_ui::UiBackend::node_call`); `Ok(false)` leaves the node and the arguments as
             /// they were. The default takes the arguments into a vector for
             /// `apply_method_in_place`.
+            /// The node's style, when every style method on the node is `Styled` applied to
+            /// it, so a batch of style calls can be applied there at once (see
+            /// `hot_ui::UiBackend::apply_style_batch`). The default is `None`: the calls run one
+            /// by one.
+            fn style_mut(&mut self) -> ::std::option::Option<&mut #gpui::StyleRefinement> {
+                ::std::option::Option::None
+            }
+
             fn apply_method_args(
                 &mut self,
                 method: &str,
@@ -2289,6 +2297,48 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
 
             fn method_id(&self, name: &str) -> ::std::option::Option<u32> {
                 hot_method_id(name)
+            }
+
+            fn style_op(&self, method: &str, args: &[hot_ui::HotVal]) -> ::std::option::Option<u32> {
+                let id = hot_style_id(method)?;
+                // Only arguments the method accepts: it must apply to a scratch style.
+                let mut scratch = #gpui::StyleRefinement::default();
+                match hot_style_by_id(HotStyleMut(&mut scratch), id, method, args.first()) {
+                    ::std::result::Result::Ok(::std::result::Result::Ok(_)) => ::std::option::Option::Some(id),
+                    _ => ::std::option::Option::None,
+                }
+            }
+
+            fn apply_style_batch(
+                &self,
+                node: &mut Self::Node,
+                batch: &hot_ui::StyleBatch,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                use #gpui::Styled as _;
+                if matches!(node, BuiltNode::Div(_) | BuiltNode::StatefulDiv(_))
+                    && batch
+                        .ops()
+                        .iter()
+                        .any(|op| self.intercepts(op.name(), ::std::option::Option::Some(op.id())))
+                {
+                    return ::std::result::Result::Ok(false);
+                }
+                let style = match node {
+                    BuiltNode::Div(d) => d.style(),
+                    BuiltNode::StatefulDiv(s) => s.style(),
+                    BuiltNode::Style(st) => st,
+                    BuiltNode::Custom(c) => match c.style_mut() {
+                        ::std::option::Option::Some(st) => st,
+                        ::std::option::Option::None => return ::std::result::Result::Ok(false),
+                    },
+                    BuiltNode::Any(_) => return ::std::result::Result::Ok(false),
+                };
+                for op in batch.ops() {
+                    // `style_op` declared only style methods, so none is left unapplied.
+                    let _ = hot_style_by_id(HotStyleMut(&mut *style), op.id(), op.name(), op.args().first())?;
+                }
+                ::std::result::Result::Ok(true)
             }
 
             fn fn_id(&self, path: &[::std::string::String]) -> ::std::option::Option<u32> {

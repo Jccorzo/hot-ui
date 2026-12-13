@@ -123,6 +123,9 @@ ops! {
     Return,
     /// Fail with message string `bx`.
     Fail,
+    /// On an element on top of the stack, apply style run `bx` in one backend call when the
+    /// backend folds it, then jump past the calls it applied; else go on with the calls.
+    StyleRun,
 }
 
 impl Op {

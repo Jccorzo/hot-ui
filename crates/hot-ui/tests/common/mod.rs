@@ -13,7 +13,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[cfg(feature = "dev")]
-use hot_ui::{Args, Ctx, HostTable, HotDiagnostic, LocalStateHandle, NodeCall, RtVal, UiBackend};
+use hot_ui::{
+    Args, Ctx, HostTable, HotDiagnostic, LocalStateHandle, NodeCall, RtVal, StyleBatch, UiBackend,
+};
 
 /// Resets the registry for one test.
 #[cfg(feature = "dev")]
@@ -496,6 +498,31 @@ impl UiBackend for FakeBackend {
             }
         }
         Ok(NodeCall::Applied)
+    }
+
+    /// Style fusion: `gap_2` and `p_4` without arguments fold; a `div` takes a batch, any other
+    /// element runs the calls one by one.
+    fn style_op(&self, method: &str, args: &[HotVal]) -> Option<u32> {
+        match method {
+            "gap_2" | "p_4" if args.is_empty() => self.method_id(method),
+            _ => None,
+        }
+    }
+
+    fn apply_style_batch(
+        &self,
+        node: &mut Self::Node,
+        batch: &StyleBatch,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<bool, String> {
+        if node.tag != "div" {
+            return Ok(false);
+        }
+        for op in batch.ops() {
+            node.classes
+                .push(FAST_METHODS[op.id() as usize].to_string());
+        }
+        Ok(true)
     }
 
     fn fn_call(

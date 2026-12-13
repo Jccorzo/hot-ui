@@ -127,6 +127,8 @@ pub(crate) struct Proto {
     pub formats: Vec<FormatDesc>,
     pub pats: Vec<Pat>,
     pub protos: Vec<Rc<Proto>>,
+    /// Runs of builder calls with constant arguments, for [`crate::vm::op::Op::StyleRun`].
+    pub style_runs: Vec<StyleRun>,
     /// The name of each slot, for diagnostics.
     pub slot_names: Vec<Rc<str>>,
     pub nslots: u16,
@@ -283,6 +285,31 @@ pub(crate) struct MethodDesc {
     pub node_in_place: bool,
     /// The backend's [`crate::UiBackend::method_id`] for the name, asked once per backend type.
     pub id: BackendId,
+}
+
+/// The calls of a run of builder calls with literal arguments, from one call to the end of the
+/// run (style fusion: see [`crate::UiBackend::style_op`]).
+pub(crate) struct StyleRun {
+    pub calls: Vec<StyleRunCall>,
+    /// What the backend type that ran this last folds: the batch, the position after its last
+    /// call and how many calls it holds; `None` inside when it folds fewer than two.
+    pub folded: std::cell::RefCell<Option<(std::any::TypeId, Option<FoldedRun>)>>,
+}
+
+/// One call of a [`StyleRun`].
+pub(crate) struct StyleRunCall {
+    /// The call's [`MethodDesc`].
+    pub method: u32,
+    pub args: Box<[HotVal]>,
+    /// The position after the call's instruction.
+    pub end: u32,
+}
+
+/// The calls a backend folds at the start of a [`StyleRun`].
+pub(crate) struct FoldedRun {
+    pub batch: crate::args::StyleBatch,
+    pub end: u32,
+    pub calls: u32,
 }
 
 /// A field read or write.

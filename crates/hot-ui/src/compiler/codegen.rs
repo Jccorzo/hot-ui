@@ -4,7 +4,10 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use super::{CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, Proto, StructDesc};
+use super::{
+    CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, Proto, StructDesc, StyleRun,
+    StyleRunCall,
+};
 use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::*;
@@ -89,6 +92,7 @@ struct Gen<'c, 'a> {
     formats: Vec<FormatDesc>,
     pats: Vec<Pat>,
     protos: Vec<Rc<Proto>>,
+    style_runs: Vec<StyleRun>,
     slot_names: Vec<Rc<str>>,
     nparams: u16,
     captures: Vec<u16>,
@@ -126,6 +130,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             formats: Vec::new(),
             pats: Vec::new(),
             protos: Vec::new(),
+            style_runs: Vec::new(),
             slot_names: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
@@ -170,6 +175,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             formats: self.formats,
             pats: self.pats,
             protos: self.protos,
+            style_runs: self.style_runs,
             nslots: self.slot_names.len() as u16,
             slot_names: self.slot_names,
             nparams: self.nparams,
@@ -1020,6 +1026,28 @@ impl<'c, 'a> Gen<'c, 'a> {
         turbofish: Option<&str>,
         span: Span,
     ) -> R<()> {
+        // A run of calls with literal arguments ending here (`.flex().gap_2().opacity(0.5)`).
+        if literal_call(method, args).is_some() {
+            let mut run = vec![(method, args, turbofish, span)];
+            let mut base = recv;
+            while let ExprKind::MethodCall {
+                recv,
+                method,
+                args,
+                turbofish,
+            } = &base.kind
+            {
+                if literal_call(method, args).is_none() {
+                    break;
+                }
+                run.push((method, args, turbofish.as_deref(), base.span));
+                base = recv;
+            }
+            if run.len() >= 2 {
+                run.reverse();
+                return self.style_run(base, &run);
+            }
+        }
         let argc = self.argc(args.len(), span)?;
         let in_place = MUT_METHODS.contains(&method)
             || (args.is_empty() && matches!(method, "len" | "is_empty"));
@@ -1034,6 +1062,20 @@ impl<'c, 'a> Gen<'c, 'a> {
         for a in args {
             self.expr(a)?;
         }
+        self.emit_method(method, turbofish, argc, mut_local, span)?;
+        Ok(())
+    }
+
+    /// Emits the call of `method` on the receiver and `argc` arguments on the stack; returns
+    /// its [`MethodDesc`] index.
+    fn emit_method(
+        &mut self,
+        method: &str,
+        turbofish: Option<&str>,
+        argc: u8,
+        mut_local: Option<u16>,
+        span: Span,
+    ) -> R<u32> {
         self.methods.push(MethodDesc {
             name: Rc::from(method),
             turbofish: turbofish.map(Rc::from),
@@ -1047,6 +1089,45 @@ impl<'c, 'a> Gen<'c, 'a> {
             self.depth += 1 - i32::from(argc);
         } else {
             self.depth -= i32::from(argc);
+        }
+        Ok(ix)
+    }
+
+    /// `base.m1(..).m2(..)..`, every call with literal arguments: the calls as usual, each but
+    /// the last preceded by a [`Op::StyleRun`] over the rest of the run, which applies the calls
+    /// the backend folds in one call and jumps past them.
+    #[allow(clippy::type_complexity)]
+    fn style_run(&mut self, base: &ExprIr, run: &[(&str, &[ExprIr], Option<&str>, Span)]) -> R<()> {
+        self.expr(base)?;
+        let mut calls = Vec::with_capacity(run.len());
+        let mut runs = Vec::new();
+        for (i, (method, args, turbofish, span)) in run.iter().enumerate() {
+            if run.len() - i >= 2 {
+                let ix = self.style_runs.len();
+                self.style_runs.push(StyleRun {
+                    calls: Vec::new(),
+                    folded: Default::default(),
+                });
+                self.emit(Op::StyleRun, 0, ix as u32, *span)?;
+                runs.push((ix, i));
+            }
+            let argc = self.argc(args.len(), *span)?;
+            for a in args.iter() {
+                self.expr(a)?;
+            }
+            let method_ix = self.emit_method(method, *turbofish, argc, None, *span)?;
+            let values = literal_call(method, args).unwrap_or_default();
+            calls.push((method_ix, values, self.code.len() as u32));
+        }
+        for (ix, from) in runs {
+            self.style_runs[ix].calls = calls[from..]
+                .iter()
+                .map(|(method, args, end)| StyleRunCall {
+                    method: *method,
+                    args: args.clone().into_boxed_slice(),
+                    end: *end,
+                })
+                .collect();
         }
         Ok(())
     }
@@ -1231,6 +1312,34 @@ fn target_field_read(base: &ExprIr, member: &str, span: Span) -> Box<ExprIr> {
         },
         span,
     })
+}
+
+/// The argument values of a call that can take part in a run of builder calls with constant
+/// arguments: every argument a literal (or a negated number literal), and not a method that
+/// works on a local in place or takes a closure.
+fn literal_call(method: &str, args: &[ExprIr]) -> Option<Vec<HotVal>> {
+    if MUT_METHODS.contains(&method)
+        || matches!(
+            method,
+            "len" | "is_empty" | "when" | "when_some" | "when_none" | "map"
+        )
+    {
+        return None;
+    }
+    args.iter()
+        .map(|a| match &a.kind {
+            ExprKind::Lit(l) => Some(lit_value(l)),
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => match &expr.kind {
+                ExprKind::Lit(LitIr::Int(i)) => i.checked_neg().map(HotVal::Int),
+                ExprKind::Lit(LitIr::Float(f)) => Some(HotVal::Float(-f)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn lit_value(l: &LitIr) -> HotVal {

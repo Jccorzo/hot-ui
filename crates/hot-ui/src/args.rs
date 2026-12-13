@@ -1,5 +1,6 @@
-//! The arguments of a host call, borrowed where they stand: [`Args`], and what a builder method
-//! applied through [`UiBackend::node_call`] did: [`NodeCall`].
+//! The arguments of a host call, borrowed where they stand: [`Args`]; what a builder method
+//! applied through [`UiBackend::node_call`] did: [`NodeCall`]; and a run of constant style calls
+//! applied as one: [`StyleBatch`].
 //!
 //! A value of [`RtVal`] is as large as its largest variant (an element under construction), so
 //! collecting a call's arguments into a `Vec<RtVal<B>>` copies a whole element per argument. The
@@ -191,4 +192,51 @@ pub enum NodeCall<B: UiBackend> {
     /// The backend does not apply this method here: the element and the arguments are as they
     /// were, and the call goes to [`UiBackend::node_method`].
     Declined,
+}
+
+/// A run of consecutive builder calls with constant arguments that the backend declared
+/// foldable ([`UiBackend::style_op`]), applied in one call ([`UiBackend::apply_style_batch`]).
+pub struct StyleBatch {
+    ops: Box<[StyleOp]>,
+}
+
+impl StyleBatch {
+    pub(crate) fn new(ops: Vec<StyleOp>) -> Self {
+        StyleBatch {
+            ops: ops.into_boxed_slice(),
+        }
+    }
+
+    /// The calls, in source order.
+    pub fn ops(&self) -> &[StyleOp] {
+        &self.ops
+    }
+}
+
+/// One call of a [`StyleBatch`].
+pub struct StyleOp {
+    id: u32,
+    name: Rc<str>,
+    args: Box<[HotVal]>,
+}
+
+impl StyleOp {
+    pub(crate) fn new(id: u32, name: Rc<str>, args: Box<[HotVal]>) -> Self {
+        StyleOp { id, name, args }
+    }
+
+    /// The id [`UiBackend::style_op`] gave the call.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The method's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The constant arguments.
+    pub fn args(&self) -> &[HotVal] {
+        &self.args
+    }
 }

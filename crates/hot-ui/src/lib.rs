@@ -63,7 +63,7 @@ pub use value::{
 };
 
 #[cfg(feature = "vm")]
-pub use args::{Args, NodeCall};
+pub use args::{Args, NodeCall, StyleBatch, StyleOp};
 #[cfg(feature = "vm")]
 pub use backend::{
     invoke_event_closure, Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin,

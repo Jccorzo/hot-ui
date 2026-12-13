@@ -13,10 +13,23 @@ pub struct VmStats {
     pub field_hits: u64,
     /// Field reads that looked the field up by name.
     pub field_misses: u64,
+    /// Builder calls applied as part of a fused style batch (not counted in `in_place`).
+    pub fused: u64,
+    /// Fused style batches applied (one backend call each).
+    pub batches: u64,
 }
 
 thread_local! {
-    static STATS: Cell<VmStats> = const { Cell::new(VmStats { in_place: 0, node_calls: 0, field_hits: 0, field_misses: 0 }) };
+    static STATS: Cell<VmStats> = const {
+        Cell::new(VmStats {
+            in_place: 0,
+            node_calls: 0,
+            field_hits: 0,
+            field_misses: 0,
+            fused: 0,
+            batches: 0,
+        })
+    };
 }
 
 fn bump(f: impl FnOnce(&mut VmStats)) {
@@ -33,11 +46,19 @@ pub(crate) fn add_in_place(n: u64) {
     }
 }
 
-pub(crate) fn add_run(node_calls: u64, field_hits: u64, field_misses: u64) {
+pub(crate) fn add_run(
+    node_calls: u64,
+    field_hits: u64,
+    field_misses: u64,
+    fused: u64,
+    batches: u64,
+) {
     bump(|s| {
         s.node_calls += node_calls;
         s.field_hits += field_hits;
         s.field_misses += field_misses;
+        s.fused += fused;
+        s.batches += batches;
     });
 }
 
@@ -45,4 +66,20 @@ pub(crate) fn add_run(node_calls: u64, field_hits: u64, field_misses: u64) {
 #[doc(hidden)]
 pub fn take() -> VmStats {
     STATS.with(|s| s.replace(VmStats::default()))
+}
+
+thread_local! {
+    static FUSION: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Turns style fusion (see `UiBackend::style_op`) on or off for the VM on this thread, and
+/// returns the previous setting. On by default; off runs every builder call on its own, which is
+/// what the fused path is compared with.
+#[doc(hidden)]
+pub fn set_style_fusion(on: bool) -> bool {
+    FUSION.with(|f| f.replace(on))
+}
+
+pub(crate) fn style_fusion() -> bool {
+    FUSION.with(Cell::get)
 }

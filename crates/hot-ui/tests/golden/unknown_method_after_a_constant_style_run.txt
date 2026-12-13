@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:6:5: unknown method `.gap_22()` on FakeNode (Did you mean '.gap_2()'?)

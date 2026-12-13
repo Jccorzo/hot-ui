@@ -289,6 +289,8 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     node_calls: u64,
     field_hits: u64,
     field_misses: u64,
+    fused: u64,
+    batches: u64,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -326,6 +328,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             node_calls: 0,
             field_hits: 0,
             field_misses: 0,
+            fused: 0,
+            batches: 0,
         }
     }
 
@@ -334,7 +338,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let frames = std::mem::take(&mut self.frames);
         let iters = std::mem::take(&mut self.iters);
         stats::add_in_place(self.in_place_hits);
-        stats::add_run(self.node_calls, self.field_hits, self.field_misses);
+        stats::add_run(
+            self.node_calls,
+            self.field_hits,
+            self.field_misses,
+            self.fused,
+            self.batches,
+        );
         put_scratch(Scratch {
             stack,
             frames,
@@ -1154,6 +1164,53 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         continue 'frames;
                     }
+                    Op::StyleRun => {
+                        let Some(Slot::Node(_)) = self.stack.last() else {
+                            continue;
+                        };
+                        if !stats::style_fusion() {
+                            continue;
+                        }
+                        let run = &proto.style_runs[bx];
+                        let ty = AnyTypeId::of::<B>();
+                        if !matches!(&*run.folded.borrow(), Some((t, _)) if *t == ty) {
+                            let folded = self.fold_run(&proto, run);
+                            *run.folded.borrow_mut() = Some((ty, folded));
+                        }
+                        let folded = run.folded.borrow();
+                        let Some((_, Some(f))) = &*folded else {
+                            continue;
+                        };
+                        let Vm {
+                            stack,
+                            window,
+                            cx,
+                            backend,
+                            ..
+                        } = self;
+                        let Some(Slot::Node(node)) = stack.last_mut() else {
+                            unreachable!("checked above")
+                        };
+                        let mut ctx = Ctx {
+                            window: window.as_deref_mut(),
+                            cx: &mut **cx,
+                            backend: *backend,
+                        };
+                        match backend.apply_style_batch(node, &f.batch, &mut ctx) {
+                            Ok(true) => {
+                                self.fused += u64::from(f.calls);
+                                self.batches += 1;
+                                pc = f.end as usize;
+                            }
+                            Ok(false) => {}
+                            Err(msg) => {
+                                let name = f.batch.ops()[0].name().to_string();
+                                drop(folded);
+                                let span = proto.span_at(pc - 1);
+                                return Err(self.node_method_error(span, &name, msg));
+                            }
+                        }
+                    }
                     Op::Fail => {
                         let msg = proto.strs[bx].to_string();
                         return self.fail(proto.span_at(pc - 1), msg);
@@ -1395,6 +1452,33 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         rt::ctor_call(self, segs, args, span).map(CallOut::Value)
+    }
+
+    /// The calls at the start of `run` the backend folds, when there are at least two.
+    fn fold_run(
+        &self,
+        proto: &Proto,
+        run: &crate::compiler::StyleRun,
+    ) -> Option<crate::compiler::FoldedRun> {
+        let mut ops = Vec::new();
+        let mut end = 0;
+        for call in &run.calls {
+            let name = &proto.methods[call.method as usize].name;
+            let Some(id) = self.backend.style_op(name, &call.args) else {
+                break;
+            };
+            ops.push(crate::args::StyleOp::new(
+                id,
+                name.clone(),
+                call.args.clone(),
+            ));
+            end = call.end;
+        }
+        (ops.len() >= 2).then(|| crate::compiler::FoldedRun {
+            calls: ops.len() as u32,
+            batch: crate::args::StyleBatch::new(ops),
+            end,
+        })
     }
 
     /// The diagnostic for a builder method the backend refused: an unknown one gets a "did you

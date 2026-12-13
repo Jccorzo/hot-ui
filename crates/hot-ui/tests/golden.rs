@@ -333,6 +333,23 @@ const VIEWS: &[(&str, &str, &str)] = &[
     ),
     ("unknown builder method", "", "    div().gap_22().into_any_element()"),
     (
+        "constant style runs",
+        "",
+        r#"
+    h_flex()
+        .gap_2()
+        .p_4()
+        .child(div().gap_2().p_4().id("fused").p_4().gap_2().child("a"))
+        .child(div().p_4().gap_2().child("b").gap_2().p_4())
+        .into_any_element()
+    "#,
+    ),
+    (
+        "unknown method after a constant style run",
+        "",
+        "    div().p_4().gap_2().gap_22().into_any_element()",
+    ),
+    (
         "keyed state counter",
         "",
         r#"
@@ -543,9 +560,31 @@ const MORE_CASES: &[(&str, &str, &str, &str)] = &[
 
 #[test]
 fn the_corpus_matches_its_snapshots() {
+    let _ = hot_ui::vm::stats::take();
+    corpus_matches_its_snapshots();
+    // The test backend applies styles and children in place: the snapshots were written by an
+    // interpreter that moved every element, so they also check that both ways agree. It also
+    // folds runs of constant style calls on a `div` into one batch.
+    let stats = hot_ui::vm::stats::take();
+    assert!(stats.in_place > 0 && stats.node_calls > 0, "{stats:?}");
+    assert!(stats.batches > 0 && stats.fused > 0, "{stats:?}");
+}
+
+/// Style fusion off: every builder call on its own renders the same trees and reports the same
+/// diagnostics as the fused runs.
+#[test]
+fn the_corpus_matches_its_snapshots_without_style_fusion() {
+    let was = hot_ui::vm::stats::set_style_fusion(false);
+    let _ = hot_ui::vm::stats::take();
+    corpus_matches_its_snapshots();
+    hot_ui::vm::stats::set_style_fusion(was);
+    let stats = hot_ui::vm::stats::take();
+    assert_eq!((stats.batches, stats.fused), (0, 0), "{stats:?}");
+}
+
+fn corpus_matches_its_snapshots() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    let _ = hot_ui::vm::stats::take();
     let mut failures = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut record = |name: &str, res: Option<String>| {
@@ -571,8 +610,4 @@ fn the_corpus_matches_its_snapshots() {
         assert!(names.contains(stem), "snapshot {file} has no case");
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    // The test backend applies styles and children in place: the snapshots above were written
-    // by an interpreter that moved every element, so they also check that both ways agree.
-    let stats = hot_ui::vm::stats::take();
-    assert!(stats.in_place > 0 && stats.node_calls > 0, "{stats:?}");
 }
