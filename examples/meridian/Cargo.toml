@@ -61,6 +61,10 @@ name = "style_fusion"
 required-features = ["capture", "hot-ui"]
 
 [[test]]
+name = "hot_state"
+required-features = ["capture", "hot-ui"]
+
+[[test]]
 name = "embedded_engine"
 required-features = ["capture", "hot-ui-vm"]
 

@@ -272,6 +272,15 @@ fn collect_items_mode(
                 out.aliases
                     .push((name, crate::types::TypeHint::from_syn(&alias.ty)));
             }
+            syn::Item::Use(u) if !engine => {
+                collect_use(
+                    &u.tree,
+                    &mut Vec::new(),
+                    u.leading_colon.is_some(),
+                    false,
+                    &mut out.file_uses,
+                );
+            }
             syn::Item::Use(u) if engine => {
                 let mut imports = Vec::new();
                 collect_use(

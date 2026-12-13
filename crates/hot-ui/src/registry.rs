@@ -249,6 +249,9 @@ struct RegistryInner {
     registered_paths: HashMap<(&'static str, &'static str), PathBuf>,
     /// Index from `#[hot_ui]` function name to defining source path(s) for lazy cross-file load.
     registered_fns_by_name: HashMap<String, Vec<PathBuf>>,
+    /// `module_path!()` of each file a `#[hot_ui]` function was registered from: what a
+    /// cross-file call path is matched against.
+    module_paths: HashMap<PathBuf, &'static str>,
     /// All canonical files that have ever been registered or loaded.
     known_files: HashSet<PathBuf>,
     /// Monotonic sequence counter for ordering diagnostics across files and functions.
@@ -503,6 +506,7 @@ impl HotRegistry {
         if let Ok(mut g) = self.inner.write() {
             g.registered_paths.insert(cache_key, resolved.clone());
             g.known_files.insert(resolved.clone());
+            g.module_paths.insert(resolved.clone(), meta.module_path);
             let entry = g
                 .registered_fns_by_name
                 .entry(meta.name.to_string())
@@ -627,26 +631,44 @@ impl HotRegistry {
 
     /// A `#[hot_ui]` function of another file (by bare name, or `mod_name::name` for an adjacent
     /// module file), with the scope it runs in. Loads the defining file on first use.
-    pub(crate) fn sibling_scoped(
+    pub(crate) fn sibling_scoped(&self, caller_file: &Path, segs: &[String]) -> Option<ScopedFn> {
+        self.sibling_target(caller_file, segs).ok().flatten()
+    }
+
+    /// The `#[hot_ui]` function of another file that the call path `segs` in `caller_file`
+    /// names, with the scope it runs in, loading the defining file on first use. The file is
+    /// chosen by the path (`rows_a::rows`, `super::rows_a::rows`) or by the caller's `use` of
+    /// the name, never by which file was loaded last: `Err` when several loaded files define the
+    /// name and nothing tells them apart.
+    pub(crate) fn sibling_target(
         &self,
         caller_file: &Path,
         segs: &[String],
-    ) -> Option<(Arc<FileScope>, Arc<HotFnIr>)> {
+    ) -> Result<Option<ScopedFn>, String> {
         if self.generation() == 0 {
-            return None;
+            return Ok(None);
         }
-        let name = segs.last()?.as_str();
-        let lazy_candidates: Vec<PathBuf> = {
-            let g = self.inner.read().ok()?;
+        if segs.is_empty() {
+            return Ok(None);
+        }
+        let (target, lazy_candidates) = {
+            let Ok(g) = self.inner.read() else {
+                return Ok(None);
+            };
+            // The name as the defining file declares it (`use b::label as shout`: `label`).
+            let target = CallTarget::new(g.scope(caller_file).map(Arc::as_ref), segs);
+            let name = target.name.as_str();
             if let Some(paths) = g.entry_index.get(name) {
-                let path = paths.iter().find(|p| *p == caller_file).or(paths.first());
-                if let Some(scope) = path.and_then(|p| g.scope(p)) {
-                    if let Some(ir) = scope.entry_fn(name) {
-                        return Some((scope.clone(), ir.clone()));
+                if let Some(path) = target.pick(&g, caller_file, paths)? {
+                    if let Some(scope) = g.scope(&path) {
+                        if let Some(ir) = scope.entry_fn(name) {
+                            return Ok(Some((scope.clone(), ir.clone())));
+                        }
                     }
                 }
             }
-            g.registered_fns_by_name
+            let unloaded: Vec<PathBuf> = g
+                .registered_fns_by_name
                 .get(name)
                 .map(|paths| {
                     paths
@@ -655,13 +677,35 @@ impl HotRegistry {
                         .cloned()
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // The files the path names first; any file defining the name when none is.
+            let named: Vec<PathBuf> = unloaded
+                .iter()
+                .filter(|p| target.names(&g, p))
+                .cloned()
+                .collect();
+            let lazy = if named.is_empty() { unloaded } else { named };
+            (target, lazy)
         };
-        let from_file = |path: &Path| -> Option<(Arc<FileScope>, Arc<HotFnIr>)> {
+        let name = target.name.as_str();
+        let from_file = |path: &Path| -> Option<ScopedFn> {
             let scope = self.file_scope(path)?;
             let ir = scope.resolve_fn(&[name.to_string()])?.ok()?.clone();
             Some((scope, ir))
         };
+        Ok(self.lazy_sibling(caller_file, segs, lazy_candidates, from_file))
+    }
+
+    /// The defining file of a cross-file call that is not loaded yet: one of `candidates`, or
+    /// the module file next to the caller that a qualified path names.
+    fn lazy_sibling(
+        &self,
+        caller_file: &Path,
+        segs: &[String],
+        candidates: Vec<PathBuf>,
+        from_file: impl Fn(&Path) -> Option<ScopedFn>,
+    ) -> Option<ScopedFn> {
+        let lazy_candidates = candidates;
         for candidate in lazy_candidates {
             if self.lazy_load_file(&candidate) {
                 if let Some(found) = from_file(&candidate) {
@@ -803,6 +847,9 @@ impl HotRegistry {
 
     /// Reloads a `.rs` file from disk, parsing and lowering every `#[hot_ui]` function in it.
     pub fn reload_file(&self, path: &Path) -> Result<u64, HotDiagnostic> {
+        // Taken before reading: a reload that read the file earlier never replaces one that
+        // read it later, however the two interleave across threads.
+        let read_at = crate::scope::next_scope_version();
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let source = std::fs::read_to_string(&canonical).map_err(|e| HotDiagnostic {
             file: canonical.clone(),
@@ -811,7 +858,7 @@ impl HotRegistry {
             message: format!("could not read source file: {e}"),
             hint: None,
         })?;
-        self.reload_source_inner(&canonical, &source, true)
+        self.reload_read_at(&canonical, &source, true, read_at)
     }
 
     /// Parses `source` as if `path` were saved on disk, updating every `#[hot_ui]` function in
@@ -886,6 +933,26 @@ impl HotRegistry {
         source: &str,
         emit_wake: bool,
     ) -> Result<u64, HotDiagnostic> {
+        self.reload_read_at(path, source, emit_wake, crate::scope::next_scope_version())
+    }
+
+    /// Whether a newer read of `path` than `read_at` is installed already.
+    fn superseded(&self, path: &Path, read_at: u64) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .is_some_and(|g| g.scope(path).is_some_and(|s| s.version() > read_at))
+    }
+
+    /// Reloads `path` from `source`, read at `read_at`: one installs only if no later read of
+    /// the file is installed (an earlier read finishing last leaves the newer text in place).
+    fn reload_read_at(
+        &self,
+        path: &Path,
+        source: &str,
+        emit_wake: bool,
+        read_at: u64,
+    ) -> Result<u64, HotDiagnostic> {
         // Fast skip for regular `.rs` files that contain no `#[hot_ui]` attribute and have no
         // previously loaded hot functions (avoids running `syn::parse_file` on multi-thousand-line
         // non-hot files on save).
@@ -904,6 +971,9 @@ impl HotRegistry {
         let (mut scope, errors) = match crate::lower::lower_file_scope(path, source) {
             Ok(lowered) => lowered,
             Err(diag) => {
+                if self.superseded(path, read_at) {
+                    return Ok(self.generation());
+                }
                 // Syntax error: the file's current scope stays as it is, and the diagnostic is
                 // recorded for this file only (leaving other files' diagnostics untouched).
                 eprintln!("[hot-ui] {}", diag.one_line());
@@ -923,8 +993,13 @@ impl HotRegistry {
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let first_err = errors.first().cloned();
+        scope.set_version(read_at);
         let new_gen = {
             let mut g = self.inner.write().expect("hot-ui registry lock poisoned");
+            if g.scope(path).is_some_and(|s| s.version() > read_at) {
+                // A later read of this file is installed: this older text changes nothing.
+                return Ok(g.generation);
+            }
             if scope.entry_count() > 0 {
                 g.generation = g.generation.wrapping_add(1);
                 g.last_reload_ms = elapsed_ms;
@@ -980,6 +1055,155 @@ impl HotRegistry {
     }
 }
 
+/// A function together with the file scope it was read from.
+type ScopedFn = (Arc<FileScope>, Arc<HotFnIr>);
+
+/// The module a cross-file call path names, as far as the path and the caller's `use`s tell.
+struct CallTarget {
+    /// The function's name.
+    name: String,
+    /// The module segments before the name, after the caller's imports are applied, without
+    /// leading `crate`, `self` and `super` (`["ui", "rows_a"]` for `crate::ui::rows_a::rows`).
+    module: Vec<String>,
+    /// `self::name`: the caller's own file.
+    own_file: bool,
+    /// For a bare name the caller does not import by name: the modules its glob imports name.
+    globs: Vec<Vec<String>>,
+}
+
+impl CallTarget {
+    fn new(caller: Option<&FileScope>, segs: &[String]) -> Self {
+        let mut full = segs.to_vec();
+        if let (Some(scope), Some(first)) = (caller, segs.first()) {
+            let named = |i: &&crate::resolve::Import| i.local.as_ref() == Some(first);
+            if let Some(imported) = scope.file_uses().iter().find(named) {
+                full = imported.path.clone();
+                full.extend(segs[1..].iter().cloned());
+            }
+        }
+        let name = full.pop().unwrap_or_default();
+        let own_file = full.len() == 1 && full[0] == "self";
+        let module = strip_relative(&full);
+        let globs = match caller {
+            Some(scope) if segs.len() == 1 && module.is_empty() => scope
+                .file_uses()
+                .iter()
+                .filter(|i| i.local.is_none())
+                .map(|i| strip_relative(&i.path))
+                .filter(|m| !m.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        CallTarget {
+            name,
+            module,
+            own_file,
+            globs,
+        }
+    }
+
+    /// Whether the file at `path` can be the module the call names.
+    fn names(&self, g: &RegistryInner, path: &Path) -> bool {
+        if !self.module.is_empty() {
+            return module_matches(g, path, &self.module) > 0;
+        }
+        self.globs.is_empty() || self.globs.iter().any(|m| module_matches(g, path, m) > 0)
+    }
+
+    /// The one file of `paths` (the loaded files defining the name) that the call names: the
+    /// caller's own file when it is one of them, else the one the module path or a glob import
+    /// matches best (a file in the caller's directory winning a tie). `Err` when several remain.
+    fn pick(
+        &self,
+        g: &RegistryInner,
+        caller_file: &Path,
+        paths: &[PathBuf],
+    ) -> Result<Option<PathBuf>, String> {
+        if self.own_file || (self.module.is_empty() && paths.iter().any(|p| p == caller_file)) {
+            return Ok(paths.iter().find(|p| *p == caller_file).cloned());
+        }
+        let score = |p: &PathBuf| -> usize {
+            if !self.module.is_empty() {
+                module_matches(g, p, &self.module)
+            } else if self.globs.is_empty() {
+                1
+            } else {
+                self.globs
+                    .iter()
+                    .map(|m| module_matches(g, p, m))
+                    .max()
+                    .unwrap_or(0)
+            }
+        };
+        let best = paths.iter().map(score).max().unwrap_or(0);
+        if best == 0 {
+            // No file is the module the path names (a re-export, say): the one file that
+            // defines the name, as before; several are ambiguous.
+            return match paths {
+                [one] => Ok(Some(one.clone())),
+                _ => Err(self.ambiguous(paths.iter())),
+            };
+        }
+        let mut found: Vec<&PathBuf> = paths.iter().filter(|p| score(p) == best).collect();
+        if found.len() > 1 {
+            let near: Vec<&PathBuf> = found
+                .iter()
+                .copied()
+                .filter(|p| p.parent() == caller_file.parent())
+                .collect();
+            if !near.is_empty() {
+                found = near;
+            }
+        }
+        match found.as_slice() {
+            [one] => Ok(Some((*one).clone())),
+            many => Err(self.ambiguous(many.iter().copied())),
+        }
+    }
+
+    fn ambiguous<'p>(&self, paths: impl Iterator<Item = &'p PathBuf>) -> String {
+        let mut files: Vec<String> = paths.map(|p| p.display().to_string()).collect();
+        files.sort();
+        format!(
+            "`{}` is defined in several watched files ({}); call it by its module path",
+            self.name,
+            files.join(", ")
+        )
+    }
+}
+
+/// `path` without its leading `crate`, `self` and `super` segments.
+fn strip_relative(path: &[String]) -> Vec<String> {
+    path.iter()
+        .skip_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+        .cloned()
+        .collect()
+}
+
+/// How many trailing segments of `module` the module of the file at `path` ends with (0 when
+/// it is not that module): by the `module_path!()` its `#[hot_ui]` functions registered, else
+/// by its file name (`rows_a.rs`, or `rows_a/mod.rs`).
+fn module_matches(g: &RegistryInner, path: &Path, module: &[String]) -> usize {
+    let own: Vec<String> = match g.module_paths.get(path) {
+        Some(mp) => mp.split("::").map(str::to_string).collect(),
+        None => file_module(path).into_iter().collect(),
+    };
+    own.iter()
+        .rev()
+        .zip(module.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// The module name a file declares by its name: its stem, or its directory for `mod.rs`.
+fn file_module(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if matches!(stem, "mod" | "lib" | "main") {
+        return path.parent()?.file_name()?.to_str().map(str::to_string);
+    }
+    Some(stem.to_string())
+}
+
 /// Convenience helper returning the latest hot-reload diagnostic from the global registry.
 pub fn latest_diagnostic() -> Option<HotDiagnostic> {
     HotRegistry::global().latest_diagnostic()
@@ -1017,6 +1241,41 @@ mod tests {
         assert_eq!(closest_match("gap_22", methods), Some("gap_2"));
         assert_eq!(closest_match("roundd_md", methods), Some("rounded_md"));
         assert_eq!(closest_match("completely_unrelated_xyz", methods), None);
+    }
+
+    #[test]
+    fn a_reload_that_read_the_file_earlier_never_replaces_a_later_one() {
+        let reg = HotRegistry::new();
+        let path = PathBuf::from("/virtual/read_order.rs");
+        let body = |reg: &HotRegistry| {
+            let scope = reg.file_scope(&path).expect("loaded");
+            format!("{:?}", scope.entry_fn("demo").expect("demo").body)
+        };
+        // Two reloads of one file interleave: the first reads the old text, the second the new
+        // one, and the second finishes first.
+        let old_read = crate::scope::next_scope_version();
+        let new_read = crate::scope::next_scope_version();
+        reg.reload_read_at(&path, "#[hot_ui] fn demo() -> i64 { 2 }", false, new_read)
+            .unwrap();
+        let installed = body(&reg);
+        let gen = reg.generation();
+        assert_eq!(
+            reg.reload_read_at(&path, "#[hot_ui] fn demo() -> i64 { 1 }", false, old_read),
+            Ok(gen),
+            "the older read changes nothing"
+        );
+        assert_eq!(body(&reg), installed);
+        assert_eq!(reg.generation(), gen);
+        // Its syntax errors are stale too.
+        assert_eq!(
+            reg.reload_read_at(&path, "#[hot_ui] fn demo( {", false, old_read),
+            Ok(gen)
+        );
+        assert!(reg.all_diagnostics().is_empty());
+        // A later read replaces it as usual.
+        reg.reload_source_inner(&path, "#[hot_ui] fn demo() -> i64 { 3 }", false)
+            .unwrap();
+        assert_ne!(body(&reg), installed);
     }
 
     #[test]

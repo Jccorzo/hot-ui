@@ -70,13 +70,16 @@ pub struct FileScope {
     types: Vec<TypeDecl>,
     aliases: Vec<(String, TypeHint)>,
     uses: HashMap<String, Vec<String>>,
+    /// A watched file's `use`s (an embedded engine's module keeps them in `uses`/`imports`).
+    file_uses: Vec<Import>,
     /// Every `use`, globs included, with its place (embedded engines only).
     imports: Vec<Import>,
     /// The names of the inline `mod name { .. }` blocks, whose items belong to the file.
     inline_mods: Vec<String>,
 }
 
-fn next_scope_version() -> u64 {
+/// The next version in this process's order of scopes (see [`FileScope::version`]).
+pub(crate) fn next_scope_version() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -97,6 +100,7 @@ impl FileScope {
             types: Vec::new(),
             aliases: Vec::new(),
             uses: HashMap::new(),
+            file_uses: Vec::new(),
             imports: Vec::new(),
             inline_mods: Vec::new(),
         }
@@ -115,6 +119,12 @@ impl FileScope {
     /// The `use` imports: local name to full path.
     pub fn uses(&self) -> &HashMap<String, Vec<String>> {
         &self.uses
+    }
+
+    /// A watched file's `use`s (globs included), which pick the file a cross-file call reaches.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    pub(crate) fn file_uses(&self) -> &[Import] {
+        &self.file_uses
     }
 
     /// Every `use` (globs included) with its place, in source order.
@@ -162,6 +172,14 @@ impl FileScope {
     /// The registry generation this scope was installed at.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Orders this scope by when its source was read (a version from
+    /// [`next_scope_version`] taken before reading), so the newest read wins over a slower
+    /// reload of older text.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    pub(crate) fn set_version(&mut self, version: u64) {
+        self.version = version;
     }
 
     #[cfg_attr(not(feature = "dev"), allow(dead_code))]
@@ -313,6 +331,8 @@ pub(crate) struct ScopeBuilder {
     pub(crate) uses: HashMap<String, Vec<String>>,
     pub(crate) imports: Vec<Import>,
     pub(crate) inline_mods: Vec<String>,
+    /// A watched file's top-level `use`s: what tells its cross-file calls apart.
+    pub(crate) file_uses: Vec<Import>,
 }
 
 impl ScopeBuilder {
@@ -334,6 +354,7 @@ impl ScopeBuilder {
         self.uses.extend(more.uses);
         self.imports.extend(more.imports);
         self.inline_mods.extend(more.inline_mods);
+        self.file_uses.extend(more.file_uses);
     }
 
     pub(crate) fn build(self, path: &Path) -> FileScope {
@@ -365,6 +386,7 @@ impl ScopeBuilder {
         scope.uses = self.uses;
         scope.imports = self.imports;
         scope.inline_mods = self.inline_mods;
+        scope.file_uses = self.file_uses;
         scope
     }
 }

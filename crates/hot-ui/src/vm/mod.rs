@@ -1976,12 +1976,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             #[cfg(feature = "dev")]
             if let Some(shared) = module.engine().filter(|s| s.is_registry()) {
-                if let Some((scope, ir)) =
-                    crate::registry::HotRegistry::global().sibling_scoped(&module.file, segs)
-                {
-                    let m = crate::engine::module_for_scope(&shared, &scope);
-                    let p = m.proto(&ir).map_err(Flow::Err)?;
-                    return Ok(CallOut::Fn(m, p, args));
+                match crate::registry::HotRegistry::global().sibling_target(&module.file, segs) {
+                    Ok(Some((scope, ir))) => {
+                        let m = crate::engine::module_for_scope(&shared, &scope);
+                        let p = m.proto(&ir).map_err(Flow::Err)?;
+                        return Ok(CallOut::Fn(m, p, args));
+                    }
+                    Ok(None) => {}
+                    Err(why) => return self.fail(span, why),
                 }
             }
             if let (Some(shared), [ty, f]) = (module.engine(), segs) {

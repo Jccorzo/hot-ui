@@ -72,6 +72,8 @@ fn render_orders(props: &OrdersProps, window: &mut Window, cx: &mut App) -> AnyE
 - A helper that uses something the interpreter does not run (an `unsafe` block, a syntax it does not support) does not fail the save. It fails only when a view calls it, with a diagnostic at the call that names the helper and the reason. Methods that take `self` are not interpreted; give the view an associated function instead.
 - Helpers can recurse, up to the call-depth limit (see below).
 
+- A view calls a `#[hot_ui]` function of another watched file as Rust does: by its module path (`rows_a::rows(..)`, `super::rows_b::rows(..)`, `crate::ui::rows_b::rows(..)`) or by a name its `use` brings in (`use super::rows_b::rows;`, a glob, a rename). The file is the one that path names, whatever order the files were reloaded in. A bare name that several watched files define and nothing tells apart is a diagnostic at the call.
+
 ## Expose your own helpers
 
 Anything a view calls from other files besides GPUI builders (theme tokens, icon enums, shared helper functions, custom widgets) has to be registered with the interpreter in `register_host_setup`. Use `#[derive(HotWidget)]` plus `register_widget::<W>(table)` for widgets, and the `HostTable` registration methods for constants and functions. An unregistered call fails as a diagnostic, never as a panic.
