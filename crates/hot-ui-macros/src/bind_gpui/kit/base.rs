@@ -145,6 +145,21 @@ pub(super) fn part(kit: &Path) -> KitPart {
                 hot_apply_in_place(el, method, args)
             }
         },
+        in_place_args: quote! {
+            KitNode::AccessibleStatefulDiv(el)
+                if !matches!(
+                    method,
+                    "test_support"
+                        | "tooltip"
+                        | "context_menu"
+                        | "overflow_y_scrollbar"
+                        | "overflow_x_scrollbar"
+                        | "overflow_scrollbar"
+                ) =>
+            {
+                hot_apply_in_place_args(el, method, args)
+            }
+        },
         methods: vec![
             "test_support",
             "tooltip",

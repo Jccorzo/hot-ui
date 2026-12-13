@@ -40,6 +40,8 @@ pub(super) struct KitPart {
     pub transition_methods: Vec<&'static str>,
     /// Arms of `HotCustomNode::apply_method_in_place` (`KitNode::X(el) => ..`).
     pub in_place: TokenStream2,
+    /// Arms of `HotCustomNode::apply_method_args` (`KitNode::X(el) => ..`).
+    pub in_place_args: TokenStream2,
     /// Method names for hints.
     pub methods: Vec<&'static str>,
     /// Function paths for hints.
@@ -57,6 +59,7 @@ impl KitPart {
         self.transitions.extend(other.transitions);
         self.transition_methods.extend(other.transition_methods);
         self.in_place.extend(other.in_place);
+        self.in_place_args.extend(other.in_place_args);
         self.methods.extend(other.methods);
         self.fns.extend(other.fns);
     }
@@ -484,6 +487,7 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
         transitions,
         transition_methods,
         in_place,
+        in_place_args,
         mut methods,
         mut fns,
     } = all;
@@ -542,6 +546,28 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
                 match self {
                     #in_place
                     _ => ::std::result::Result::Ok(false),
+                }
+            }
+
+            fn apply_method_args(
+                &mut self,
+                method: &str,
+                args: &mut hot_ui::Args<'_, GpuiBackend>,
+                ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                match self {
+                    #in_place_args
+                    _ => {
+                        let mut vals = args.take_vec();
+                        match self.apply_method_in_place(method, &mut vals, ctx) {
+                            ::std::result::Result::Ok(true) => ::std::result::Result::Ok(true),
+                            ::std::result::Result::Ok(false) => {
+                                args.restore(vals);
+                                ::std::result::Result::Ok(false)
+                            }
+                            ::std::result::Result::Err(e) => ::std::result::Result::Err(e),
+                        }
+                    }
                 }
             }
         }

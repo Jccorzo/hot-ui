@@ -15,7 +15,7 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod op;
-mod slot;
+pub(crate) mod slot;
 pub mod stats;
 
 use slot::Slot;
@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
+use crate::args::{Args, NodeCall};
 use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, Proto};
@@ -237,7 +238,6 @@ struct Scratch<B: UiBackend> {
     stack: Vec<Slot<B>>,
     frames: Vec<Frame>,
     iters: Vec<Iter<B>>,
-    args: Vec<RtVal<B>>,
 }
 
 thread_local! {
@@ -253,7 +253,6 @@ fn take_scratch<B: UiBackend>() -> Scratch<B> {
             stack: Vec::with_capacity(256),
             frames: Vec::with_capacity(16),
             iters: Vec::new(),
-            args: Vec::new(),
         })
 }
 
@@ -261,7 +260,6 @@ fn put_scratch<B: UiBackend>(mut s: Scratch<B>) {
     s.stack.clear();
     s.frames.clear();
     s.iters.clear();
-    s.args.clear();
     SCRATCH.with(|c| {
         c.borrow_mut().insert(AnyTypeId::of::<B>(), Box::new(s));
     });
@@ -285,8 +283,6 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     stack_base: usize,
     tracked: Option<RtVal<B>>,
     file: Arc<Path>,
-    /// A buffer for the arguments of in-place element methods (kept between calls).
-    arg_buf: Vec<RtVal<B>>,
     /// Element methods applied in place during this run.
     in_place_hits: u64,
     /// Element methods made by value, and field reads with and without a cached slot.
@@ -326,7 +322,6 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             stack_base: stack_position(),
             tracked: None,
             file,
-            arg_buf: s.args,
             in_place_hits: 0,
             node_calls: 0,
             field_hits: 0,
@@ -338,14 +333,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let stack = std::mem::take(&mut self.stack);
         let frames = std::mem::take(&mut self.frames);
         let iters = std::mem::take(&mut self.iters);
-        let args = std::mem::take(&mut self.arg_buf);
         stats::add_in_place(self.in_place_hits);
         stats::add_run(self.node_calls, self.field_hits, self.field_misses);
         put_scratch(Scratch {
             stack,
             frames,
             iters,
-            args,
         });
     }
 
@@ -729,7 +722,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let argc = a as usize;
                         // A closure in a local or a function of this module: the arguments stay
                         // where they are and become the callee's first locals.
-                        if desc.direct && self.backend.host().exact_function(&desc.path).is_none() {
+                        if desc.direct && self.host_lacks(desc, false) {
                             if let Some(slot) = desc.local {
                                 if let Some(RtVal::Closure(c)) =
                                     self.stack[base + slot as usize].other()
@@ -766,6 +759,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     false,
                                 )?;
                                 continue 'frames;
+                            }
+                        }
+                        // A core constructor the host table does not define: the backend reads
+                        // the arguments where they stand.
+                        if desc.core_ctor && self.host_lacks(desc, true) {
+                            let at = self.stack.len() - argc;
+                            let Vm {
+                                stack,
+                                window,
+                                cx,
+                                backend,
+                                ..
+                            } = self;
+                            let mut ctx = Ctx {
+                                window: window.as_deref_mut(),
+                                cx: &mut **cx,
+                                backend: *backend,
+                            };
+                            let out = backend.fn_call(
+                                &desc.path,
+                                &mut Args::slots(&mut stack[at..]),
+                                &mut ctx,
+                            );
+                            self.stack.truncate(at);
+                            match out {
+                                Ok(Some(v)) => {
+                                    self.push(v);
+                                    continue;
+                                }
+                                Ok(None) => {
+                                    let joined = desc.path.join("::");
+                                    let hint = rt::fn_hint(self, &joined);
+                                    return self.err_hint(
+                                        span,
+                                        format!("unknown function `{joined}`"),
+                                        hint,
+                                    );
+                                }
+                                Err(m) => return self.fail(span, m),
                             }
                         }
                         let args = self.pop_n(argc);
@@ -815,8 +847,6 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             && desc.node_in_place
                             && matches!(self.stack[recv_ix], Slot::Node(_))
                         {
-                            let mut args = std::mem::take(&mut self.arg_buf);
-                            args.extend(self.stack.drain(recv_ix + 1..).map(Slot::into_rt));
                             let Vm {
                                 stack,
                                 window,
@@ -824,7 +854,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 backend,
                                 ..
                             } = self;
-                            let Slot::Node(node) = &mut stack[recv_ix] else {
+                            let (recv, rest) = stack.split_at_mut(recv_ix + 1);
+                            let Slot::Node(node) = &mut recv[recv_ix] else {
                                 unreachable!("checked above")
                             };
                             let mut ctx = Ctx {
@@ -832,21 +863,28 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 cx: &mut **cx,
                                 backend: *backend,
                             };
-                            match backend
-                                .node_method_in_place(node, &desc.name, &mut args, &mut ctx)
-                            {
-                                Ok(true) => {
-                                    args.clear();
-                                    self.arg_buf = args;
+                            match backend.node_call(
+                                node,
+                                &desc.name,
+                                &mut Args::slots(rest),
+                                &mut ctx,
+                            ) {
+                                Ok(NodeCall::Applied) => {
+                                    self.stack.truncate(recv_ix + 1);
                                     self.in_place_hits += 1;
                                     continue;
                                 }
-                                Ok(false) => self.stack.extend(args.drain(..).map(Slot::from_rt)),
+                                Ok(NodeCall::Value(v)) => {
+                                    self.stack.truncate(recv_ix);
+                                    self.push(v);
+                                    self.in_place_hits += 1;
+                                    continue;
+                                }
+                                Ok(NodeCall::Declined) => {}
                                 Err(msg) => {
                                     return self.fail(span, msg);
                                 }
                             }
-                            self.arg_buf = args;
                         }
                         let args = self.pop_n(argc);
                         if let Some(slot) = desc.mut_local {
@@ -1302,14 +1340,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 return Ok(CallOut::Closure(c.clone(), args));
             }
         }
-        let is_core_ctor = matches!(
-            segs,
-            [one] if matches!(
-                one.as_str(),
-                "div" | "v_flex" | "h_flex" | "px" | "rems" | "relative" | "rgb" | "rgba"
-                    | "hsla" | "size" | "point"
-            )
-        );
+        let is_core_ctor = crate::compiler::is_core_ctor(segs);
         if !is_core_ctor {
             match module.scope.resolve_fn(segs) {
                 Some(Ok(ir)) => {
@@ -1360,6 +1391,27 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         rt::ctor_call(self, segs, args, span).map(CallOut::Value)
+    }
+
+    /// Whether the host table has no function for the call's path (by
+    /// [`crate::HostTable::function`] when `any_match`, else by exact path), remembered at the
+    /// call site until the table changes.
+    #[inline]
+    fn host_lacks(&self, desc: &crate::compiler::CallDesc, any_match: bool) -> bool {
+        let host = self.backend.host();
+        let stamp = host.stamp();
+        if desc.host_absent.get() == stamp {
+            return true;
+        }
+        let found = if any_match {
+            host.function(&desc.path).is_some()
+        } else {
+            host.exact_function(&desc.path).is_some()
+        };
+        if !found {
+            desc.host_absent.set(stamp);
+        }
+        !found
     }
 
     fn not_lowerable(&self, segs: &[String], why: &NotLowerable, span: Span) -> Flow {

@@ -200,21 +200,33 @@ pub(crate) struct CallDesc {
     /// The function of the module this call resolved to last time (the module's scope never
     /// changes, so neither does the answer).
     pub target: std::cell::RefCell<std::rc::Weak<Proto>>,
+    /// The path is a core constructor (`div`, `px`, ..) and no local shares its name, so unless
+    /// the host table has a function for it, the backend's function is called.
+    pub core_ctor: bool,
+    /// The [`crate::HostTable::stamp`] of the last host table seen to have no function for the
+    /// path (by [`crate::HostTable::function`] for a core constructor, by
+    /// [`crate::HostTable::exact_function`] otherwise); 0 before the first lookup.
+    pub host_absent: std::cell::Cell<u64>,
+}
+
+/// Whether a one-segment call path is a core constructor: called on the backend even when a
+/// module function of the same name exists.
+pub(crate) fn is_core_ctor(path: &[String]) -> bool {
+    matches!(
+        path,
+        [one] if matches!(
+            one.as_str(),
+            "div" | "v_flex" | "h_flex" | "px" | "rems" | "relative" | "rgb" | "rgba"
+                | "hsla" | "size" | "point"
+        )
+    )
 }
 
 /// Whether a call path may name a builtin call or a core constructor, which take their
 /// arguments as a list.
 fn may_be_builtin(path: &[String]) -> bool {
     let last = path.last().map(String::as_str).unwrap_or("");
-    matches!(last, "Some" | "Ok" | "Err" | "new" | "from" | "default")
-        || matches!(
-            path,
-            [one] if matches!(
-                one.as_str(),
-                "div" | "v_flex" | "h_flex" | "px" | "rems" | "relative" | "rgb" | "rgba"
-                    | "hsla" | "size" | "point"
-            )
-        )
+    matches!(last, "Some" | "Ok" | "Err" | "new" | "from" | "default") || is_core_ctor(path)
 }
 
 impl CallDesc {
@@ -225,10 +237,12 @@ impl CallDesc {
     ) -> Self {
         CallDesc {
             direct: !may_be_builtin(&path),
+            core_ctor: local.is_none() && is_core_ctor(&path),
             path,
             local,
             arg_locals,
             target: Default::default(),
+            host_absent: Default::default(),
         }
     }
 }

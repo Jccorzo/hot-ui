@@ -19,6 +19,8 @@ pub mod slots;
 pub mod value;
 
 #[cfg(feature = "vm")]
+pub mod args;
+#[cfg(feature = "vm")]
 pub mod backend;
 #[cfg(feature = "vm")]
 pub mod compiler;
@@ -60,6 +62,8 @@ pub use value::{
     EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal, StructShape, StructVal,
 };
 
+#[cfg(feature = "vm")]
+pub use args::{Args, NodeCall};
 #[cfg(feature = "vm")]
 pub use backend::{
     invoke_event_closure, Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin,

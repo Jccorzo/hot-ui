@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[cfg(feature = "dev")]
-use hot_ui::{Ctx, HostTable, HotDiagnostic, LocalStateHandle, RtVal, UiBackend};
+use hot_ui::{Args, Ctx, HostTable, HotDiagnostic, LocalStateHandle, NodeCall, RtVal, UiBackend};
 
 /// Resets the registry for one test.
 #[cfg(feature = "dev")]
@@ -341,6 +341,14 @@ impl FakeBackend {
             host: Rc::new(table),
         }
     }
+
+    /// The test backend with more host functions, constants or methods registered.
+    pub fn with_host(register: impl FnOnce(&mut HostTable<Self>)) -> Self {
+        let mut b = FakeBackend::new();
+        let table = Rc::get_mut(&mut b.host).expect("a new table has one owner");
+        register(table);
+        b
+    }
 }
 
 #[cfg(feature = "dev")]
@@ -432,6 +440,51 @@ impl UiBackend for FakeBackend {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The fast interface: the builder methods the fake applies where the element stands,
+    /// reading the arguments where the VM holds them.
+    fn node_call(
+        &self,
+        node: &mut Self::Node,
+        method: &str,
+        args: &mut Args<'_, Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<NodeCall<Self>, String> {
+        match method {
+            "gap_2" | "p_4" => node.classes.push(method.to_string()),
+            "id" => node.id = Some(args.str(0).unwrap_or("").to_string()),
+            "into_any_element" => {
+                let n = std::mem::replace(node, FakeNode::new("moved"));
+                return Ok(NodeCall::Value(RtVal::Element(n.into_any_element())));
+            }
+            "child" => {
+                let el = match args.take_node(0) {
+                    Some(n) => n.into_any_element(),
+                    None => {
+                        let v = args.take(0).ok_or("child expects 1 argument")?;
+                        self.into_element(v, ctx)?
+                    }
+                };
+                node.children.push(el);
+            }
+            _ => return Ok(NodeCall::Declined),
+        }
+        Ok(NodeCall::Applied)
+    }
+
+    fn fn_call(
+        &self,
+        path: &[String],
+        args: &mut Args<'_, Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        match path {
+            [one] if matches!(one.as_str(), "div" | "h_flex" | "v_flex") => {
+                Ok(Some(RtVal::Node(FakeNode::new(one))))
+            }
+            _ => self.call_fn(path, args.take_vec(), ctx),
+        }
     }
 
     fn node_method(

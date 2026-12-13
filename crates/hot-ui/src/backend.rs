@@ -9,6 +9,7 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::args::{Args, NodeCall};
 use crate::callback::ErasedCallback;
 use crate::diag::HotDiagnostic;
 use crate::value::{HotVal, LocalStateHandle, OpaqueVal};
@@ -64,6 +65,46 @@ pub trait UiBackend: Clone + 'static {
     ) -> Result<bool, String> {
         let _ = (node, method, args, ctx);
         Ok(false)
+    }
+
+    /// Applies `method` to an element under construction where it stands, reading the arguments
+    /// where the caller holds them (see [`Args`]): the interface the VM calls first for every
+    /// builder method.
+    ///
+    /// [`NodeCall::Declined`] leaves `node` and `args` as they were and sends the call to
+    /// [`UiBackend::node_method`]. The default takes the arguments into a vector for
+    /// [`UiBackend::node_method_in_place`], so a backend that implements only the `Vec`
+    /// interface keeps working unchanged.
+    fn node_call(
+        &self,
+        node: &mut Self::Node,
+        method: &str,
+        args: &mut Args<'_, Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<NodeCall<Self>, String> {
+        let mut vals = args.take_vec();
+        match self.node_method_in_place(node, method, &mut vals, ctx) {
+            Ok(true) => Ok(NodeCall::Applied),
+            Ok(false) => {
+                args.restore(vals);
+                Ok(NodeCall::Declined)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Calls the backend function at `path` (`div`, `px`) with the arguments where the caller
+    /// holds them (see [`Args`]): the interface the VM calls for the core constructors.
+    /// `Ok(None)` when the backend has no such function (the arguments are not read again).
+    ///
+    /// The default takes the arguments into a vector for [`UiBackend::call_fn`].
+    fn fn_call(
+        &self,
+        path: &[String],
+        args: &mut Args<'_, Self>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        self.call_fn(path, args.take_vec(), ctx)
     }
 
     /// Calls `method` on a host value (an opaque value or an enum the host knows, such as an
@@ -397,6 +438,13 @@ pub struct HostTable<B: UiBackend> {
     fields: HashMap<TypeId, HostField>,
     consts: HashMap<String, HotVal>,
     const_aliases: HashMap<String, HotVal>,
+    stamp: u64,
+}
+
+/// A number no other host table state has had: see [`HostTable::stamp`].
+fn next_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl<B: UiBackend> Default for HostTable<B> {
@@ -409,6 +457,7 @@ impl<B: UiBackend> Default for HostTable<B> {
             fields: HashMap::new(),
             consts: HashMap::new(),
             const_aliases: HashMap::new(),
+            stamp: next_stamp(),
         }
     }
 }
@@ -426,6 +475,7 @@ impl<B: UiBackend> HostTable<B> {
         path: &str,
         f: impl Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<RtVal<B>, String> + 'static,
     ) {
+        self.stamp = next_stamp();
         let f: HostFn<B> = Rc::new(f);
         if let Some(last) = path.rsplit("::").next() {
             if last != path {
@@ -440,6 +490,7 @@ impl<B: UiBackend> HostTable<B> {
     /// Registers a constant value under its path (`brand::APP_NAME`); also found by its last
     /// segment (`APP_NAME`) when no local variable or file constant shadows it.
     pub fn register_const(&mut self, path: &str, value: HotVal) {
+        self.stamp = next_stamp();
         if let Some(last) = path.rsplit("::").next() {
             if last != path {
                 self.const_aliases
@@ -482,6 +533,7 @@ impl<B: UiBackend> HostTable<B> {
         f: impl Fn(&HotVal, &str, Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<Option<RtVal<B>>, String>
             + 'static,
     ) {
+        self.stamp = next_stamp();
         self.methods.insert(type_name.to_string(), Rc::new(f));
         self.method_names.extend_from_slice(names);
     }
@@ -491,6 +543,7 @@ impl<B: UiBackend> HostTable<B> {
         &mut self,
         f: impl Fn(&T, &str) -> Option<HotVal> + 'static,
     ) {
+        self.stamp = next_stamp();
         self.fields.insert(
             TypeId::of::<T>(),
             Rc::new(move |v: &OpaqueVal, name: &str| {
@@ -558,6 +611,12 @@ impl<B: UiBackend> HostTable<B> {
             .and_then(|f| f(value, field))
     }
 
+    /// A number that changes whenever anything is registered, and that no other table has: what
+    /// a call site that cached a lookup in this table compares to know the answer still holds.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
     /// The registered method names.
     pub fn method_names(&self) -> &[&'static str] {
         &self.method_names
@@ -570,6 +629,7 @@ impl<B: UiBackend> HostTable<B> {
 
     /// Registers a custom widget plugin (`Widget::new(...)` and its builder methods).
     pub fn register_widget(&mut self, plugin: impl WidgetPlugin<B> + 'static) {
+        self.stamp = next_stamp();
         let plugin = Rc::new(plugin);
         let type_name = plugin.name();
         let ctor_path = format!("{type_name}::new");

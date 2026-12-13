@@ -133,6 +133,27 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             ) -> ::std::result::Result<bool, ::std::string::String> {
                 ::std::result::Result::Ok(false)
             }
+
+            /// Applies `method` without moving the node, reading the arguments where the VM
+            /// holds them (see `hot_ui::UiBackend::node_call`); `Ok(false)` leaves the node and
+            /// the arguments as they were. The default takes the arguments into a vector for
+            /// `apply_method_in_place`.
+            fn apply_method_args(
+                &mut self,
+                method: &str,
+                args: &mut hot_ui::Args<'_, GpuiBackend>,
+                ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                let mut vals = args.take_vec();
+                match self.apply_method_in_place(method, &mut vals, ctx) {
+                    ::std::result::Result::Ok(true) => ::std::result::Result::Ok(true),
+                    ::std::result::Result::Ok(false) => {
+                        args.restore(vals);
+                        ::std::result::Result::Ok(false)
+                    }
+                    ::std::result::Result::Err(e) => ::std::result::Result::Err(e),
+                }
+            }
         }
 
         /// `Styled` through `&mut` access to an element's style, so a style method changes the
@@ -180,6 +201,71 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
                     *args = back;
                     ::std::result::Result::Ok(false)
                 }
+            }
+        }
+
+        /// Applies a style method to `style` in place, reading its argument where the VM holds
+        /// it; `Ok(false)` for any other method.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_style_in_place_args(
+            style: &mut #gpui::StyleRefinement,
+            method: &str,
+            args: &hot_ui::Args<'_, GpuiBackend>,
+        ) -> ::std::result::Result<bool, ::std::string::String> {
+            // Style methods read only their first argument, and only as plain data.
+            let first = args.hot(0).map(|h| hot_ui::RtVal::Data(h.clone()));
+            let given: &[hot_ui::RtVal<GpuiBackend>] = match &first {
+                ::std::option::Option::Some(v) => ::std::slice::from_ref(v),
+                ::std::option::Option::None => &[],
+            };
+            ::std::result::Result::Ok(apply_styled_method(HotStyleMut(style), method, given)?.is_ok())
+        }
+
+        /// Takes argument `i` as a finished element (`.child(..)`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_args_element(
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+            i: usize,
+            method: &str,
+        ) -> ::std::result::Result<#gpui::AnyElement, ::std::string::String> {
+            if let ::std::option::Option::Some(node) = args.take_node(i) {
+                return ::std::result::Result::Ok(node.into_any_element());
+            }
+            match args.take(i) {
+                ::std::option::Option::Some(v) => rt_to_any_element(v),
+                ::std::option::Option::None => {
+                    ::std::result::Result::Err(format!("`.{method}()` expects 1 argument"))
+                }
+            }
+        }
+
+        /// `hot_apply_in_place`, reading the arguments where the VM holds them.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_apply_in_place_args<T: #gpui::Styled + #gpui::ParentElement>(
+            el: &mut T,
+            method: &str,
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+        ) -> ::std::result::Result<bool, ::std::string::String> {
+            if hot_style_in_place_args(el.style(), method, args)? {
+                return ::std::result::Result::Ok(true);
+            }
+            match method {
+                "child" => {
+                    let child = hot_args_element(args, 0, method)?;
+                    el.extend([child]);
+                    ::std::result::Result::Ok(true)
+                }
+                "children" => {
+                    let taken = args.take_vec();
+                    match apply_parent_method(HotParentMut(el), method, taken)? {
+                        ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
+                        ::std::result::Result::Err((_, back)) => {
+                            args.restore(back);
+                            ::std::result::Result::Ok(false)
+                        }
+                    }
+                }
+                _ => ::std::result::Result::Ok(false),
             }
         }
 
@@ -1951,6 +2037,65 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                     BuiltNode::Custom(c) => c.apply_method_in_place(method, args, ctx),
                     _ => ::std::result::Result::Ok(false),
                 }
+            }
+
+            fn node_call(
+                &self,
+                node: &mut Self::Node,
+                method: &str,
+                args: &mut hot_ui::Args<'_, Self>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<hot_ui::NodeCall<Self>, ::std::string::String> {
+                if method == "id" || method == "into_any_element" || method == "into_element" {
+                    return ::std::result::Result::Ok(hot_ui::NodeCall::Declined);
+                }
+                let intercepted = self
+                    .transitions
+                    .iter()
+                    .any(|(only, _)| only.is_none_or(|m| m.contains(&method)));
+                let applied = match node {
+                    BuiltNode::Div(d) if !intercepted => hot_apply_in_place_args(d, method, args)?,
+                    BuiltNode::StatefulDiv(s) if !intercepted => hot_apply_in_place_args(s, method, args)?,
+                    BuiltNode::Style(st) => hot_style_in_place_args(st, method, args)?,
+                    BuiltNode::Custom(c) => c.apply_method_args(method, args, ctx)?,
+                    _ => false,
+                };
+                ::std::result::Result::Ok(if applied {
+                    hot_ui::NodeCall::Applied
+                } else {
+                    hot_ui::NodeCall::Declined
+                })
+            }
+
+            fn fn_call(
+                &self,
+                path: &[::std::string::String],
+                args: &mut hot_ui::Args<'_, Self>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
+                use #gpui::Styled as _;
+                let number = |what: &str| {
+                    args.f64(0)
+                        .map(|v| v as f32)
+                        .ok_or_else(|| format!("`{what}(n)` expects a number"))
+                };
+                let v = match path {
+                    [one] => match one.as_str() {
+                        "div" => hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div())),
+                        "v_flex" => hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div().flex().flex_col())),
+                        "h_flex" => hot_ui::RtVal::Node(BuiltNode::Div(
+                            #gpui::div().flex().flex_row().items_center(),
+                        )),
+                        "px" => hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::px(number("px")?))),
+                        "rems" => hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::rems(number("rems")?))),
+                        "relative" => {
+                            hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::relative(number("relative")?)))
+                        }
+                        _ => return self.call_fn(path, args.take_vec(), ctx),
+                    },
+                    _ => return self.call_fn(path, args.take_vec(), ctx),
+                };
+                ::std::result::Result::Ok(::std::option::Option::Some(v))
             }
 
             fn node_method(
