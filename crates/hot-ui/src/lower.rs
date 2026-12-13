@@ -133,6 +133,24 @@ pub(crate) fn lower_module_scope(path: &Path, file: &syn::File) -> FileScope {
     builder.build(path)
 }
 
+/// [`lower_module_scope`] for one item parsed on its own, with `shift` lines before it in the
+/// file; [`ScopeBuilder::extend`] joins the items in order.
+pub(crate) fn lower_module_item(path: &Path, shift: u32, item: &syn::Item) -> ScopeBuilder {
+    let mut builder = ScopeBuilder::default();
+    let mut errors = Vec::new();
+    with_line_shift(shift, || {
+        collect_items_mode(
+            path,
+            std::slice::from_ref(item),
+            true,
+            true,
+            &mut builder,
+            &mut errors,
+        )
+    });
+    builder
+}
+
 fn collect_items(
     path: &Path,
     items: &[syn::Item],
@@ -333,10 +351,25 @@ struct Lower<'a> {
 
 type LResult<T> = Result<T, HotDiagnostic>;
 
-fn span_of(s: PmSpan) -> Span {
+std::thread_local! {
+    /// Lines before the item being lowered, when it was parsed on its own (see
+    /// [`lower_module_items`]).
+    static LINE_SHIFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with spans of items parsed on their own moved down by `lines`.
+pub(crate) fn with_line_shift<T>(lines: u32, f: impl FnOnce() -> T) -> T {
+    let before = LINE_SHIFT.with(|s| s.replace(lines));
+    let out = f();
+    LINE_SHIFT.with(|s| s.set(before));
+    out
+}
+
+/// Where `s` starts in the file.
+pub(crate) fn span_of(s: PmSpan) -> Span {
     let start = s.start();
     Span {
-        line: start.line as u32,
+        line: start.line as u32 + LINE_SHIFT.with(std::cell::Cell::get),
         col: start.column as u32 + 1,
     }
 }

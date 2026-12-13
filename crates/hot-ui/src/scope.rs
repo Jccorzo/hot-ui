@@ -215,7 +215,7 @@ fn const_key(segs: &[String]) -> Option<String> {
 }
 
 /// Collects the items of one file in source order, then builds the [`FileScope`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ScopeBuilder {
     pub(crate) entries: Vec<HotFnIr>,
     pub(crate) failed_entries: Vec<(String, NotLowerable)>,
@@ -229,6 +229,24 @@ pub(crate) struct ScopeBuilder {
 }
 
 impl ScopeBuilder {
+    /// Adds what was collected from later items, as if they had been collected into `self`.
+    pub(crate) fn extend(&mut self, more: ScopeBuilder) {
+        self.entries.extend(more.entries);
+        self.failed_entries.extend(more.failed_entries);
+        self.helpers.extend(more.helpers);
+        self.assoc.extend(more.assoc);
+        self.consts.extend(more.consts);
+        for decl in more.types {
+            self.types.retain(|d| d.name != decl.name);
+            self.types.push(decl);
+        }
+        for (name, hint) in more.aliases {
+            self.aliases.retain(|(n, _)| *n != name);
+            self.aliases.push((name, hint));
+        }
+        self.uses.extend(more.uses);
+    }
+
     pub(crate) fn build(self, path: &Path) -> FileScope {
         let mut scope = FileScope::empty(path);
         // A `#[hot_ui]` function that did not lower still names a function of this file: a call

@@ -27,6 +27,7 @@ use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::FmtPiece;
 use crate::value::{HotVal, StructShape};
 
+pub(crate) use sandbox::sandbox_item_violations;
 pub use sandbox::sandbox_violations;
 
 /// How source is compiled.

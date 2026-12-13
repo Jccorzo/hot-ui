@@ -51,8 +51,10 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
+mod items;
+
 use crate::backend::{Ctx, RtVal, UiBackend};
-use crate::compiler::{sandbox_violations, CompileConfig, CompileDiag};
+use crate::compiler::{sandbox_item_violations, sandbox_violations, CompileConfig, CompileDiag};
 use crate::diag::HotDiagnostic;
 use crate::limits::EvalLimits;
 use crate::scope::FileScope;
@@ -70,6 +72,8 @@ pub struct HotEngine {
     config: CompileConfig,
     shared: Rc<EngineShared>,
     ids: FxHashMap<Rc<str>, ModuleId>,
+    /// The parsed items of each module's current version, by text.
+    parsed: FxHashMap<Rc<str>, items::ItemCache>,
 }
 
 impl HotEngine {
@@ -84,6 +88,7 @@ impl HotEngine {
             config,
             shared: Rc::new(EngineShared::new(limits)),
             ids: FxHashMap::default(),
+            parsed: FxHashMap::default(),
         }
     }
 
@@ -97,6 +102,7 @@ impl HotEngine {
             config: CompileConfig::default(),
             shared: Rc::new(shared),
             ids: FxHashMap::default(),
+            parsed: FxHashMap::default(),
         }
     }
 
@@ -122,25 +128,48 @@ impl HotEngine {
         name: &str,
         source: &str,
     ) -> Result<ModuleId, Vec<CompileDiag>> {
-        let file = syn::parse_file(source).map_err(|e| {
-            let start = e.span().start();
-            vec![CompileDiag {
-                module: name.to_string(),
-                line: start.line as u32,
-                column: start.column as u32 + 1,
-                message: format!("syntax error: {e}"),
-                hint: None,
-            }]
-        })?;
-        if self.config.sandboxed {
-            let errs = sandbox_violations(name, &file);
-            if !errs.is_empty() {
-                return Err(errs);
-            }
-        }
         let path = PathBuf::from(format!("{name}.rs"));
-        let scope = Arc::new(crate::lower::lower_module_scope(&path, &file));
-        install(&self.shared, name, scope);
+        // Items whose text did not change since the last upsert are not parsed again. When the
+        // source cannot be cut into items (or one does not parse alone) the whole file is
+        // parsed, which also gives the error its place.
+        let cache = self.parsed.entry(Rc::from(name)).or_default();
+        let scope = match cache.parse(source) {
+            Some(items) => {
+                if self.config.sandboxed {
+                    let errs =
+                        sandbox_item_violations(name, items.iter().map(|(s, p)| (*s, &p.item)));
+                    if !errs.is_empty() {
+                        return Err(errs);
+                    }
+                }
+                let mut builder = crate::scope::ScopeBuilder::default();
+                for (shift, parsed) in &items {
+                    builder.extend(parsed.lowered(&path, *shift));
+                }
+                builder.build(&path)
+            }
+            None => {
+                cache.clear();
+                let file = syn::parse_file(source).map_err(|e| {
+                    let start = e.span().start();
+                    vec![CompileDiag {
+                        module: name.to_string(),
+                        line: start.line as u32,
+                        column: start.column as u32 + 1,
+                        message: format!("syntax error: {e}"),
+                        hint: None,
+                    }]
+                })?;
+                if self.config.sandboxed {
+                    let errs = sandbox_violations(name, &file);
+                    if !errs.is_empty() {
+                        return Err(errs);
+                    }
+                }
+                crate::lower::lower_module_scope(&path, &file)
+            }
+        };
+        install(&self.shared, name, Arc::new(scope));
         let rc_name: Rc<str> = Rc::from(name);
         let next = ModuleId(self.ids.len() as u32);
         Ok(*self.ids.entry(rc_name).or_insert(next))

@@ -4,7 +4,6 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use super::CompileDiag;
-use crate::diag::Span;
 
 /// Every use in `file` that a sandboxed engine refuses: `unsafe` blocks, functions, traits and
 /// impls; `extern` blocks, crates and ABIs; raw pointer types and `&raw`; `env!`,
@@ -19,6 +18,21 @@ pub fn sandbox_violations(module: &str, file: &syn::File) -> Vec<CompileDiag> {
     v.out
 }
 
+/// [`sandbox_violations`] for items parsed one by one, each with the lines before it.
+pub(crate) fn sandbox_item_violations<'a>(
+    module: &str,
+    items: impl IntoIterator<Item = (u32, &'a syn::Item)>,
+) -> Vec<CompileDiag> {
+    let mut v = Sandbox {
+        module,
+        out: Vec::new(),
+    };
+    for (shift, item) in items {
+        crate::lower::with_line_shift(shift, || v.visit_item(item));
+    }
+    v.out
+}
+
 struct Sandbox<'a> {
     module: &'a str,
     out: Vec<CompileDiag>,
@@ -26,11 +40,7 @@ struct Sandbox<'a> {
 
 impl Sandbox<'_> {
     fn deny(&mut self, span: proc_macro2::Span, what: &str) {
-        let start = span.start();
-        let span = Span {
-            line: start.line as u32,
-            col: start.column as u32 + 1,
-        };
+        let span = crate::lower::span_of(span);
         let mut d = CompileDiag::at(
             self.module,
             span,

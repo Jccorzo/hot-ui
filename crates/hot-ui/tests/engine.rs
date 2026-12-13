@@ -537,3 +537,27 @@ fn closures_keep_the_module_version_they_were_made_in() {
         .unwrap();
     assert_eq!(v.as_hot(), Some(&HotVal::Int(16)));
 }
+
+#[test]
+fn reupserted_items_report_their_new_place_when_lines_above_them_move() {
+    let mut e = engine();
+    let body = "pub fn boom() -> i64 { let v: Vec<i64> = Vec::new(); v[3] }";
+    let src = format!("pub fn one() -> i64 {{ 1 }}\n{body}\n");
+    e.upsert_module("m", &src).unwrap();
+    let d = fails(&e, "m", "boom");
+    assert_eq!((d.line, d.col), (2, 54), "{d}");
+    // Three lines and a comment above it, and a second item before it on its own line: the
+    // unchanged text of `boom` is reused, its place is not.
+    let moved =
+        format!("// note\n\n\npub fn one() -> i64 {{ 1 }}\npub fn two() -> i64 {{ 2 }} {body}\n");
+    e.upsert_module("m", &moved).unwrap();
+    let d = fails(&e, "m", "boom");
+    assert_eq!((d.line, d.col), (5, 80), "{d}");
+    assert_eq!(show(&e, "m", "two"), "2");
+    // A syntax error in a changed item is reported where it is and keeps the last version.
+    let errs = e
+        .upsert_module("m", &format!("{moved}\npub fn three() -> i64 {{ 3 + }}\n"))
+        .unwrap_err();
+    assert_eq!((errs[0].line, errs[0].column), (7, 29), "{}", errs[0]);
+    assert_eq!(show(&e, "m", "two"), "2");
+}
