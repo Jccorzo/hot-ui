@@ -314,6 +314,19 @@ impl RegistryInner {
         self.files.get(path).map(|slot| &slot.scope)
     }
 
+    /// The one loaded file that is module `module` (by its `module_path!()` or its name).
+    fn watched_module(&self, module: &[String]) -> Option<PathBuf> {
+        if module.is_empty() {
+            return None;
+        }
+        let mut found = self
+            .files
+            .keys()
+            .filter(|p| module_matches(self, p, module) == module.len());
+        let one = found.next()?;
+        found.next().is_none().then(|| one.clone())
+    }
+
     /// The `#[hot_ui]` function `name` of the loaded file `path`, with its fallback.
     fn resolve(&self, path: &Path, name: &str) -> Option<ResolvedFn> {
         let slot = self.files.get(path)?;
@@ -694,6 +707,74 @@ impl HotRegistry {
             Some((scope, ir))
         };
         Ok(self.lazy_sibling(caller_file, segs, lazy_candidates, from_file))
+    }
+
+    /// The path outside the watched files that `segs`, written in `caller_file`, stands for
+    /// when a `use` brought part of it in: a name the file imports (`use kit::Button as B;`
+    /// makes `B::new` `kit::Button::new`), or a name another watched file brings in and the path
+    /// reaches through it (`a.rs` has `pub use kit::Badge;`, so `crate::a::Badge::new`, and
+    /// `Badge::new` after `use crate::a::Badge;` or `use crate::a::*;`, are
+    /// `kit::Badge::new`). `None` when no `use` is involved.
+    pub(crate) fn reexported_path(
+        &self,
+        caller_file: &Path,
+        segs: &[String],
+    ) -> Option<Vec<String>> {
+        let g = self.inner.read().ok()?;
+        let mut file = caller_file.to_path_buf();
+        let mut path = segs.to_vec();
+        let mut changed = false;
+        for _ in 0..16 {
+            let scope = g.scope(&file)?;
+            let first = path.first()?.clone();
+            let named = |i: &&crate::resolve::Import| i.local.as_deref() == Some(first.as_str());
+            if let Some(imp) = scope.file_uses().iter().find(named) {
+                path = imp.path.iter().chain(&path[1..]).cloned().collect();
+                changed = true;
+            } else if path.len() > 1 {
+                // A glob of another watched file that imports the name.
+                let via_glob = scope
+                    .file_uses()
+                    .iter()
+                    .filter(|i| i.local.is_none())
+                    .find_map(|i| {
+                        let from = g.watched_module(&strip_relative(&i.path))?;
+                        let imp = g.scope(&from)?.file_uses().iter().find(named)?.clone();
+                        Some((from, imp))
+                    });
+                if let Some((from, imp)) = via_glob {
+                    path = imp.path.iter().chain(&path[1..]).cloned().collect();
+                    file = from;
+                    changed = true;
+                    continue;
+                }
+            }
+            // A module path naming another watched file, then a name that file imports.
+            let rel = strip_relative(&path);
+            let mut moved = false;
+            for k in (1..rel.len()).rev() {
+                let Some(from) = g.watched_module(&rel[..k]) else {
+                    continue;
+                };
+                let imported = g.scope(&from).and_then(|s| {
+                    s.file_uses()
+                        .iter()
+                        .find(|i| i.local.as_deref() == Some(rel[k].as_str()))
+                        .cloned()
+                });
+                if let Some(imp) = imported {
+                    path = imp.path.iter().chain(&rel[k + 1..]).cloned().collect();
+                    file = from;
+                    changed = true;
+                    moved = true;
+                }
+                break;
+            }
+            if !moved {
+                break;
+            }
+        }
+        changed.then_some(path)
     }
 
     /// The defining file of a cross-file call that is not loaded yet: one of `candidates`, or

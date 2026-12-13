@@ -167,14 +167,45 @@ pub(crate) enum Target {
 pub(crate) enum Resolution {
     Found(Target),
     /// The path names nothing in the engine (a host path, a crate outside the engine, or a
-    /// module that is not loaded). `import` is the whole path as it reads once the `use` that
-    /// brought in its first segment is followed (`use kit::Button as B;` makes `B::new`
-    /// `kit::Button::new`); `None` when no `use` was involved.
+    /// module that is not loaded). `import` is the path outside the engine it stands for when a
+    /// `use` brought part of it in, in the module itself or in a module the path goes through
+    /// (`use kit::Button as B;` makes `B::new` `kit::Button::new`; `pub use kit::Button;` in
+    /// `ui` makes `ui::Button::new` the same); `None` when no `use` was involved.
     Unknown {
-        import: Option<Vec<String>>,
+        import: Option<External>,
     },
     /// The path goes into the engine and does not resolve: why.
     Failed(String),
+}
+
+/// The path outside the engine that a path stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct External {
+    /// The whole path (`kit::Button::new`).
+    pub path: Vec<String>,
+    /// How many trailing segments of `path` are the written path's own (`new`: 1); the
+    /// segments before them stand for the written ones before them.
+    pub tail: usize,
+}
+
+impl External {
+    fn name(path: Vec<String>) -> External {
+        External { path, tail: 0 }
+    }
+
+    /// `self` followed by the written segments `more`.
+    fn then(mut self, more: &[String]) -> External {
+        self.path.extend(more.iter().cloned());
+        self.tail += more.len();
+        self
+    }
+}
+
+/// What one glob import brings in under a name.
+#[derive(PartialEq)]
+enum Hit {
+    Engine(Target),
+    External(Vec<String>),
 }
 
 /// How deep imports may chain before resolution gives up.
@@ -371,7 +402,7 @@ impl Names {
                 Resolution::Unknown { import } => {
                     let root = import
                         .as_ref()
-                        .unwrap_or(&imp.path)
+                        .map_or(&imp.path, |e| &e.path)
                         .first()
                         .cloned()
                         .unwrap_or_default();
@@ -431,11 +462,10 @@ impl Names {
                     match found {
                         Resolution::Found(t) => return self.descend(t, &segs[1..], ns, walk),
                         Resolution::Failed(why) => return Resolution::Failed(why),
-                        Resolution::Unknown {
-                            import: Some(mut p),
-                        } => {
-                            p.extend(segs[1..].iter().cloned());
-                            return Resolution::Unknown { import: Some(p) };
+                        Resolution::Unknown { import: Some(e) } => {
+                            return Resolution::Unknown {
+                                import: Some(e.then(&segs[1..])),
+                            };
                         }
                         Resolution::Unknown { import: None } => {
                             // A function or const used as a module (`f::x`).
@@ -506,12 +536,79 @@ impl Names {
             match self.lookup(&m, seg, if last { ns } else { Ns::Type }, walk) {
                 Resolution::Found(next) => t = next,
                 Resolution::Failed(why) => return Resolution::Failed(why),
-                Resolution::Unknown { .. } => {
-                    return Resolution::Failed(self.not_found(&m, seg, &rest[k + 1..], walk))
+                // A name the module brings in from outside the engine stands for its path
+                // there, followed by the rest.
+                Resolution::Unknown { import: Some(e) } => {
+                    return Resolution::Unknown {
+                        import: Some(e.then(&rest[k + 1..])),
+                    }
+                }
+                Resolution::Unknown { import: None } => {
+                    return match self.external_glob(&m, seg, walk) {
+                        Some(Ok(path)) => Resolution::Unknown {
+                            import: Some(External::name(path).then(&rest[k + 1..])),
+                        },
+                        Some(Err(why)) => Resolution::Failed(why),
+                        None => Resolution::Failed(self.not_found(&m, seg, &rest[k + 1..], walk)),
+                    }
                 }
             }
         }
         Resolution::Found(t)
+    }
+
+    /// The path outside the engine that `name`, reached through module `m` and found nowhere
+    /// in it, stands for when the only place it can come from is a glob import of `m` of a
+    /// path outside the engine (`pub use kit::*;`): `kit::name`. The engine cannot know what
+    /// such a glob holds, so with one it is taken to hold the name, and with several it is
+    /// `Err` naming them. `None` when the name is in `m` under another namespace, or `m` has
+    /// no such glob.
+    fn external_glob(
+        &self,
+        m: &str,
+        name: &str,
+        walk: &mut Walk,
+    ) -> Option<Result<Vec<String>, String>> {
+        let (module, names) = self.modules.get_key_value(m)?;
+        if !matches!(
+            self.lookup(m, name, Ns::Any, walk),
+            Resolution::Unknown { import: None }
+        ) {
+            return None;
+        }
+        let mut found: Vec<Vec<String>> = Vec::new();
+        for (ix, imp) in names.imports.iter().enumerate() {
+            let source_key = (module.clone(), ix);
+            if imp.local.is_some() || walk.sources.contains(&source_key) {
+                continue;
+            }
+            walk.sources.push(source_key);
+            let source = self.path(m, &imp.path, imp.absolute, Ns::Type, walk);
+            walk.sources.pop();
+            if let Resolution::Unknown { import } = source {
+                let mut path = import.map_or_else(|| imp.path.clone(), |e| e.path);
+                path.push(name.to_string());
+                if !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+        match found.len() {
+            0 => None,
+            1 => found.pop().map(Ok),
+            _ => {
+                let globs: Vec<String> = found
+                    .iter()
+                    .map(|p| format!("`use {}::*`", p[..p.len() - 1].join("::")))
+                    .collect();
+                Some(Err(format!(
+                    "{} has no `{name}` of its own, and it may come from any of {}, which are \
+                     outside the engine; import it by its path there",
+                    describe(m),
+                    globs.join(", ")
+                )))
+            }
+        }
     }
 
     /// Why `seg`, followed by `after`, names nothing in module `m`.
@@ -597,7 +694,9 @@ impl Names {
                 // The import names something of the other namespace.
                 Resolution::Found(_) => Resolution::Unknown { import: None },
                 Resolution::Unknown { import } => Resolution::Unknown {
-                    import: Some(import.unwrap_or_else(|| imp.path.clone())),
+                    import: Some(External::name(
+                        import.map_or_else(|| imp.path.clone(), |e| e.path),
+                    )),
                 },
                 Resolution::Failed(why) => Resolution::Failed(format!(
                     "`use {}` does not resolve: {why}",
@@ -605,8 +704,8 @@ impl Names {
                 )),
             };
         }
-        // A name a glob brings in.
-        let mut hit: Option<Target> = None;
+        // A name a glob brings in, from the engine or from outside it.
+        let mut hit: Option<Hit> = None;
         for (ix, imp) in names.imports.iter().enumerate() {
             if imp.local.is_some() {
                 continue;
@@ -649,22 +748,27 @@ impl Names {
                 _ => Resolution::Unknown { import: None },
             };
             walk.globs.pop();
-            match found {
-                Resolution::Found(t) => match &hit {
-                    Some(h) if *h != t => {
-                        return Resolution::Failed(format!(
-                            "`{name}` is ambiguous: more than one glob import of {} brings it in",
-                            describe(m)
-                        ))
-                    }
-                    _ => hit = Some(t),
-                },
+            let next = match found {
+                Resolution::Found(t) => Hit::Engine(t),
+                Resolution::Unknown { import: Some(e) } => Hit::External(e.path),
                 Resolution::Failed(why) => return Resolution::Failed(why),
-                Resolution::Unknown { .. } => {}
+                Resolution::Unknown { import: None } => continue,
+            };
+            match &hit {
+                Some(h) if *h != next => {
+                    return Resolution::Failed(format!(
+                        "`{name}` is ambiguous: more than one glob import of {} brings it in",
+                        describe(m)
+                    ))
+                }
+                _ => hit = Some(next),
             }
         }
         match hit {
-            Some(t) => Resolution::Found(t),
+            Some(Hit::Engine(t)) => Resolution::Found(t),
+            Some(Hit::External(path)) => Resolution::Unknown {
+                import: Some(External::name(path)),
+            },
             None => Resolution::Unknown { import: None },
         }
     }

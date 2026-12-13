@@ -1863,6 +1863,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             HostLookup::Missing(near) => near,
         };
+        #[cfg(feature = "dev")]
+        if let Some(path) = self.reexported(module, segs, &outside) {
+            match self.backend.host().lookup_const(&path, false) {
+                HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+                HostLookup::Ambiguous(paths) => {
+                    return self.fail(span, ambiguous_host("const", &path, &paths))
+                }
+                HostLookup::Missing(_) => {}
+            }
+        }
         if import.is_none() {
             if let Some(v) = self.backend.path_value(segs) {
                 return Ok(PathOut::Value(v));
@@ -1890,10 +1900,28 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let shown = segs.join("::");
         let (message, hint) = unknown_item("variable or path", &shown, &near);
         let hint = match import {
-            Some(p) => Some(import_hint(&segs[0], &p)),
+            Some((written, path)) => Some(import_hint(&written, &path)),
             None => join_hints(hint, link::glob_note(module, segs)),
         };
         Err(Flow::Err(self.mk_diag(span, message, hint)))
+    }
+
+    /// For a watched file (whose names the registry resolves, not the engine's names): the
+    /// path outside the watched files that `segs` stands for, when a `use` is involved and it
+    /// differs from what the host was already asked for.
+    #[cfg(feature = "dev")]
+    fn reexported(
+        &self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        asked: &link::Outside,
+    ) -> Option<Vec<String>> {
+        if asked.import.is_some() || !module.engine().is_some_and(|s| s.is_registry()) {
+            return None;
+        }
+        crate::registry::HotRegistry::global()
+            .reexported_path(&module.file, segs)
+            .filter(|p| *p != asked.path)
     }
 
     fn resolve_call(
@@ -1989,6 +2017,23 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             HostLookup::Missing(near) => near,
         };
+        // A watched file's name that a `use` (its own, or another watched file's re-export)
+        // brings in from outside: the host is asked for that path when the written one misses.
+        #[cfg(feature = "dev")]
+        if let Some(path) = self.reexported(module, segs, &outside) {
+            match self.backend.host().lookup_fn(&path, false) {
+                HostLookup::Found(f) => {
+                    let mut ctx = self.ctx_now();
+                    return f(args, &mut ctx)
+                        .map(CallOut::Value)
+                        .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+                }
+                HostLookup::Ambiguous(paths) => {
+                    return self.fail(span, ambiguous_host("function", &path, &paths))
+                }
+                HostLookup::Missing(_) => {}
+            }
+        }
         if !is_core_ctor {
             // A longer path read without its leading segments, as earlier versions did.
             match module.scope.resolve_fn(segs) {
@@ -2028,7 +2073,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let (message, hint) = unknown_item("function", &segs.join("::"), &near);
                 d.message = message;
                 d.hint = match import {
-                    Some(p) => Some(import_hint(&segs[0], &p)),
+                    Some((written, path)) => Some(import_hint(&written, &path)),
                     None => join_hints(hint.or(d.hint), link::glob_note(module, segs)),
                 };
                 Err(Flow::Err(d))
@@ -3383,11 +3428,19 @@ fn join_hints(a: Option<String>, b: Option<String>) -> Option<String> {
     }
 }
 
-fn import_hint(name: &str, path: &str) -> String {
+/// The hint for a path that stands for `path` outside the engine (`written` is the part of
+/// the path as written that a `use` brought in: a name the module imports, or a path through a
+/// module that re-exports it).
+fn import_hint(written: &str, path: &str) -> String {
     let root = path.split("::").next().unwrap_or(path);
+    let what = if written.contains("::") {
+        "stands for"
+    } else {
+        "is imported from"
+    };
     format!(
-        "`{name}` is imported from `{path}`, and no module `{root}` is loaded: upsert it (or \
-         register the host item)"
+        "`{written}` {what} `{path}`, and no module `{root}` is loaded: upsert it (or register \
+         the host item)"
     )
 }
 

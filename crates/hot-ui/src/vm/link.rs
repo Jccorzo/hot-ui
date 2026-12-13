@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::{EngineShared, VmModule};
 use crate::ir::HotFnIr;
-use crate::resolve::{Kind, Ns, Resolution, Target};
+use crate::resolve::{External, Kind, Ns, Resolution, Target};
 use crate::scope::NotLowerable;
 use crate::types::{TypeHint, TypeRef};
 use crate::value::{HotVal, StructShape};
@@ -27,21 +27,24 @@ pub(super) enum CallLink {
 
 /// A path nothing in the engine names, as the host is to be asked for it.
 pub(super) struct Outside {
-    /// The path a `use` gave the first segment (`kit::Button` for `B` after
-    /// `use kit::Button as B;`), for hints; `None` when no `use` was involved.
-    pub import: Option<String>,
+    /// When a `use` brought part of the path in (in the module, or in a module the path goes
+    /// through): the written part and the path outside the engine it stands for (`B` and
+    /// `kit::Button` after `use kit::Button as B;`; `ui::Button` and `kit::Button` when `ui`
+    /// has `pub use kit::Button;`), for hints. `None` when no `use` was involved.
+    pub import: Option<(String, String)>,
     /// The whole path once `use` and type aliases are followed (`kit::Button::new` for
     /// `B::new`): what the host is asked for.
     pub path: Vec<String>,
 }
 
 impl Outside {
-    fn new(import: Option<Vec<String>>, asked: Vec<String>) -> Outside {
+    fn new(import: Option<External>, asked: Vec<String>) -> Outside {
         match import {
-            Some(path) => {
-                let first = path.len().saturating_sub(asked.len().saturating_sub(1));
+            Some(External { path, tail }) => {
+                let written = asked.len().saturating_sub(tail).max(1).min(asked.len());
+                let stands = path.len().saturating_sub(tail).max(1).min(path.len());
                 Outside {
-                    import: Some(path[..first.max(1).min(path.len())].join("::")),
+                    import: Some((asked[..written].join("::"), path[..stands].join("::"))),
                     path,
                 }
             }

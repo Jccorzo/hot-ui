@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.3 (2026-12-13)
+
+### Fixed
+
+- A name a loaded module brings in from outside the engine with a `use` can be reached through that module, as a re-exported engine item can. With `pub use kit::Button;` in module `ui` (`kit` being a host crate), `use ui::Button;`, `use ui::Button as B;` and `ui::Button::new()` failed with "unresolved import `ui::Button`: module `ui` has no `Button`", and `use ui::*; Button::new()` worked only because the name was dropped and the call asked of the host as written. Now each of them, and a chain of modules re-exporting the name, and a path through a re-exported module (`ui::theme::accent()` after `pub use kit::theme;`), stands for the external path (`kit::Button`, `kit::theme::accent`): that path, followed by the rest, is what the host is asked for, under the same rules as a direct `use kit::Button;` (an item registered with `register_fn_exact` at `kit::Button::new` answers). Functions, consts, types and type hints alike. Changing or removing the re-export re-links the modules that import through it.
+- Two globs that bring one name in from two different external paths make it ambiguous where it is used; the same external path through both is one name.
+- A name reached through a module that has a glob of a path outside the engine (`pub use kit::*;`), and that the module neither declares nor imports by name nor through an engine glob, stands for `kit::<name>`; with two or more such globs it is a diagnostic at the import naming them.
+- A diagnostic for a path that stands for an external path names both: "`ui::Button` stands for `kit::Button`, and no module `kit` is loaded: upsert it (or register the host item)".
+- In dev mode, a host item a watched file re-exports can be reached from another watched file through it (`use crate::a::Badge;`, `use crate::a::*;`, `crate::a::Badge::new()`), and a name a file imports under another name (`use kit::Badge as Tag;`) can be called by that name: when the path as written reaches no host item, the host is asked for the path it stands for.
+
+### Behaviour changes
+
+- `use ui::*;` reaching a name that `ui` brings in from outside the engine now treats it as a direct `use kit::Button;` does, where before the name was not seen at all: the host is asked for `kit::Button::new` rather than `Button::new` (so a host item registered under another qualifier, such as `widgets::Button::new`, which answered the written path, no longer does), a one-segment name (`make()` after `pub use kit::make;`) is not answered by the last-segment alias, and a capitalized path through such a name (`Status::Open` after `pub use kit::Status;`) is not read as a unit variant nor asked of the backend's own paths. To migrate, register the item under the path it is re-exported from (`kit::Button::new`), or under a shorter path it ends with (`Button::new`).
+
 ## 0.2.2 (2026-12-13)
 
 ### Fixed
