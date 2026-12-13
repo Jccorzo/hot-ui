@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (2026-12-12)
+## 0.2.0 (2026-12-13)
 
 `#[hot_ui]` views now run on a bytecode VM that can also be embedded on its own (`vm`), values of declared types travel as postcard or JSON (`wire`), and interpreted callbacks can be `async`. See [Moving from 0.1](#moving-from-01) below.
 
