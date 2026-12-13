@@ -777,8 +777,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 cx: &mut **cx,
                                 backend: *backend,
                             };
+                            let id = desc.id.get::<B>(|| backend.fn_id(&desc.path));
                             let out = backend.fn_call(
                                 &desc.path,
+                                id,
                                 &mut Args::slots(&mut stack[at..]),
                                 &mut ctx,
                             );
@@ -863,9 +865,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 cx: &mut **cx,
                                 backend: *backend,
                             };
+                            let id = desc.id.get::<B>(|| backend.method_id(&desc.name));
                             match backend.node_call(
                                 node,
                                 &desc.name,
+                                id,
                                 &mut Args::slots(rest),
                                 &mut ctx,
                             ) {

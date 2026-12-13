@@ -314,6 +314,12 @@ pub fn fake_id(v: Option<&RtVal<FakeBackend>>) -> Result<String, String> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FakePx(pub f32);
 
+/// The methods and functions the test backend serves through the fast interface, by id.
+#[cfg(feature = "dev")]
+const FAST_METHODS: &[&str] = &["gap_2", "p_4", "id", "into_any_element", "child"];
+#[cfg(feature = "dev")]
+const FAST_FNS: &[&str] = &["div", "h_flex", "v_flex"];
+
 #[cfg(feature = "dev")]
 #[derive(Clone)]
 pub struct FakeBackend {
@@ -443,22 +449,42 @@ impl UiBackend for FakeBackend {
     }
 
     /// The fast interface: the builder methods the fake applies where the element stands,
-    /// reading the arguments where the VM holds them.
+    /// dispatched on the number `method_id` gave the name, reading the arguments where the VM
+    /// holds them.
+    fn method_id(&self, name: &str) -> Option<u32> {
+        FAST_METHODS
+            .iter()
+            .position(|m| *m == name)
+            .map(|i| i as u32)
+    }
+
+    fn fn_id(&self, path: &[String]) -> Option<u32> {
+        match path {
+            [one] => FAST_FNS.iter().position(|f| *f == one).map(|i| i as u32),
+            _ => None,
+        }
+    }
+
     fn node_call(
         &self,
         node: &mut Self::Node,
         method: &str,
+        id: Option<u32>,
         args: &mut Args<'_, Self>,
         ctx: &mut Ctx<'_, Self>,
     ) -> Result<NodeCall<Self>, String> {
-        match method {
-            "gap_2" | "p_4" => node.classes.push(method.to_string()),
-            "id" => node.id = Some(args.str(0).unwrap_or("").to_string()),
-            "into_any_element" => {
+        let Some(id) = id else {
+            return Ok(NodeCall::Declined);
+        };
+        assert_eq!(FAST_METHODS[id as usize], method, "the id names the method");
+        match id {
+            0 | 1 => node.classes.push(method.to_string()),
+            2 => node.id = Some(args.str(0).unwrap_or("").to_string()),
+            3 => {
                 let n = std::mem::replace(node, FakeNode::new("moved"));
                 return Ok(NodeCall::Value(RtVal::Element(n.into_any_element())));
             }
-            "child" => {
+            _ => {
                 let el = match args.take_node(0) {
                     Some(n) => n.into_any_element(),
                     None => {
@@ -468,7 +494,6 @@ impl UiBackend for FakeBackend {
                 };
                 node.children.push(el);
             }
-            _ => return Ok(NodeCall::Declined),
         }
         Ok(NodeCall::Applied)
     }
@@ -476,14 +501,13 @@ impl UiBackend for FakeBackend {
     fn fn_call(
         &self,
         path: &[String],
+        id: Option<u32>,
         args: &mut Args<'_, Self>,
         ctx: &mut Ctx<'_, Self>,
     ) -> Result<Option<RtVal<Self>>, String> {
-        match path {
-            [one] if matches!(one.as_str(), "div" | "h_flex" | "v_flex") => {
-                Ok(Some(RtVal::Node(FakeNode::new(one))))
-            }
-            _ => self.call_fn(path, args.take_vec(), ctx),
+        match id {
+            Some(i) => Ok(Some(RtVal::Node(FakeNode::new(FAST_FNS[i as usize])))),
+            None => self.call_fn(path, args.take_vec(), ctx),
         }
     }
 

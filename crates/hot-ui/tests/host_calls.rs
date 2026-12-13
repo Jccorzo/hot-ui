@@ -78,6 +78,18 @@ fn a_backend_with_only_the_vec_interface_builds_the_same_tree() {
 }
 
 #[test]
+fn a_call_site_asks_each_backend_type_for_its_own_ids() {
+    let e = engine();
+    render(&e, &FakeBackend::new());
+    render(&e, &VecOnly::new());
+    let _ = hot_ui::vm::stats::take();
+    let el = render(&e, &FakeBackend::new());
+    let stats = hot_ui::vm::stats::take();
+    assert!(el.summary.starts_with("div#root"), "{}", el.summary);
+    assert_eq!((stats.in_place, stats.node_calls), (9, 0), "{stats:?}");
+}
+
+#[test]
 fn a_core_constructor_call_follows_the_host_table_when_it_changes() {
     let e = engine();
     assert!(render(&e, &FakeBackend::new())

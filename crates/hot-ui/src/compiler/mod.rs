@@ -207,6 +207,30 @@ pub(crate) struct CallDesc {
     /// path (by [`crate::HostTable::function`] for a core constructor, by
     /// [`crate::HostTable::exact_function`] otherwise); 0 before the first lookup.
     pub host_absent: std::cell::Cell<u64>,
+    /// The backend's [`crate::UiBackend::fn_id`] for the path, asked once per backend type.
+    pub id: BackendId,
+}
+
+/// A backend's number for a name ([`crate::UiBackend::method_id`],
+/// [`crate::UiBackend::fn_id`]), remembered at a call site for the backend type that answered.
+#[derive(Default)]
+pub(crate) struct BackendId(std::cell::Cell<Option<(std::any::TypeId, Option<u32>)>>);
+
+impl BackendId {
+    /// The id for backend type `B`, asking `resolve` the first time (and again whenever a
+    /// different backend type runs the code).
+    #[inline]
+    pub(crate) fn get<B: 'static>(&self, resolve: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        let ty = std::any::TypeId::of::<B>();
+        match self.0.get() {
+            Some((t, id)) if t == ty => id,
+            _ => {
+                let id = resolve();
+                self.0.set(Some((ty, id)));
+                id
+            }
+        }
+    }
 }
 
 /// Whether a one-segment call path is a core constructor: called on the backend even when a
@@ -243,6 +267,7 @@ impl CallDesc {
             arg_locals,
             target: Default::default(),
             host_absent: Default::default(),
+            id: BackendId::default(),
         }
     }
 }
@@ -256,6 +281,8 @@ pub(crate) struct MethodDesc {
     /// On an element, the backend may apply it in place (every method but the ones the VM runs
     /// itself: `when`, `when_some`, `when_none`, `map`).
     pub node_in_place: bool,
+    /// The backend's [`crate::UiBackend::method_id`] for the name, asked once per backend type.
+    pub id: BackendId,
 }
 
 /// A field read or write.

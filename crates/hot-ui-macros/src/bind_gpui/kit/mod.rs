@@ -552,6 +552,7 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
             fn apply_method_args(
                 &mut self,
                 method: &str,
+                id: ::std::option::Option<u32>,
                 args: &mut hot_ui::Args<'_, GpuiBackend>,
                 ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
             ) -> ::std::result::Result<bool, ::std::string::String> {

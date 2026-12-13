@@ -1039,6 +1039,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             turbofish: turbofish.map(Rc::from),
             mut_local,
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
+            id: Default::default(),
         });
         let ix = (self.methods.len() - 1) as u32;
         self.emit(Op::CallMethod, argc, ix, span)?;

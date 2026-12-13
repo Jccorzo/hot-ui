@@ -67,9 +67,28 @@ pub trait UiBackend: Clone + 'static {
         Ok(false)
     }
 
+    /// The backend's number for method `name`, which [`UiBackend::node_call`] then receives
+    /// with the name: a call site asks once and keeps the answer, so the backend can dispatch on
+    /// an integer instead of comparing strings on every call. `None` (the default) when the
+    /// backend has none for the name; the call still arrives, by name.
+    ///
+    /// The answer must depend on `name` alone: the same for every value of the backend type and
+    /// for the whole run of the program.
+    fn method_id(&self, name: &str) -> Option<u32> {
+        let _ = name;
+        None
+    }
+
+    /// The backend's number for the function at `path`, which [`UiBackend::fn_call`] then
+    /// receives with the path; as [`UiBackend::method_id`].
+    fn fn_id(&self, path: &[String]) -> Option<u32> {
+        let _ = path;
+        None
+    }
+
     /// Applies `method` to an element under construction where it stands, reading the arguments
     /// where the caller holds them (see [`Args`]): the interface the VM calls first for every
-    /// builder method.
+    /// builder method. `id` is [`UiBackend::method_id`] of `method`.
     ///
     /// [`NodeCall::Declined`] leaves `node` and `args` as they were and sends the call to
     /// [`UiBackend::node_method`]. The default takes the arguments into a vector for
@@ -79,9 +98,11 @@ pub trait UiBackend: Clone + 'static {
         &self,
         node: &mut Self::Node,
         method: &str,
+        id: Option<u32>,
         args: &mut Args<'_, Self>,
         ctx: &mut Ctx<'_, Self>,
     ) -> Result<NodeCall<Self>, String> {
+        let _ = id;
         let mut vals = args.take_vec();
         match self.node_method_in_place(node, method, &mut vals, ctx) {
             Ok(true) => Ok(NodeCall::Applied),
@@ -94,16 +115,19 @@ pub trait UiBackend: Clone + 'static {
     }
 
     /// Calls the backend function at `path` (`div`, `px`) with the arguments where the caller
-    /// holds them (see [`Args`]): the interface the VM calls for the core constructors.
+    /// holds them (see [`Args`]): the interface the VM calls for the core constructors. `id` is
+    /// [`UiBackend::fn_id`] of `path`.
     /// `Ok(None)` when the backend has no such function (the arguments are not read again).
     ///
     /// The default takes the arguments into a vector for [`UiBackend::call_fn`].
     fn fn_call(
         &self,
         path: &[String],
+        id: Option<u32>,
         args: &mut Args<'_, Self>,
         ctx: &mut Ctx<'_, Self>,
     ) -> Result<Option<RtVal<Self>>, String> {
+        let _ = id;
         self.call_fn(path, args.take_vec(), ctx)
     }
 

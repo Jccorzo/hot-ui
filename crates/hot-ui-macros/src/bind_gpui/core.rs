@@ -2,7 +2,7 @@
 //! `gpui-kit` type, so it compiles against `gpui` alone.
 
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{format_ident, quote};
 use syn::Path;
 
 /// `install_hot_ui_backend`'s body: registers the runner of `#[hot_ui]` dispatch with the `dev`
@@ -134,13 +134,15 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
                 ::std::result::Result::Ok(false)
             }
 
-            /// Applies `method` without moving the node, reading the arguments where the VM
-            /// holds them (see `hot_ui::UiBackend::node_call`); `Ok(false)` leaves the node and
-            /// the arguments as they were. The default takes the arguments into a vector for
+            /// Applies `method` (`id` is its `hot_ui::UiBackend::method_id`) without moving the
+            /// node, reading the arguments where the VM holds them (see
+            /// `hot_ui::UiBackend::node_call`); `Ok(false)` leaves the node and the arguments as
+            /// they were. The default takes the arguments into a vector for
             /// `apply_method_in_place`.
             fn apply_method_args(
                 &mut self,
                 method: &str,
+                id: ::std::option::Option<u32>,
                 args: &mut hot_ui::Args<'_, GpuiBackend>,
                 ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
             ) -> ::std::result::Result<bool, ::std::string::String> {
@@ -205,20 +207,23 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
         }
 
         /// Applies a style method to `style` in place, reading its argument where the VM holds
-        /// it; `Ok(false)` for any other method.
+        /// it; `Ok(false)` for any other method. `id` is the method's `method_id`.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn hot_style_in_place_args(
             style: &mut #gpui::StyleRefinement,
             method: &str,
+            id: ::std::option::Option<u32>,
             args: &hot_ui::Args<'_, GpuiBackend>,
         ) -> ::std::result::Result<bool, ::std::string::String> {
-            // Style methods read only their first argument, and only as plain data.
-            let first = args.hot(0).map(|h| hot_ui::RtVal::Data(h.clone()));
-            let given: &[hot_ui::RtVal<GpuiBackend>] = match &first {
-                ::std::option::Option::Some(v) => ::std::slice::from_ref(v),
-                ::std::option::Option::None => &[],
-            };
-            ::std::result::Result::Ok(apply_styled_method(HotStyleMut(style), method, given)?.is_ok())
+            match id.or_else(|| hot_style_id(method)) {
+                ::std::option::Option::Some(id) if (id as usize) < HOT_STYLE_METHODS.len() => {
+                    // Style methods read only their first argument, and only as plain data.
+                    ::std::result::Result::Ok(
+                        hot_style_by_id(HotStyleMut(style), id, method, args.hot(0))?.is_ok(),
+                    )
+                }
+                _ => ::std::result::Result::Ok(false),
+            }
         }
 
         /// Takes argument `i` as a finished element (`.child(..)`).
@@ -244,9 +249,15 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
         pub fn hot_apply_in_place_args<T: #gpui::Styled + #gpui::ParentElement>(
             el: &mut T,
             method: &str,
+            id: ::std::option::Option<u32>,
             args: &mut hot_ui::Args<'_, GpuiBackend>,
         ) -> ::std::result::Result<bool, ::std::string::String> {
-            if hot_style_in_place_args(el.style(), method, args)? {
+            if hot_style_in_place_args(el.style(), method, id, args)? {
+                return ::std::result::Result::Ok(true);
+            }
+            if id == ::std::option::Option::Some(HOT_M_CHILD) {
+                let child = hot_args_element(args, 0, method)?;
+                el.extend([child]);
                 return ::std::result::Result::Ok(true);
             }
             match method {
@@ -488,6 +499,8 @@ pub(super) fn backend_struct() -> TokenStream2 {
             host: ::std::rc::Rc<hot_ui::HostTable<Self>>,
             transitions: ::std::rc::Rc<[HotScopedTransition]>,
             known: ::std::rc::Rc<[HotKnownNames]>,
+            /// By method id: whether a node transition intercepts the method.
+            intercepted: ::std::rc::Rc<[bool]>,
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
@@ -519,10 +532,20 @@ pub(super) fn backend_struct() -> TokenStream2 {
                             .get()
                             .and_then(|lock| lock.read().ok().map(|g| g.clone()))
                             .unwrap_or_default();
+                        let intercepted: ::std::vec::Vec<bool> = HOT_STYLE_METHODS
+                            .iter()
+                            .chain(HOT_ELEMENT_METHODS)
+                            .map(|name| {
+                                transitions
+                                    .iter()
+                                    .any(|(only, _)| only.is_none_or(|m| m.contains(name)))
+                            })
+                            .collect();
                         let backend = GpuiBackend {
                             host: ::std::rc::Rc::new(table),
                             transitions: ::std::rc::Rc::from(transitions.into_boxed_slice()),
                             known: ::std::rc::Rc::from(known.into_boxed_slice()),
+                            intercepted: ::std::rc::Rc::from(intercepted.into_boxed_slice()),
                         };
                         *guard = (ver, ::std::option::Option::Some(backend.clone()));
                         backend
@@ -530,6 +553,17 @@ pub(super) fn backend_struct() -> TokenStream2 {
                         guard.1.clone().unwrap()
                     }
                 })
+            }
+
+            /// Whether a node transition intercepts `method` (`id` its method id).
+            fn intercepts(&self, method: &str, id: ::std::option::Option<u32>) -> bool {
+                match id.and_then(|i| self.intercepted.get(i as usize)) {
+                    ::std::option::Option::Some(hit) => *hit,
+                    ::std::option::Option::None => self
+                        .transitions
+                        .iter()
+                        .any(|(only, _)| only.is_none_or(|m| m.contains(&method))),
+                }
             }
         }
 
@@ -547,7 +581,11 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
     quote! {
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_element_id(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::ElementId> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_element_id_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_element_id_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::ElementId> {
             match h {
                 hot_ui::HotVal::Str(s) => {
                     ::std::option::Option::Some(#gpui::ElementId::Name(#gpui::SharedString::from(s.to_string())))
@@ -574,17 +612,23 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_pixels(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::Pixels> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_pixels_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_pixels_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::Pixels> {
             h.downcast_opaque::<#gpui::Pixels>()
                 .copied()
                 .or_else(|| h.as_float().map(|f| #gpui::px(f as f32)))
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
-        pub fn to_absolute_length(
-            v: &hot_ui::RtVal<GpuiBackend>,
-        ) -> ::std::option::Option<#gpui::AbsoluteLength> {
-            let h = v.as_hot()?;
+        pub fn to_absolute_length(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::AbsoluteLength> {
+            v.as_hot().and_then(to_absolute_length_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_absolute_length_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::AbsoluteLength> {
             if let ::std::option::Option::Some(p) = h.downcast_opaque::<#gpui::Pixels>() {
                 return ::std::option::Option::Some(#gpui::AbsoluteLength::Pixels(*p));
             }
@@ -599,28 +643,38 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
-        pub fn to_definite_length(
-            v: &hot_ui::RtVal<GpuiBackend>,
-        ) -> ::std::option::Option<#gpui::DefiniteLength> {
-            let h = v.as_hot()?;
+        pub fn to_definite_length(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::DefiniteLength> {
+            v.as_hot().and_then(to_definite_length_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_definite_length_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::DefiniteLength> {
             if let ::std::option::Option::Some(d) = h.downcast_opaque::<#gpui::DefiniteLength>() {
                 return ::std::option::Option::Some(*d);
             }
-            to_absolute_length(v).map(#gpui::DefiniteLength::Absolute)
+            to_absolute_length_hot(h).map(#gpui::DefiniteLength::Absolute)
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_length(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::Length> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_length_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_length_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::Length> {
             if let ::std::option::Option::Some(l) = h.downcast_opaque::<#gpui::Length>() {
                 return ::std::option::Option::Some(*l);
             }
-            to_definite_length(v).map(#gpui::Length::Definite)
+            to_definite_length_hot(h).map(#gpui::Length::Definite)
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_hsla(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::Hsla> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_hsla_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_hsla_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::Hsla> {
             h.downcast_opaque::<#gpui::Hsla>()
                 .copied()
                 .or_else(|| h.downcast_opaque::<#gpui::Rgba>().map(|r| (*r).into()))
@@ -628,7 +682,11 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_font_weight(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::FontWeight> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_font_weight_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_font_weight_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::FontWeight> {
             if let ::std::option::Option::Some(w) = h.downcast_opaque::<#gpui::FontWeight>() {
                 return ::std::option::Option::Some(*w);
             }
@@ -726,7 +784,11 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn to_role(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::Role> {
-            let h = v.as_hot()?;
+            v.as_hot().and_then(to_role_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_role_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::Role> {
             if let ::std::option::Option::Some(r) = h.downcast_opaque::<#gpui::Role>() {
                 return ::std::option::Option::Some(*r);
             }
@@ -737,10 +799,12 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
-        pub fn to_mouse_button(
-            v: &hot_ui::RtVal<GpuiBackend>,
-        ) -> ::std::option::Option<#gpui::MouseButton> {
-            let h = v.as_hot()?;
+        pub fn to_mouse_button(v: &hot_ui::RtVal<GpuiBackend>) -> ::std::option::Option<#gpui::MouseButton> {
+            v.as_hot().and_then(to_mouse_button_hot)
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn to_mouse_button_hot(h: &hot_ui::HotVal) -> ::std::option::Option<#gpui::MouseButton> {
             if let ::std::option::Option::Some(b) = h.downcast_opaque::<#gpui::MouseButton>() {
                 return ::std::option::Option::Some(*b);
             }
@@ -789,9 +853,573 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
     }
 }
 
-/// The shared `Styled` dispatcher.
+/// The style methods that are `el.<name>()`, without arguments.
+const PLAIN_STYLES: &[&str] = &[
+    "flex",
+    "flex_1",
+    "flex_auto",
+    "flex_initial",
+    "flex_none",
+    "flex_col",
+    "flex_row",
+    "flex_col_reverse",
+    "flex_row_reverse",
+    "flex_wrap",
+    "flex_nowrap",
+    "flex_shrink_0",
+    "flex_shrink_1",
+    "flex_grow_0",
+    "flex_grow_1",
+    "block",
+    "hidden",
+    "visible",
+    "invisible",
+    "relative",
+    "absolute",
+    "items_start",
+    "items_end",
+    "items_center",
+    "items_baseline",
+    "items_stretch",
+    "justify_start",
+    "justify_end",
+    "justify_center",
+    "justify_between",
+    "justify_around",
+    "justify_evenly",
+    "content_start",
+    "content_end",
+    "content_center",
+    "content_between",
+    "size_full",
+    "w_full",
+    "h_full",
+    "w_auto",
+    "h_auto",
+    "min_w_0",
+    "min_h_0",
+    "min_w_full",
+    "min_h_full",
+    "max_w_full",
+    "max_h_full",
+    "inset_0",
+    "top_0",
+    "top_0p5",
+    "top_1",
+    "top_1p5",
+    "top_2",
+    "top_2p5",
+    "top_3",
+    "top_3p5",
+    "top_4",
+    "top_5",
+    "top_6",
+    "top_8",
+    "bottom_0",
+    "bottom_0p5",
+    "bottom_1",
+    "bottom_1p5",
+    "bottom_2",
+    "bottom_2p5",
+    "bottom_3",
+    "bottom_3p5",
+    "bottom_4",
+    "bottom_5",
+    "bottom_6",
+    "bottom_8",
+    "left_0",
+    "left_0p5",
+    "left_1",
+    "left_1p5",
+    "left_2",
+    "left_2p5",
+    "left_3",
+    "left_3p5",
+    "left_4",
+    "left_5",
+    "left_6",
+    "left_8",
+    "right_0",
+    "right_0p5",
+    "right_1",
+    "right_1p5",
+    "right_2",
+    "right_2p5",
+    "right_3",
+    "right_3p5",
+    "right_4",
+    "right_5",
+    "right_6",
+    "right_8",
+    "mx_auto",
+    "my_auto",
+    "m_auto",
+    "ml_auto",
+    "mr_auto",
+    "gap_0",
+    "gap_0p5",
+    "gap_1",
+    "gap_1p5",
+    "gap_2",
+    "gap_2p5",
+    "gap_3",
+    "gap_3p5",
+    "gap_4",
+    "gap_5",
+    "gap_6",
+    "gap_8",
+    "gap_10",
+    "gap_12",
+    "gap_x_0",
+    "gap_x_0p5",
+    "gap_x_1",
+    "gap_x_1p5",
+    "gap_x_2",
+    "gap_x_2p5",
+    "gap_x_3",
+    "gap_x_3p5",
+    "gap_x_4",
+    "gap_x_5",
+    "gap_x_6",
+    "gap_x_8",
+    "gap_y_0",
+    "gap_y_0p5",
+    "gap_y_1",
+    "gap_y_1p5",
+    "gap_y_2",
+    "gap_y_2p5",
+    "gap_y_3",
+    "gap_y_3p5",
+    "gap_y_4",
+    "gap_y_5",
+    "gap_y_6",
+    "gap_y_8",
+    "p_0",
+    "p_0p5",
+    "p_1",
+    "p_1p5",
+    "p_2",
+    "p_2p5",
+    "p_3",
+    "p_3p5",
+    "p_4",
+    "p_5",
+    "p_6",
+    "p_8",
+    "p_10",
+    "p_12",
+    "px_0",
+    "px_0p5",
+    "px_1",
+    "px_1p5",
+    "px_2",
+    "px_2p5",
+    "px_3",
+    "px_3p5",
+    "px_4",
+    "px_5",
+    "px_6",
+    "px_8",
+    "py_0",
+    "py_0p5",
+    "py_1",
+    "py_1p5",
+    "py_2",
+    "py_2p5",
+    "py_3",
+    "py_3p5",
+    "py_4",
+    "py_5",
+    "py_6",
+    "py_8",
+    "pt_0",
+    "pt_0p5",
+    "pt_1",
+    "pt_1p5",
+    "pt_2",
+    "pt_2p5",
+    "pt_3",
+    "pt_3p5",
+    "pt_4",
+    "pt_5",
+    "pt_6",
+    "pt_8",
+    "pb_0",
+    "pb_0p5",
+    "pb_1",
+    "pb_1p5",
+    "pb_2",
+    "pb_2p5",
+    "pb_3",
+    "pb_3p5",
+    "pb_4",
+    "pb_5",
+    "pb_6",
+    "pb_8",
+    "pl_0",
+    "pl_0p5",
+    "pl_1",
+    "pl_1p5",
+    "pl_2",
+    "pl_2p5",
+    "pl_3",
+    "pl_3p5",
+    "pl_4",
+    "pl_5",
+    "pl_6",
+    "pl_8",
+    "pr_0",
+    "pr_0p5",
+    "pr_1",
+    "pr_1p5",
+    "pr_2",
+    "pr_2p5",
+    "pr_3",
+    "pr_3p5",
+    "pr_4",
+    "pr_5",
+    "pr_6",
+    "pr_8",
+    "m_0",
+    "m_0p5",
+    "m_1",
+    "m_1p5",
+    "m_2",
+    "m_2p5",
+    "m_3",
+    "m_4",
+    "m_6",
+    "m_8",
+    "mx_0",
+    "mx_0p5",
+    "mx_1",
+    "mx_1p5",
+    "mx_2",
+    "mx_2p5",
+    "mx_3",
+    "mx_4",
+    "mx_6",
+    "mx_8",
+    "my_0",
+    "my_0p5",
+    "my_1",
+    "my_1p5",
+    "my_2",
+    "my_2p5",
+    "my_3",
+    "my_4",
+    "my_6",
+    "my_8",
+    "mt_0",
+    "mt_0p5",
+    "mt_1",
+    "mt_1p5",
+    "mt_2",
+    "mt_3",
+    "mt_4",
+    "mt_6",
+    "mb_0",
+    "mb_0p5",
+    "mb_1",
+    "mb_1p5",
+    "mb_2",
+    "mb_3",
+    "mb_4",
+    "mb_6",
+    "ml_0",
+    "ml_0p5",
+    "ml_1",
+    "ml_1p5",
+    "ml_2",
+    "ml_3",
+    "ml_4",
+    "mr_0",
+    "mr_0p5",
+    "mr_1",
+    "mr_1p5",
+    "mr_2",
+    "mr_3",
+    "mr_4",
+    "rounded_none",
+    "rounded_sm",
+    "rounded_md",
+    "rounded_lg",
+    "rounded_xl",
+    "rounded_2xl",
+    "rounded_full",
+    "border_0",
+    "border_1",
+    "border_2",
+    "border_4",
+    "border_t_1",
+    "border_b_1",
+    "border_l_1",
+    "border_r_1",
+    "border_t_2",
+    "border_b_2",
+    "border_l_2",
+    "border_r_2",
+    "border_dashed",
+    "shadow_none",
+    "shadow_2xs",
+    "shadow_xs",
+    "shadow_sm",
+    "shadow_md",
+    "shadow_lg",
+    "shadow_xl",
+    "shadow_2xl",
+    "text_xs",
+    "text_sm",
+    "text_base",
+    "text_lg",
+    "text_xl",
+    "text_2xl",
+    "text_3xl",
+    "text_left",
+    "text_center",
+    "text_right",
+    "italic",
+    "underline",
+    "line_through",
+    "overflow_hidden",
+    "overflow_x_hidden",
+    "overflow_y_hidden",
+    "truncate",
+    "text_ellipsis",
+    "whitespace_nowrap",
+    "whitespace_normal",
+    "cursor_pointer",
+    "cursor_default",
+    "cursor_text",
+    "cursor_not_allowed",
+    "cursor_grab",
+    "cursor_grabbing",
+    "cursor_col_resize",
+    "cursor_row_resize",
+];
+
+/// Every style method the bridge applies, with the expression that applies it to `el` (its
+/// first argument is `first: Option<&HotVal>`), sorted by name: a method's index is its id.
+pub(super) fn style_methods(gpui: &Path) -> Vec<(&'static str, TokenStream2)> {
+    let mut all: Vec<(&'static str, TokenStream2)> = PLAIN_STYLES
+        .iter()
+        .map(|name| {
+            let m = format_ident!("{}", name);
+            (*name, quote!(el.#m()))
+        })
+        .collect();
+    all.extend([
+        ("v_flex", quote!(el.flex().flex_col())),
+        ("h_flex", quote!(el.flex().flex_row().items_center())),
+        (
+            "flex_shrink",
+            quote!({
+                let v = first.and_then(hot_ui::HotVal::as_float).unwrap_or(1.0) as f32;
+                el.flex_shrink(v)
+            }),
+        ),
+        (
+            "flex_grow",
+            quote!({
+                let v = first.and_then(hot_ui::HotVal::as_float).unwrap_or(1.0) as f32;
+                el.flex_grow(v)
+            }),
+        ),
+        ("w", quote!(el.w(need_len()?))),
+        ("h", quote!(el.h(need_len()?))),
+        ("size", quote!(el.size(need_len()?))),
+        ("min_w", quote!(el.min_w(need_len()?))),
+        ("max_w", quote!(el.max_w(need_len()?))),
+        ("min_h", quote!(el.min_h(need_len()?))),
+        ("max_h", quote!(el.max_h(need_len()?))),
+        ("flex_basis", quote!(el.flex_basis(need_len()?))),
+        ("top", quote!(el.top(need_def()?))),
+        ("bottom", quote!(el.bottom(need_def()?))),
+        ("left", quote!(el.left(need_def()?))),
+        ("right", quote!(el.right(need_def()?))),
+        ("p", quote!(el.p(need_def()?))),
+        ("px", quote!(el.px(need_def()?))),
+        ("py", quote!(el.py(need_def()?))),
+        ("pt", quote!(el.pt(need_def()?))),
+        ("pb", quote!(el.pb(need_def()?))),
+        ("pl", quote!(el.pl(need_def()?))),
+        ("pr", quote!(el.pr(need_def()?))),
+        ("m", quote!(el.m(need_def()?))),
+        ("mx", quote!(el.mx(need_def()?))),
+        ("my", quote!(el.my(need_def()?))),
+        ("mt", quote!(el.mt(need_def()?))),
+        ("mb", quote!(el.mb(need_def()?))),
+        ("ml", quote!(el.ml(need_def()?))),
+        ("mr", quote!(el.mr(need_def()?))),
+        ("gap", quote!(el.gap(need_def()?))),
+        ("gap_x", quote!(el.gap_x(need_def()?))),
+        ("gap_y", quote!(el.gap_y(need_def()?))),
+        ("rounded", quote!(el.rounded(need_abs()?))),
+        ("rounded_t", quote!(el.rounded_t(need_abs()?))),
+        ("rounded_b", quote!(el.rounded_b(need_abs()?))),
+        ("rounded_l", quote!(el.rounded_l(need_abs()?))),
+        ("rounded_r", quote!(el.rounded_r(need_abs()?))),
+        ("rounded_tl", quote!(el.rounded_tl(need_abs()?))),
+        ("rounded_tr", quote!(el.rounded_tr(need_abs()?))),
+        ("rounded_bl", quote!(el.rounded_bl(need_abs()?))),
+        ("rounded_br", quote!(el.rounded_br(need_abs()?))),
+        ("border", quote!(el.border(need_abs()?))),
+        ("border_t", quote!(el.border_t(need_abs()?))),
+        ("border_b", quote!(el.border_b(need_abs()?))),
+        ("border_l", quote!(el.border_l(need_abs()?))),
+        ("border_r", quote!(el.border_r(need_abs()?))),
+        ("text_size", quote!(el.text_size(need_abs()?))),
+        ("line_height", quote!(el.line_height(need_def()?))),
+        ("border_t_0", quote!(el.border_t(#gpui::px(0.)))),
+        ("border_b_0", quote!(el.border_b(#gpui::px(0.)))),
+        ("border_l_0", quote!(el.border_l(#gpui::px(0.)))),
+        ("border_r_0", quote!(el.border_r(#gpui::px(0.)))),
+        ("bg", quote!(el.bg(need_color()?))),
+        ("border_color", quote!(el.border_color(need_color()?))),
+        ("text_color", quote!(el.text_color(need_color()?))),
+        ("text_bg", quote!(el.text_bg(need_color()?))),
+        (
+            "text_decoration_color",
+            quote!(el.text_decoration_color(need_color()?)),
+        ),
+        (
+            "opacity",
+            quote!({
+                let v = first
+                    .and_then(hot_ui::HotVal::as_float)
+                    .ok_or_else(|| "`.opacity()` expects f32".to_string())?;
+                el.opacity(v as f32)
+            }),
+        ),
+        (
+            "font_family",
+            quote!({
+                let fam = first.and_then(hot_ui::HotVal::as_str)
+                    .ok_or_else(|| "`.font_family()` expects string".to_string())?;
+                el.font_family(#gpui::SharedString::from(fam.to_string()))
+            }),
+        ),
+        (
+            "font_weight",
+            quote!({
+                let w = first
+                    .and_then(to_font_weight_hot)
+                    .ok_or_else(|| "`.font_weight()` expects FontWeight".to_string())?;
+                el.font_weight(w)
+            }),
+        ),
+        ("font_thin", quote!(el.font_weight(#gpui::FontWeight::THIN))),
+        (
+            "font_extralight",
+            quote!(el.font_weight(#gpui::FontWeight::EXTRA_LIGHT)),
+        ),
+        (
+            "font_light",
+            quote!(el.font_weight(#gpui::FontWeight::LIGHT)),
+        ),
+        (
+            "font_normal",
+            quote!(el.font_weight(#gpui::FontWeight::NORMAL)),
+        ),
+        (
+            "font_medium",
+            quote!(el.font_weight(#gpui::FontWeight::MEDIUM)),
+        ),
+        (
+            "font_semibold",
+            quote!(el.font_weight(#gpui::FontWeight::SEMIBOLD)),
+        ),
+        ("font_bold", quote!(el.font_weight(#gpui::FontWeight::BOLD))),
+        (
+            "font_extrabold",
+            quote!(el.font_weight(#gpui::FontWeight::EXTRA_BOLD)),
+        ),
+        (
+            "font_black",
+            quote!(el.font_weight(#gpui::FontWeight::BLACK)),
+        ),
+    ]);
+    all.sort_by_key(|(name, _)| *name);
+    all
+}
+
+/// The shared `Styled` dispatcher: by id (the fast interface) and by name.
 pub(super) fn styled_dispatch(gpui: &Path) -> TokenStream2 {
+    let styles = style_methods(gpui);
+    let names = styles.iter().map(|(name, _)| *name);
+    let ids = (0..styles.len() as u32).map(proc_macro2::Literal::u32_suffixed);
+    let bodies = styles.iter().map(|(_, body)| body);
     quote! {
+        /// Every style method the bridge applies, sorted: a method's index is its id.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_STYLE_METHODS: &[&str] = &[#(#names),*];
+
+        /// The element methods with an id after the style methods' (`HOT_M_CHILD` is the first).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_ELEMENT_METHODS: &[&str] = &["child", "children", "id", "into_any_element", "into_element"];
+
+        /// The id of `.child(..)`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_M_CHILD: u32 = HOT_STYLE_METHODS.len() as u32;
+
+        /// The core constructors `GpuiBackend::fn_call` serves, by id.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub const HOT_CORE_FNS: &[&str] = &["div", "v_flex", "h_flex", "px", "rems", "relative"];
+
+        /// `GpuiBackend::method_id`: a style method's index in `HOT_STYLE_METHODS`, or
+        /// `HOT_M_CHILD` plus the index in `HOT_ELEMENT_METHODS`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_method_id(name: &str) -> ::std::option::Option<u32> {
+            hot_style_id(name).or_else(|| {
+                HOT_ELEMENT_METHODS
+                    .iter()
+                    .position(|m| *m == name)
+                    .map(|i| HOT_M_CHILD + i as u32)
+            })
+        }
+
+        /// The id of style method `method`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_style_id(method: &str) -> ::std::option::Option<u32> {
+            HOT_STYLE_METHODS.binary_search(&method).ok().map(|i| i as u32)
+        }
+
+        /// Applies style method `id` (named `method`, for messages) to `el`, with `first` its
+        /// first argument; `Ok(Err(el))` for an id that is not a style method.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_style_by_id<T: #gpui::Styled>(
+            el: T,
+            id: u32,
+            method: &str,
+            first: ::std::option::Option<&hot_ui::HotVal>,
+        ) -> ::std::result::Result<::std::result::Result<T, T>, ::std::string::String> {
+            let need_len = || {
+                first
+                    .and_then(to_length_hot)
+                    .ok_or_else(|| format!("`.{method}()` expects a length (e.g. `px(8.)`)"))
+            };
+            let need_def = || {
+                first
+                    .and_then(to_definite_length_hot)
+                    .ok_or_else(|| format!("`.{method}()` expects a definite length (e.g. `px(8.)`)"))
+            };
+            let need_abs = || {
+                first
+                    .and_then(to_absolute_length_hot)
+                    .ok_or_else(|| format!("`.{method}()` expects an absolute length (e.g. `px(8.)`)"))
+            };
+            let need_color = || {
+                first
+                    .and_then(to_hsla_hot)
+                    .ok_or_else(|| format!("`.{method}()` expects an Hsla/Rgba color"))
+            };
+            let out = match id {
+                #(#ids => #bodies,)*
+                _ => return ::std::result::Result::Ok(::std::result::Result::Err(el)),
+            };
+            ::std::result::Result::Ok(::std::result::Result::Ok(out))
+        }
+
         /// Uniform `Styled` method dispatcher shared across `Div`, `Stateful<Div>`,
         /// `ObservedElement<Stateful<Div>>`, `Scrollable<...>`, `StyleRefinement`, `Button`, `Icon`.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
@@ -800,492 +1428,12 @@ pub(super) fn styled_dispatch(gpui: &Path) -> TokenStream2 {
             method: &str,
             args: &[hot_ui::RtVal<GpuiBackend>],
         ) -> ::std::result::Result<::std::result::Result<T, T>, ::std::string::String> {
-            let need_len = || {
-                args.first()
-                    .and_then(to_length)
-                    .ok_or_else(|| format!("`.{method}()` expects a length (e.g. `px(8.)`)"))
-            };
-            let need_def = || {
-                args.first()
-                    .and_then(to_definite_length)
-                    .ok_or_else(|| format!("`.{method}()` expects a definite length (e.g. `px(8.)`)"))
-            };
-            let need_abs = || {
-                args.first()
-                    .and_then(to_absolute_length)
-                    .ok_or_else(|| format!("`.{method}()` expects an absolute length (e.g. `px(8.)`)"))
-            };
-            let need_color = || {
-                args.first()
-                    .and_then(to_hsla)
-                    .ok_or_else(|| format!("`.{method}()` expects an Hsla/Rgba color"))
-            };
-
-            let out = match method {
-                // Flex & layout
-                "flex" => el.flex(),
-                "v_flex" => el.flex().flex_col(),
-                "h_flex" => el.flex().flex_row().items_center(),
-                "flex_1" => el.flex_1(),
-                "flex_auto" => el.flex_auto(),
-                "flex_initial" => el.flex_initial(),
-                "flex_none" => el.flex_none(),
-                "flex_col" => el.flex_col(),
-                "flex_row" => el.flex_row(),
-                "flex_col_reverse" => el.flex_col_reverse(),
-                "flex_row_reverse" => el.flex_row_reverse(),
-                "flex_wrap" => el.flex_wrap(),
-                "flex_nowrap" => el.flex_nowrap(),
-                "flex_shrink_0" => el.flex_shrink_0(),
-                "flex_shrink_1" => el.flex_shrink_1(),
-                "flex_grow_0" => el.flex_grow_0(),
-                "flex_grow_1" => el.flex_grow_1(),
-                "flex_shrink" => {
-                    let v = args.first().and_then(hot_ui::RtVal::as_f64).unwrap_or(1.0) as f32;
-                    el.flex_shrink(v)
+            match hot_style_id(method) {
+                ::std::option::Option::Some(id) => {
+                    hot_style_by_id(el, id, method, args.first().and_then(hot_ui::RtVal::as_hot))
                 }
-                "flex_grow" => {
-                    let v = args.first().and_then(hot_ui::RtVal::as_f64).unwrap_or(1.0) as f32;
-                    el.flex_grow(v)
-                }
-                "block" => el.block(),
-                "hidden" => el.hidden(),
-                "visible" => el.visible(),
-                "invisible" => el.invisible(),
-                "relative" => el.relative(),
-                "absolute" => el.absolute(),
-                "items_start" => el.items_start(),
-                "items_end" => el.items_end(),
-                "items_center" => el.items_center(),
-                "items_baseline" => el.items_baseline(),
-                "items_stretch" => el.items_stretch(),
-                "justify_start" => el.justify_start(),
-                "justify_end" => el.justify_end(),
-                "justify_center" => el.justify_center(),
-                "justify_between" => el.justify_between(),
-                "justify_around" => el.justify_around(),
-                "justify_evenly" => el.justify_evenly(),
-                "content_start" => el.content_start(),
-                "content_end" => el.content_end(),
-                "content_center" => el.content_center(),
-                "content_between" => el.content_between(),
-                "size_full" => el.size_full(),
-                "w_full" => el.w_full(),
-                "h_full" => el.h_full(),
-                "w_auto" => el.w_auto(),
-                "h_auto" => el.h_auto(),
-                "min_w_0" => el.min_w_0(),
-                "min_h_0" => el.min_h_0(),
-                "min_w_full" => el.min_w_full(),
-                "min_h_full" => el.min_h_full(),
-                "max_w_full" => el.max_w_full(),
-                "max_h_full" => el.max_h_full(),
-                "inset_0" => el.inset_0(),
-                "top_0" => el.top_0(),
-                "top_0p5" => el.top_0p5(),
-                "top_1" => el.top_1(),
-                "top_1p5" => el.top_1p5(),
-                "top_2" => el.top_2(),
-                "top_2p5" => el.top_2p5(),
-                "top_3" => el.top_3(),
-                "top_3p5" => el.top_3p5(),
-                "top_4" => el.top_4(),
-                "top_5" => el.top_5(),
-                "top_6" => el.top_6(),
-                "top_8" => el.top_8(),
-                "bottom_0" => el.bottom_0(),
-                "bottom_0p5" => el.bottom_0p5(),
-                "bottom_1" => el.bottom_1(),
-                "bottom_1p5" => el.bottom_1p5(),
-                "bottom_2" => el.bottom_2(),
-                "bottom_2p5" => el.bottom_2p5(),
-                "bottom_3" => el.bottom_3(),
-                "bottom_3p5" => el.bottom_3p5(),
-                "bottom_4" => el.bottom_4(),
-                "bottom_5" => el.bottom_5(),
-                "bottom_6" => el.bottom_6(),
-                "bottom_8" => el.bottom_8(),
-                "left_0" => el.left_0(),
-                "left_0p5" => el.left_0p5(),
-                "left_1" => el.left_1(),
-                "left_1p5" => el.left_1p5(),
-                "left_2" => el.left_2(),
-                "left_2p5" => el.left_2p5(),
-                "left_3" => el.left_3(),
-                "left_3p5" => el.left_3p5(),
-                "left_4" => el.left_4(),
-                "left_5" => el.left_5(),
-                "left_6" => el.left_6(),
-                "left_8" => el.left_8(),
-                "right_0" => el.right_0(),
-                "right_0p5" => el.right_0p5(),
-                "right_1" => el.right_1(),
-                "right_1p5" => el.right_1p5(),
-                "right_2" => el.right_2(),
-                "right_2p5" => el.right_2p5(),
-                "right_3" => el.right_3(),
-                "right_3p5" => el.right_3p5(),
-                "right_4" => el.right_4(),
-                "right_5" => el.right_5(),
-                "right_6" => el.right_6(),
-                "right_8" => el.right_8(),
-                "mx_auto" => el.mx_auto(),
-                "my_auto" => el.my_auto(),
-                "m_auto" => el.m_auto(),
-                "ml_auto" => el.ml_auto(),
-                "mr_auto" => el.mr_auto(),
-
-                // Dynamic length methods
-                "w" => el.w(need_len()?),
-                "h" => el.h(need_len()?),
-                "size" => el.size(need_len()?),
-                "min_w" => el.min_w(need_len()?),
-                "max_w" => el.max_w(need_len()?),
-                "min_h" => el.min_h(need_len()?),
-                "max_h" => el.max_h(need_len()?),
-                "flex_basis" => el.flex_basis(need_len()?),
-                "top" => el.top(need_def()?),
-                "bottom" => el.bottom(need_def()?),
-                "left" => el.left(need_def()?),
-                "right" => el.right(need_def()?),
-                "p" => el.p(need_def()?),
-                "px" => el.px(need_def()?),
-                "py" => el.py(need_def()?),
-                "pt" => el.pt(need_def()?),
-                "pb" => el.pb(need_def()?),
-                "pl" => el.pl(need_def()?),
-                "pr" => el.pr(need_def()?),
-                "m" => el.m(need_def()?),
-                "mx" => el.mx(need_def()?),
-                "my" => el.my(need_def()?),
-                "mt" => el.mt(need_def()?),
-                "mb" => el.mb(need_def()?),
-                "ml" => el.ml(need_def()?),
-                "mr" => el.mr(need_def()?),
-                "gap" => el.gap(need_def()?),
-                "gap_x" => el.gap_x(need_def()?),
-                "gap_y" => el.gap_y(need_def()?),
-                "rounded" => el.rounded(need_abs()?),
-                "rounded_t" => el.rounded_t(need_abs()?),
-                "rounded_b" => el.rounded_b(need_abs()?),
-                "rounded_l" => el.rounded_l(need_abs()?),
-                "rounded_r" => el.rounded_r(need_abs()?),
-                "rounded_tl" => el.rounded_tl(need_abs()?),
-                "rounded_tr" => el.rounded_tr(need_abs()?),
-                "rounded_bl" => el.rounded_bl(need_abs()?),
-                "rounded_br" => el.rounded_br(need_abs()?),
-                "border" => el.border(need_abs()?),
-                "border_t" => el.border_t(need_abs()?),
-                "border_b" => el.border_b(need_abs()?),
-                "border_l" => el.border_l(need_abs()?),
-                "border_r" => el.border_r(need_abs()?),
-                "text_size" => el.text_size(need_abs()?),
-                "line_height" => el.line_height(need_def()?),
-
-                // Spacing scale shorthands
-                "gap_0" => el.gap_0(),
-                "gap_0p5" => el.gap_0p5(),
-                "gap_1" => el.gap_1(),
-                "gap_1p5" => el.gap_1p5(),
-                "gap_2" => el.gap_2(),
-                "gap_2p5" => el.gap_2p5(),
-                "gap_3" => el.gap_3(),
-                "gap_3p5" => el.gap_3p5(),
-                "gap_4" => el.gap_4(),
-                "gap_5" => el.gap_5(),
-                "gap_6" => el.gap_6(),
-                "gap_8" => el.gap_8(),
-                "gap_10" => el.gap_10(),
-                "gap_12" => el.gap_12(),
-
-                "gap_x_0" => el.gap_x_0(),
-                "gap_x_0p5" => el.gap_x_0p5(),
-                "gap_x_1" => el.gap_x_1(),
-                "gap_x_1p5" => el.gap_x_1p5(),
-                "gap_x_2" => el.gap_x_2(),
-                "gap_x_2p5" => el.gap_x_2p5(),
-                "gap_x_3" => el.gap_x_3(),
-                "gap_x_3p5" => el.gap_x_3p5(),
-                "gap_x_4" => el.gap_x_4(),
-                "gap_x_5" => el.gap_x_5(),
-                "gap_x_6" => el.gap_x_6(),
-                "gap_x_8" => el.gap_x_8(),
-
-                "gap_y_0" => el.gap_y_0(),
-                "gap_y_0p5" => el.gap_y_0p5(),
-                "gap_y_1" => el.gap_y_1(),
-                "gap_y_1p5" => el.gap_y_1p5(),
-                "gap_y_2" => el.gap_y_2(),
-                "gap_y_2p5" => el.gap_y_2p5(),
-                "gap_y_3" => el.gap_y_3(),
-                "gap_y_3p5" => el.gap_y_3p5(),
-                "gap_y_4" => el.gap_y_4(),
-                "gap_y_5" => el.gap_y_5(),
-                "gap_y_6" => el.gap_y_6(),
-                "gap_y_8" => el.gap_y_8(),
-
-                "p_0" => el.p_0(),
-                "p_0p5" => el.p_0p5(),
-                "p_1" => el.p_1(),
-                "p_1p5" => el.p_1p5(),
-                "p_2" => el.p_2(),
-                "p_2p5" => el.p_2p5(),
-                "p_3" => el.p_3(),
-                "p_3p5" => el.p_3p5(),
-                "p_4" => el.p_4(),
-                "p_5" => el.p_5(),
-                "p_6" => el.p_6(),
-                "p_8" => el.p_8(),
-                "p_10" => el.p_10(),
-                "p_12" => el.p_12(),
-
-                "px_0" => el.px_0(),
-                "px_0p5" => el.px_0p5(),
-                "px_1" => el.px_1(),
-                "px_1p5" => el.px_1p5(),
-                "px_2" => el.px_2(),
-                "px_2p5" => el.px_2p5(),
-                "px_3" => el.px_3(),
-                "px_3p5" => el.px_3p5(),
-                "px_4" => el.px_4(),
-                "px_5" => el.px_5(),
-                "px_6" => el.px_6(),
-                "px_8" => el.px_8(),
-
-                "py_0" => el.py_0(),
-                "py_0p5" => el.py_0p5(),
-                "py_1" => el.py_1(),
-                "py_1p5" => el.py_1p5(),
-                "py_2" => el.py_2(),
-                "py_2p5" => el.py_2p5(),
-                "py_3" => el.py_3(),
-                "py_3p5" => el.py_3p5(),
-                "py_4" => el.py_4(),
-                "py_5" => el.py_5(),
-                "py_6" => el.py_6(),
-                "py_8" => el.py_8(),
-
-                "pt_0" => el.pt_0(),
-                "pt_0p5" => el.pt_0p5(),
-                "pt_1" => el.pt_1(),
-                "pt_1p5" => el.pt_1p5(),
-                "pt_2" => el.pt_2(),
-                "pt_2p5" => el.pt_2p5(),
-                "pt_3" => el.pt_3(),
-                "pt_3p5" => el.pt_3p5(),
-                "pt_4" => el.pt_4(),
-                "pt_5" => el.pt_5(),
-                "pt_6" => el.pt_6(),
-                "pt_8" => el.pt_8(),
-
-                "pb_0" => el.pb_0(),
-                "pb_0p5" => el.pb_0p5(),
-                "pb_1" => el.pb_1(),
-                "pb_1p5" => el.pb_1p5(),
-                "pb_2" => el.pb_2(),
-                "pb_2p5" => el.pb_2p5(),
-                "pb_3" => el.pb_3(),
-                "pb_3p5" => el.pb_3p5(),
-                "pb_4" => el.pb_4(),
-                "pb_5" => el.pb_5(),
-                "pb_6" => el.pb_6(),
-                "pb_8" => el.pb_8(),
-
-                "pl_0" => el.pl_0(),
-                "pl_0p5" => el.pl_0p5(),
-                "pl_1" => el.pl_1(),
-                "pl_1p5" => el.pl_1p5(),
-                "pl_2" => el.pl_2(),
-                "pl_2p5" => el.pl_2p5(),
-                "pl_3" => el.pl_3(),
-                "pl_3p5" => el.pl_3p5(),
-                "pl_4" => el.pl_4(),
-                "pl_5" => el.pl_5(),
-                "pl_6" => el.pl_6(),
-                "pl_8" => el.pl_8(),
-
-                "pr_0" => el.pr_0(),
-                "pr_0p5" => el.pr_0p5(),
-                "pr_1" => el.pr_1(),
-                "pr_1p5" => el.pr_1p5(),
-                "pr_2" => el.pr_2(),
-                "pr_2p5" => el.pr_2p5(),
-                "pr_3" => el.pr_3(),
-                "pr_3p5" => el.pr_3p5(),
-                "pr_4" => el.pr_4(),
-                "pr_5" => el.pr_5(),
-                "pr_6" => el.pr_6(),
-                "pr_8" => el.pr_8(),
-
-                "m_0" => el.m_0(),
-                "m_0p5" => el.m_0p5(),
-                "m_1" => el.m_1(),
-                "m_1p5" => el.m_1p5(),
-                "m_2" => el.m_2(),
-                "m_2p5" => el.m_2p5(),
-                "m_3" => el.m_3(),
-                "m_4" => el.m_4(),
-                "m_6" => el.m_6(),
-                "m_8" => el.m_8(),
-                "mx_0" => el.mx_0(),
-                "mx_0p5" => el.mx_0p5(),
-                "mx_1" => el.mx_1(),
-                "mx_1p5" => el.mx_1p5(),
-                "mx_2" => el.mx_2(),
-                "mx_2p5" => el.mx_2p5(),
-                "mx_3" => el.mx_3(),
-                "mx_4" => el.mx_4(),
-                "mx_6" => el.mx_6(),
-                "mx_8" => el.mx_8(),
-                "my_0" => el.my_0(),
-                "my_0p5" => el.my_0p5(),
-                "my_1" => el.my_1(),
-                "my_1p5" => el.my_1p5(),
-                "my_2" => el.my_2(),
-                "my_2p5" => el.my_2p5(),
-                "my_3" => el.my_3(),
-                "my_4" => el.my_4(),
-                "my_6" => el.my_6(),
-                "my_8" => el.my_8(),
-                "mt_0" => el.mt_0(),
-                "mt_0p5" => el.mt_0p5(),
-                "mt_1" => el.mt_1(),
-                "mt_1p5" => el.mt_1p5(),
-                "mt_2" => el.mt_2(),
-                "mt_3" => el.mt_3(),
-                "mt_4" => el.mt_4(),
-                "mt_6" => el.mt_6(),
-                "mb_0" => el.mb_0(),
-                "mb_0p5" => el.mb_0p5(),
-                "mb_1" => el.mb_1(),
-                "mb_1p5" => el.mb_1p5(),
-                "mb_2" => el.mb_2(),
-                "mb_3" => el.mb_3(),
-                "mb_4" => el.mb_4(),
-                "mb_6" => el.mb_6(),
-                "ml_0" => el.ml_0(),
-                "ml_0p5" => el.ml_0p5(),
-                "ml_1" => el.ml_1(),
-                "ml_1p5" => el.ml_1p5(),
-                "ml_2" => el.ml_2(),
-                "ml_3" => el.ml_3(),
-                "ml_4" => el.ml_4(),
-                "mr_0" => el.mr_0(),
-                "mr_0p5" => el.mr_0p5(),
-                "mr_1" => el.mr_1(),
-                "mr_1p5" => el.mr_1p5(),
-                "mr_2" => el.mr_2(),
-                "mr_3" => el.mr_3(),
-                "mr_4" => el.mr_4(),
-
-                // Radius, borders, shadows
-                "rounded_none" => el.rounded_none(),
-                "rounded_sm" => el.rounded_sm(),
-                "rounded_md" => el.rounded_md(),
-                "rounded_lg" => el.rounded_lg(),
-                "rounded_xl" => el.rounded_xl(),
-                "rounded_2xl" => el.rounded_2xl(),
-                "rounded_full" => el.rounded_full(),
-
-                "border_0" => el.border_0(),
-                "border_1" => el.border_1(),
-                "border_2" => el.border_2(),
-                "border_4" => el.border_4(),
-                "border_t_0" => el.border_t(#gpui::px(0.)),
-                "border_b_0" => el.border_b(#gpui::px(0.)),
-                "border_l_0" => el.border_l(#gpui::px(0.)),
-                "border_r_0" => el.border_r(#gpui::px(0.)),
-                "border_t_1" => el.border_t_1(),
-                "border_b_1" => el.border_b_1(),
-                "border_l_1" => el.border_l_1(),
-                "border_r_1" => el.border_r_1(),
-                "border_t_2" => el.border_t_2(),
-                "border_b_2" => el.border_b_2(),
-                "border_l_2" => el.border_l_2(),
-                "border_r_2" => el.border_r_2(),
-                "border_dashed" => el.border_dashed(),
-
-                "shadow_none" => el.shadow_none(),
-                "shadow_2xs" => el.shadow_2xs(),
-                "shadow_xs" => el.shadow_xs(),
-                "shadow_sm" => el.shadow_sm(),
-                "shadow_md" => el.shadow_md(),
-                "shadow_lg" => el.shadow_lg(),
-                "shadow_xl" => el.shadow_xl(),
-                "shadow_2xl" => el.shadow_2xl(),
-
-                // Colors & opacity
-                "bg" => el.bg(need_color()?),
-                "border_color" => el.border_color(need_color()?),
-                "text_color" => el.text_color(need_color()?),
-                "text_bg" => el.text_bg(need_color()?),
-                "text_decoration_color" => el.text_decoration_color(need_color()?),
-                "opacity" => {
-                    let v = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_f64)
-                        .ok_or_else(|| "`.opacity()` expects f32".to_string())?;
-                    el.opacity(v as f32)
-                }
-
-                // Typography
-                "text_xs" => el.text_xs(),
-                "text_sm" => el.text_sm(),
-                "text_base" => el.text_base(),
-                "text_lg" => el.text_lg(),
-                "text_xl" => el.text_xl(),
-                "text_2xl" => el.text_2xl(),
-                "text_3xl" => el.text_3xl(),
-                "text_left" => el.text_left(),
-                "text_center" => el.text_center(),
-                "text_right" => el.text_right(),
-                "italic" => el.italic(),
-                "underline" => el.underline(),
-                "line_through" => el.line_through(),
-                "font_family" => {
-                    let fam = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_str)
-                        .ok_or_else(|| "`.font_family()` expects string".to_string())?;
-                    el.font_family(#gpui::SharedString::from(fam.to_string()))
-                }
-                "font_weight" => {
-                    let w = args
-                        .first()
-                        .and_then(to_font_weight)
-                        .ok_or_else(|| "`.font_weight()` expects FontWeight".to_string())?;
-                    el.font_weight(w)
-                }
-                "font_thin" => el.font_weight(#gpui::FontWeight::THIN),
-                "font_extralight" => el.font_weight(#gpui::FontWeight::EXTRA_LIGHT),
-                "font_light" => el.font_weight(#gpui::FontWeight::LIGHT),
-                "font_normal" => el.font_weight(#gpui::FontWeight::NORMAL),
-                "font_medium" => el.font_weight(#gpui::FontWeight::MEDIUM),
-                "font_semibold" => el.font_weight(#gpui::FontWeight::SEMIBOLD),
-                "font_bold" => el.font_weight(#gpui::FontWeight::BOLD),
-                "font_extrabold" => el.font_weight(#gpui::FontWeight::EXTRA_BOLD),
-                "font_black" => el.font_weight(#gpui::FontWeight::BLACK),
-
-                // Overflow & truncation & cursor
-                "overflow_hidden" => el.overflow_hidden(),
-                "overflow_x_hidden" => el.overflow_x_hidden(),
-                "overflow_y_hidden" => el.overflow_y_hidden(),
-                "truncate" => el.truncate(),
-                "text_ellipsis" => el.text_ellipsis(),
-                "whitespace_nowrap" => el.whitespace_nowrap(),
-                "whitespace_normal" => el.whitespace_normal(),
-                "cursor_pointer" => el.cursor_pointer(),
-                "cursor_default" => el.cursor_default(),
-                "cursor_text" => el.cursor_text(),
-                "cursor_not_allowed" => el.cursor_not_allowed(),
-                "cursor_grab" => el.cursor_grab(),
-                "cursor_grabbing" => el.cursor_grabbing(),
-                "cursor_col_resize" => el.cursor_col_resize(),
-                "cursor_row_resize" => el.cursor_row_resize(),
-
-                _ => return ::std::result::Result::Ok(::std::result::Result::Err(el)),
-            };
-            ::std::result::Result::Ok(::std::result::Result::Ok(out))
+                ::std::option::Option::None => ::std::result::Result::Ok(::std::result::Result::Err(el)),
+            }
         }
     }
 }
@@ -2039,25 +2187,36 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 }
             }
 
+            fn method_id(&self, name: &str) -> ::std::option::Option<u32> {
+                hot_method_id(name)
+            }
+
+            fn fn_id(&self, path: &[::std::string::String]) -> ::std::option::Option<u32> {
+                match path {
+                    [one] => HOT_CORE_FNS.iter().position(|f| f == one).map(|i| i as u32),
+                    _ => ::std::option::Option::None,
+                }
+            }
+
             fn node_call(
                 &self,
                 node: &mut Self::Node,
                 method: &str,
+                id: ::std::option::Option<u32>,
                 args: &mut hot_ui::Args<'_, Self>,
                 ctx: &mut hot_ui::Ctx<'_, Self>,
             ) -> ::std::result::Result<hot_ui::NodeCall<Self>, ::std::string::String> {
                 if method == "id" || method == "into_any_element" || method == "into_element" {
                     return ::std::result::Result::Ok(hot_ui::NodeCall::Declined);
                 }
-                let intercepted = self
-                    .transitions
-                    .iter()
-                    .any(|(only, _)| only.is_none_or(|m| m.contains(&method)));
+                let intercepted = self.intercepts(method, id);
                 let applied = match node {
-                    BuiltNode::Div(d) if !intercepted => hot_apply_in_place_args(d, method, args)?,
-                    BuiltNode::StatefulDiv(s) if !intercepted => hot_apply_in_place_args(s, method, args)?,
-                    BuiltNode::Style(st) => hot_style_in_place_args(st, method, args)?,
-                    BuiltNode::Custom(c) => c.apply_method_args(method, args, ctx)?,
+                    BuiltNode::Div(d) if !intercepted => hot_apply_in_place_args(d, method, id, args)?,
+                    BuiltNode::StatefulDiv(s) if !intercepted => {
+                        hot_apply_in_place_args(s, method, id, args)?
+                    }
+                    BuiltNode::Style(st) => hot_style_in_place_args(st, method, id, args)?,
+                    BuiltNode::Custom(c) => c.apply_method_args(method, id, args, ctx)?,
                     _ => false,
                 };
                 ::std::result::Result::Ok(if applied {
@@ -2070,6 +2229,7 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
             fn fn_call(
                 &self,
                 path: &[::std::string::String],
+                id: ::std::option::Option<u32>,
                 args: &mut hot_ui::Args<'_, Self>,
                 ctx: &mut hot_ui::Ctx<'_, Self>,
             ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
@@ -2079,20 +2239,24 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                         .map(|v| v as f32)
                         .ok_or_else(|| format!("`{what}(n)` expects a number"))
                 };
-                let v = match path {
-                    [one] => match one.as_str() {
-                        "div" => hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div())),
-                        "v_flex" => hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div().flex().flex_col())),
-                        "h_flex" => hot_ui::RtVal::Node(BuiltNode::Div(
-                            #gpui::div().flex().flex_row().items_center(),
-                        )),
-                        "px" => hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::px(number("px")?))),
-                        "rems" => hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::rems(number("rems")?))),
-                        "relative" => {
-                            hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::relative(number("relative")?)))
-                        }
-                        _ => return self.call_fn(path, args.take_vec(), ctx),
-                    },
+                // Ids index `HOT_CORE_FNS`.
+                let v = match id {
+                    ::std::option::Option::Some(0) => hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div())),
+                    ::std::option::Option::Some(1) => {
+                        hot_ui::RtVal::Node(BuiltNode::Div(#gpui::div().flex().flex_col()))
+                    }
+                    ::std::option::Option::Some(2) => hot_ui::RtVal::Node(BuiltNode::Div(
+                        #gpui::div().flex().flex_row().items_center(),
+                    )),
+                    ::std::option::Option::Some(3) => {
+                        hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::px(number("px")?)))
+                    }
+                    ::std::option::Option::Some(4) => {
+                        hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::rems(number("rems")?)))
+                    }
+                    ::std::option::Option::Some(5) => {
+                        hot_ui::RtVal::Data(hot_ui::HotVal::opaque(#gpui::relative(number("relative")?)))
+                    }
                     _ => return self.call_fn(path, args.take_vec(), ctx),
                 };
                 ::std::result::Result::Ok(::std::option::Option::Some(v))
