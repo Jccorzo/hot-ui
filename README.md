@@ -170,6 +170,8 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 - Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
+- Same-file helpers: plain functions, associated functions of inherent `impl` blocks (`Card::header(..)`, `Self::header(..)`), and `const` items (`GAP`, `Card::PAD`, `Self::PAD`), with `&`, `&mut` and pattern parameters; helpers return any value and may recurse
+- Every run is bounded by `EvalLimits` (operations per render and per callback, call depth, list and string sizes); a run that trips one is a diagnostic and the last good frame stays
 - Closure parameters by reference: `|checked, window, cx| .. *checked ..`, `|&checked, window, cx|`, `|ixs: &Vec<usize>, window, cx|`
 
 ## Supported `gpui-kit` widgets

@@ -34,9 +34,46 @@ render_signup_card(&props, &mut slots, on_action, window, cx)
 
 Place each slot anywhere in the view with `slots.take("url_input")` or `.when_some(slots.try_take("url_input"), |el, s| el.child(s))`. Moving a slot to another container and saving keeps the control's live state.
 
+## Helpers in the same file
+
+A view can call the plain functions, the associated functions and the consts of its own file, and after a save the interpreter runs the new versions of those too:
+
+```rust
+const GAP: i64 = 4;
+
+fn pill(label: &str, count: usize) -> Div {
+    div().id(label).child(format!("{label}: {count}"))
+}
+
+struct Card;
+
+impl Card {
+    const PAD: i64 = GAP * 2;
+
+    fn header(title: &str) -> Div {
+        div().child(title.to_string())
+    }
+}
+
+#[hot_ui]
+fn render_orders(props: &OrdersProps, window: &mut Window, cx: &mut App) -> AnyElement {
+    v_flex()
+        .child(Card::header(&props.title))
+        .child(pill("open", props.open.len()))
+        .into_any_element()
+}
+```
+
+- Each save reads the whole file at once: the `#[hot_ui]` functions, the functions without the attribute, the associated functions of inherent `impl` blocks (called as `Type::name(..)`, or `Self::name(..)` inside the `impl`), and `const` items at the top level and in `impl` blocks (`NAME`, `Type::NAME`, `Self::NAME`). They are swapped in together, so a view never calls a helper from an older save.
+- A helper can return any value (an element under construction, a `String`, a number, an `Option`, a tuple, a list) and the caller keeps chaining on it. Only the `#[hot_ui]` function's own result becomes an element.
+- Arguments are passed as Rust would: `&x`, `&mut x` and plain values; parameters typed `&str`, `&T` or `&[T]` take them. A `&mut` parameter writes back to the caller's variable (`bump(&mut total)`). Parameters can be patterns, such as `(w, h): (i64, i64)` or `Theme { accent, .. }: &Theme`.
+- A const whose value is literal arithmetic is folded on save. One const that depends on itself (`A = B + 1`, `B = A`) is a diagnostic where it is used.
+- A helper that uses something the interpreter does not run (an `async fn`, an `unsafe` block, a syntax it does not support) does not fail the save. It fails only when a view calls it, with a diagnostic at the call that names the helper and the reason. Methods that take `self` are not interpreted; give the view an associated function instead.
+- Helpers can recurse, up to the call-depth limit (see below).
+
 ## Expose your own helpers
 
-Anything a view calls besides GPUI builders (theme tokens, icon enums, shared helper functions, custom widgets) has to be registered with the interpreter in `register_host_setup`. Use `#[derive(HotWidget)]` plus `register_widget::<W>(table)` for widgets, and the `HostTable` registration methods for constants and functions. An unregistered call fails as a diagnostic, never as a panic.
+Anything a view calls from other files besides GPUI builders (theme tokens, icon enums, shared helper functions, custom widgets) has to be registered with the interpreter in `register_host_setup`. Use `#[derive(HotWidget)]` plus `register_widget::<W>(table)` for widgets, and the `HostTable` registration methods for constants and functions. An unregistered call fails as a diagnostic, never as a panic.
 
 ## Kit widgets in interpreted views
 
@@ -75,6 +112,46 @@ If you save half-typed code (`div().gap_2(`) or a misspelled method (`.gap_22()`
 - `hot_ui::latest_diagnostic()` and `hot_ui::status()` return the same information, for an on-screen indicator like MERIDIAN's corner pill.
 
 Fixing the code and saving again clears the error.
+
+## When a save loops forever
+
+An interpreted run is counted and bounded, so an endless `loop`, a runaway recursion or a billion-item `collect()` cannot freeze the window or exhaust memory. The limits live in `EvalLimits`:
+
+| Limit | Default | Bounds |
+|---|---|---|
+| `max_render_ops` | 100,000 | operations in one render pass of a view (expressions, loop iterations, calls) |
+| `max_callback_ops` | 250,000 | operations in one run of an interpreted callback, including the closures it calls |
+| `max_call_depth` | 64 | nested calls of helpers, views and closures |
+| `max_collection_len` | 16,384 | items in one list (`(a..b).collect()`, `vec![x; n]`, `push`, `extend`, `chain`, `flat_map`) |
+| `max_string_bytes` | 262,144 | bytes in one string (`format!`, `repeat`, `push_str`, `+`, `join`) |
+
+Sizes are checked before anything is allocated, so `(0..1_000_000_000).collect()` fails at once. A `for i in 0..n` loop counts without building the range. No limit reads a clock: the same code trips at the same place every time.
+
+To change them, set them on the registry, or with the watcher configuration that forwards to it:
+
+```rust
+hot_ui::start_watching(
+    WatchConfig::for_crate(env!("CARGO_MANIFEST_DIR")).limits(EvalLimits {
+        max_render_ops: 400_000,
+        ..EvalLimits::DEFAULT
+    }),
+);
+// or: HotRegistry::global().set_limits(..)
+```
+
+Every render pass and callback that starts afterwards uses the new values.
+
+When a render trips a limit, the same thing happens as for any other run-time error:
+
+- The window shows the last version of that view that rendered, or the compiled view if no interpreted version has rendered yet.
+- stderr prints one line with `file:line:col`, the limit and its value (`limit exceeded: render fuel (100000 operations) exhausted; an endless loop?`), once per version of the view rather than once per frame.
+- `hot_ui::latest_diagnostic()` and `hot_ui::all_diagnostics()` return it.
+
+Saving a fixed version clears the diagnostic and renders the new version.
+
+A callback that trips a limit records the diagnostic and stops; nothing else happens. What it finished before that point stays done: an `on_action.emit(..)` already sent, a `state.update(..)` that already returned, a host function already called. A `state.update(cx, |value, cx| ..)` whose closure trips writes nothing, so the state keeps its old value.
+
+Unoptimized builds use much more native stack per interpreted call than optimized ones. The interpreter keeps each run within 1 MiB of stack and reports a deeper recursion as the call-depth limit (at the depth it reached) instead of overflowing, so in a debug build a recursion can stop before `max_call_depth`.
 
 ## Live theme files
 

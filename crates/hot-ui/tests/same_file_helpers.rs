@@ -159,10 +159,12 @@ fn pattern_parameters_destructure_their_argument() {
 fn associated_helpers_consts_and_self() {
     let _g = fresh();
     let src = r#"
+        const GAP: i64 = 2;
+
         struct Card;
 
         impl Card {
-            const PAD: i64 = 4;
+            const PAD: i64 = GAP * 2;
             const WIDE: i64 = Self::PAD * 10 + Card::PAD;
 
             fn header(title: &str) -> Div {

@@ -45,9 +45,9 @@ impl WatchConfig {
     /// Sets the limits interpreted runs use (operations per render pass and per callback, call
     /// depth, collection and string sizes).
     ///
-    /// The limits live in one place, the [`HotRegistry`](crate::HotRegistry): this forwards to
-    /// [`HotRegistry::set_limits`](crate::HotRegistry::set_limits) at once, and every render pass
-    /// and callback that starts afterwards reads them.
+    /// The limits live in one place, the [`HotRegistry`]: this forwards to
+    /// [`HotRegistry::set_limits`] at once, and every render pass and callback that starts
+    /// afterwards reads them.
     ///
     /// ```
     /// # #[cfg(feature = "dev")] {
