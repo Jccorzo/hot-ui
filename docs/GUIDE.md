@@ -159,7 +159,11 @@ With `dev`, each watched file is one module of a bytecode engine. A save upserts
 
 Integer overflow, `-i64::MIN`, division by zero and `as` casts behave as in a debug build of Rust: the first three are diagnostics, and a cast truncates to the target width. `max_heap_bytes` (default 64 MiB) bounds the bytes one run allocates.
 
-The backend can apply some element methods where the element stands instead of moving it through every call. The generated GPUI bridge does this for the `Styled` methods and `child`/`children` of `div`s and stateful `div`s, skipping any method that a node transition (such as the kit's `tooltip` or `context_menu`) intercepts. The calls happen in source order with the same arguments, so the element is the same as the one the method chain would build; only the copies are gone.
+The backend can apply element methods where the element stands instead of moving it through every call. The generated GPUI bridge does this for every builder method of `div`s and stateful `div`s (styles, children, ids, event handlers and accessibility methods), skipping any method that a node transition (such as the kit's `tooltip` or `context_menu`) intercepts. The calls happen in source order with the same arguments, so the element is the same as the one the method chain would build; only the copies are gone.
+
+A run of two or more consecutive builder calls whose arguments are all literals (`.flex().gap_2().opacity(0.5)`, but not `.bg(theme.accent)` or `.w(px(40.))`) is a candidate for style fusion: the first time the run is reached, the backend says which of its calls are pure style methods, and the longest such prefix is applied in one backend call from then on. Anything that is not a literal ends the run, and a backend that declines runs the calls one by one, so fused and unfused views build the same element and report the same errors.
+
+For backend writers: `UiBackend::node_call` and `UiBackend::fn_call` receive the arguments where the VM holds them, as `Args`, and the method or function as an integer id the backend assigned once per call site (`method_id`, `fn_id`); `style_op` and `apply_style_batch` are the two hooks of style fusion. Each has a default that falls back to the `Vec<RtVal>` methods (`node_method_in_place`, `call_fn`), so a backend written against those keeps working, and functions and methods registered in a `HostTable` are still called with a `Vec<RtVal>`, only when they are actually called.
 
 ### Values that outlive a reload
 

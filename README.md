@@ -43,10 +43,10 @@ Turn `dev` on only in development builds (for example through a `hot-ui` feature
 |---|---:|
 | `cargo build`, incremental dev profile | 8.02 s |
 | `cargo build --release`, incremental | 12.02 s |
-| `hot-ui` reload of the edited view | **4.44 ms** |
+| `hot-ui` reload of the edited view | **5.00 ms** |
 | `hot-theme.json` theme reload | **2.63 ms** |
 
-Interpreting all 14 views costs about 0.9 ms more per 1440×900 frame than the compiled build (3.48 ms against 2.59 ms; the tree-walking interpreter this VM replaced cost 2.0 ms more); release builds have no interpreter at all. On a generated 1,000-line module of 96 functions, re-upserting after a one-function edit takes about 0.2 ms in a release build (`crates/hot-ui/tests/vm_bench.rs`). The cargo timings are from the run of 2026-12-11. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
+Interpreting all 14 views costs about 0.37 ms more per 1440×900 frame than the compiled build (2.85 ms against 2.49 ms; the first version of this VM cost 0.9 ms more, and the tree-walking interpreter it replaced 2.0 ms); release builds have no interpreter at all. On a generated 1,000-line module of 96 functions, re-upserting after a one-function edit takes about 0.2 ms in a release build (`crates/hot-ui/tests/vm_bench.rs`). The cargo timings are from the run of 2026-12-11. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
 
 ## Quickstart
 

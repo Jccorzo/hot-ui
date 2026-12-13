@@ -1,0 +1,152 @@
+{
+  "timestamp_utc": "2026-12-13T03:18:05.722580+00:00",
+  "machine": "Darwin 27.2.0 (arm64)",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "cargo_timings_from": "an earlier run (2026-12-11), reused with --hot-only",
+  "cargo_dev_incremental_runs_s": [
+    8.02,
+    6.645,
+    11.928
+  ],
+  "cargo_dev_incremental_median_s": 8.02,
+  "cargo_release_incremental_runs_s": [
+    13.041,
+    11.767,
+    12.021
+  ],
+  "cargo_release_incremental_median_s": 12.021,
+  "hot_ui": {
+    "reload_iterations": 15,
+    "theme_iterations": 15,
+    "frame_iterations": 60,
+    "file_reloads": [
+      {
+        "file": "src/ui/inspector.rs",
+        "lines": 1020,
+        "cold_ms": 6.62925,
+        "min_ms": 4.3884170000000005,
+        "median_ms": 4.443542,
+        "max_ms": 4.696
+      },
+      {
+        "file": "src/ui/sidebar.rs",
+        "lines": 421,
+        "cold_ms": 1.285041,
+        "min_ms": 1.2425419999999998,
+        "median_ms": 1.254458,
+        "max_ms": 1.448291
+      },
+      {
+        "file": "src/ui/comms.rs",
+        "lines": 211,
+        "cold_ms": 0.592167,
+        "min_ms": 0.561583,
+        "median_ms": 0.5717909999999999,
+        "max_ms": 0.590125
+      },
+      {
+        "file": "src/ui/top_bar.rs",
+        "lines": 642,
+        "cold_ms": 2.141167,
+        "min_ms": 2.106667,
+        "median_ms": 2.190542,
+        "max_ms": 2.575875
+      },
+      {
+        "file": "src/ui/timeline.rs",
+        "lines": 229,
+        "cold_ms": 0.6782090000000001,
+        "min_ms": 0.644,
+        "median_ms": 0.651792,
+        "max_ms": 0.6707500000000001
+      },
+      {
+        "file": "src/ui/telemetry_matrix.rs",
+        "lines": 899,
+        "cold_ms": 3.0528750000000002,
+        "min_ms": 2.7842499999999997,
+        "median_ms": 2.902875,
+        "max_ms": 3.6175
+      },
+      {
+        "file": "src/ui/mission_editor.rs",
+        "lines": 542,
+        "cold_ms": 1.843875,
+        "min_ms": 1.840792,
+        "median_ms": 1.8510829999999998,
+        "max_ms": 1.879542
+      },
+      {
+        "file": "src/ui/rf_lab.rs",
+        "lines": 517,
+        "cold_ms": 1.64525,
+        "min_ms": 1.568625,
+        "median_ms": 1.637125,
+        "max_ms": 1.713583
+      },
+      {
+        "file": "src/ui/settings_view.rs",
+        "lines": 590,
+        "cold_ms": 1.9497920000000002,
+        "min_ms": 1.897417,
+        "median_ms": 1.999208,
+        "max_ms": 2.344666
+      },
+      {
+        "file": "src/ui/maneuver_modal.rs",
+        "lines": 445,
+        "cold_ms": 1.4301249999999999,
+        "min_ms": 1.3603750000000001,
+        "median_ms": 1.407041,
+        "max_ms": 1.508084
+      },
+      {
+        "file": "src/ui/alerts_drawer.rs",
+        "lines": 470,
+        "cold_ms": 1.371875,
+        "min_ms": 1.311833,
+        "median_ms": 1.3584999999999998,
+        "max_ms": 1.469416
+      },
+      {
+        "file": "src/ui/mission_ops.rs",
+        "lines": 706,
+        "cold_ms": 1.9420410000000001,
+        "min_ms": 1.8040829999999999,
+        "median_ms": 1.833666,
+        "max_ms": 1.8899590000000002
+      },
+      {
+        "file": "src/ui/bus_simulator.rs",
+        "lines": 716,
+        "cold_ms": 1.560584,
+        "min_ms": 1.4644160000000002,
+        "median_ms": 1.5006659999999998,
+        "max_ms": 1.626666
+      },
+      {
+        "file": "src/ui/launch_control.rs",
+        "lines": 399,
+        "cold_ms": 1.143041,
+        "min_ms": 1.135041,
+        "median_ms": 1.159875,
+        "max_ms": 1.2585840000000001
+      }
+    ],
+    "inspector_reload_median_ms": 4.443542,
+    "inspector_reload_cold_ms": 6.62925,
+    "all_views_median_ms": 1.5688955,
+    "all_views_cold_median_ms": 1.6029170000000001,
+    "theme_json_reload_min_ms": 2.5191250000000003,
+    "theme_json_reload_median_ms": 2.6306670000000003,
+    "theme_json_reload_max_ms": 2.7377909999999996,
+    "frame_compiled_us": 2587.0256833333333,
+    "frame_hot_interpreted_us": 3478.4152666666664,
+    "frame_overhead_us": 891.3895833333331,
+    "frame_overhead_pct": 34.45615515439316,
+    "rtval_size_bytes": 1392,
+    "built_node_size_bytes": 1392
+  },
+  "speedup_vs_cargo_dev": 1804.9,
+  "speedup_vs_cargo_release": 2705.3
+}

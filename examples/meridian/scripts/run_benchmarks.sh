@@ -10,8 +10,9 @@ set -euo pipefail
 #
 # `--hot-only` skips the cargo rebuild timings (which need a release build of the app) and
 # reuses the ones recorded in benchmarks/results.json, or in tree_walker_results.json.
-# The "before" column of RESULTS.md comes from benchmarks/tree_walker_results.json, the run
-# recorded with the tree-walking interpreter that came before the bytecode VM.
+# The history columns of RESULTS.md come from benchmarks/tree_walker_results.json, the run
+# recorded with the tree-walking interpreter that came before the bytecode VM, and
+# benchmarks/first_vm_results.json, the first run of the VM.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -106,6 +107,8 @@ bench_dir = sys.argv[1]
 hot = json.loads(sys.argv[4])
 before = json.load(open(os.path.join(bench_dir, "tree_walker_results.json")))
 tw = before["hot_ui"]
+first = json.load(open(os.path.join(bench_dir, "first_vm_results.json")))
+fv = first["hot_ui"]
 
 json_path = os.path.join(bench_dir, "results.json")
 if sys.argv[2].strip():
@@ -116,7 +119,10 @@ else:
     prev = json.load(open(json_path)) if os.path.exists(json_path) else before
     dev_runs = prev["cargo_dev_incremental_runs_s"]
     rel_runs = prev["cargo_release_incremental_runs_s"]
-    cargo_source = "an earlier run (" + prev["timestamp_utc"][:10] + "), reused with --hot-only"
+    # The run that measured them, carried over from run to run.
+    cargo_source = prev.get("cargo_timings_from")
+    if not cargo_source or cargo_source == "this run":
+        cargo_source = "an earlier run (" + prev["timestamp_utc"][:10] + "), reused with --hot-only"
 
 dev_median_s = statistics.median(dev_runs)
 rel_median_s = statistics.median(rel_runs)
@@ -146,20 +152,25 @@ with open(json_path, "w") as f:
     f.write("\n")
 
 tw_by_file = {fr["file"]: fr for fr in tw["file_reloads"]}
+fv_by_file = {fr["file"]: fr for fr in fv["file_reloads"]}
 rows = []
 for fr in hot["file_reloads"]:
     old = tw_by_file.get(fr["file"])
     old_s = f"{old['median_ms']:.2f} ms" if old else "—"
+    vm1 = fv_by_file.get(fr["file"])
+    vm1_s = f"{vm1['median_ms']:.2f} ms" if vm1 else "—"
     rows.append(
-        f"| `{fr['file']}` | {fr['lines']} | {old_s} | {fr['cold_ms']:.2f} ms | **{fr['median_ms']:.2f} ms** | {fr['min_ms']:.2f} ms | {fr['max_ms']:.2f} ms |"
+        f"| `{fr['file']}` | {fr['lines']} | {old_s} | {vm1_s} | {fr['cold_ms']:.2f} ms | **{fr['median_ms']:.2f} ms** | {fr['min_ms']:.2f} ms | {fr['max_ms']:.2f} ms |"
     )
+fv_date = first["timestamp_utc"][:10]
+spread = hot["frame_overhead_cpu_spread_us"]
 
 md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
 
 - **Machine:** {machine}
 - **Toolchain:** `{rustc_ver}`
 - **Workload:** 1-line declarative UI spacing change in `src/ui/inspector.rs` (`.gap_2p5()` -> `.gap_3()`)
-- **Before:** the tree-walking interpreter (run of {before['timestamp_utc'][:10]}, `tree_walker_results.json`). **After:** the bytecode VM (this run).
+- **History:** the tree-walking interpreter (run of {before['timestamp_utc'][:10]}, `tree_walker_results.json`) and the first run of the bytecode VM ({fv_date}, `first_vm_results.json`). **This run:** the bytecode VM today.
 - **Cargo timings:** from {cargo_source}.
 
 ## Headline Iteration Loop Comparison
@@ -173,19 +184,23 @@ md = f"""# MERIDIAN Showcase — `hot-ui` vs Traditional Cargo Build Benchmarks
 
 ## Per-File `hot-ui` Source Reload Latency
 
-"First" is the first reload of the file (every item parsed and lowered). The other columns are {hot['reload_iterations']} reloads alternating between the file and a copy with a comment appended to the signature line of its first `#[hot_ui]` function (a one-line edit: that item is parsed and lowered again). "Before" is the tree-walker's median for reloading the unchanged file.
+"First" is the first reload of the file (every item parsed and lowered). The other columns are {hot['reload_iterations']} reloads alternating between the file and a copy with a comment appended to the signature line of its first `#[hot_ui]` function (a one-line edit: that item is parsed and lowered again). "Tree-walker" is that interpreter's median for reloading the unchanged file; "First VM" is the median of the first VM run.
 
-| View Module | Lines | Before (median) | First | Median | Min | Max |
-|---|---:|---:|---:|---:|---:|---:|
+| View Module | Lines | Tree-walker (median) | First VM (median) | First | Median | Min | Max |
+|---|---:|---:|---:|---:|---:|---:|---:|
 {chr(10).join(rows)}
 
-## 1440×900 Frame Render Cost ({hot['frame_iterations']} frames)
+## 1440×900 Frame Render Cost
 
-| Mode | Before (tree-walker) | After (VM) |
-|---|---:|---:|
-| Compiled Rust (`default` / `gen #0`) | {tw['frame_compiled_us']:.1f} µs | {hot['frame_compiled_us']:.1f} µs |
-| All 14 views interpreted | {tw['frame_hot_interpreted_us']:.1f} µs | {hot['frame_hot_interpreted_us']:.1f} µs |
-| Interpretation overhead | +{tw['frame_overhead_us']:.1f} µs ({tw['frame_overhead_pct']:+.1f}%) | +{hot['frame_overhead_us']:.1f} µs ({hot['frame_overhead_pct']:+.1f}%) |
+This run renders {hot['frame_rounds']} rounds, each {hot['frame_block']} compiled frames (no view reloaded) followed by {hot['frame_block']} frames with all 14 views interpreted, and reports medians over the rounds. Each round's overhead is the difference of two measurements taken moments apart, so load from other programs shifts both alike. The history columns rendered 60 frames of each kind one after the other.
+
+| Mode | Tree-walker | First VM ({fv_date}) | This run (wall clock) | This run (thread CPU time) |
+|---|---:|---:|---:|---:|
+| Compiled Rust (`default` / `gen #0`) | {tw['frame_compiled_us']:.1f} µs | {fv['frame_compiled_us']:.1f} µs | {hot['frame_compiled_us']:.1f} µs | {hot['frame_compiled_cpu_us']:.1f} µs |
+| All 14 views interpreted | {tw['frame_hot_interpreted_us']:.1f} µs | {fv['frame_hot_interpreted_us']:.1f} µs | {hot['frame_hot_interpreted_us']:.1f} µs | {hot['frame_hot_interpreted_cpu_us']:.1f} µs |
+| Interpretation overhead | +{tw['frame_overhead_us']:.1f} µs ({tw['frame_overhead_pct']:+.1f}%) | +{fv['frame_overhead_us']:.1f} µs ({fv['frame_overhead_pct']:+.1f}%) | +{hot['frame_overhead_us']:.1f} µs ({hot['frame_overhead_pct']:+.1f}%) | +{hot['frame_overhead_cpu_us']:.1f} µs (rounds {spread[0]:.0f} to {spread[1]:.0f}) |
+
+Per interpreted frame: {hot['builder_calls_per_frame']:.0f} element builder calls applied one by one, plus {hot['fused_calls_per_frame']:.0f} more folded into {hot['style_batches_per_frame']:.0f} style batches (runs of style calls with literal arguments, applied in one backend call each). CPU time per frame with fusion off minus with it on: {hot['style_fusion_saving_cpu_us']:+.1f} µs (median over the rounds).
 
 `size_of::<RtVal<GpuiBackend>>()` is {hot['rtval_size_bytes']} bytes (`BuiltNode` is {hot['built_node_size_bytes']}).
 """
@@ -197,5 +212,5 @@ with open(md_path, "w") as f:
 print(f"\n==> Wrote {json_path} and {md_path}")
 print(f"    hot-ui inspector.rs:  {insp_ms:.2f} ms (one-line edit)")
 print(f"    hot-theme.json:       {theme_ms:.2f} ms")
-print(f"    1440x900 frame:       {hot['frame_compiled_us']:.1f} us compiled vs {hot['frame_hot_interpreted_us']:.1f} us hot-ui")
+print(f"    1440x900 frame:       {hot['frame_compiled_us']:.1f} us compiled vs {hot['frame_hot_interpreted_us']:.1f} us hot-ui (overhead {hot['frame_overhead_cpu_us']:.1f} us of CPU time)")
 PY

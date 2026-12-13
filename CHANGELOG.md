@@ -18,12 +18,15 @@
 - Keyed state survives a reload that changes its struct: it is migrated field by field by name on its first read, or reset to its initializer with a diagnostic when it cannot follow the new type.
 - Upserts and file reloads parse and lower only the top-level items whose text changed (or whose line moved).
 - `UiBackend::node_method_in_place` lets a backend apply element methods without moving the element; the generated GPUI bridge implements it for `Styled` methods and `child`/`children`. `HotCustomNode::apply_method_in_place` does the same for custom nodes, and `register_node_transition_for` scopes a node transition to the methods it intercepts (`HotScopedTransition`).
-- `vm::stats` counts in-place element calls, by-value element calls and field cache hits per thread, for benchmarks.
+- `vm::stats` counts in-place element calls, by-value element calls, field cache hits and fused style calls per thread, for benchmarks.
+- A faster host-call interface for backends: `UiBackend::method_id` and `fn_id` name a method or function by an integer id once per call site, and `node_call` and `fn_call` read the arguments where the VM holds them (`Args`, `NodeCall`). Each defaults to the `Vec<RtVal>` methods, and `HostTable` functions keep their `Vec<RtVal>` signatures; `HostTable::stamp` tells call sites when the table changed. The generated GPUI bridge implements the fast path for every builder method of `div`s and stateful `div`s and for the core constructors (`div`, `h_flex`, `v_flex`, `px`, `rems`, `relative`), and gains `apply_interactive_method_args` and `apply_stateful_method_args`.
+- Style fusion: a run of builder calls with literal arguments is applied in one backend call when the backend folds it (`UiBackend::style_op`, `UiBackend::apply_style_batch`, `StyleBatch`, `StyleOp`; `HotCustomNode::style_mut` for custom nodes). The GPUI bridge folds every `Styled` method.
 - `FileScope` records the types, aliases and `use` paths of its file (`types`, `aliases`, `uses`); `types::TypeDecl` is a declaration read from source.
 
 ### Changed
 
 - `EvalLimits::max_heap_bytes` (default 64 MiB) bounds the bytes one VM run allocates; exceeding it is `HotEvalError::HeapLimitExceeded`.
+- Interpreting all 14 views of the MERIDIAN showcase costs about 0.37 ms per 1440x900 frame over the compiled build, down from 0.9 ms: builder methods and core constructors are dispatched by id with their arguments read in place, values of `#[derive(HotValue)]` types share one shape per type (so their field reads hit the inline cache and their field names are not allocated per value), closures keep their captures as stack slots, path and method lookups no longer build string keys, and runs of literal style calls are fused.
 - Integer overflow in `+`, `-`, `*`, `/`, `%`, `<<`, `>>` and unary `-` is a diagnostic instead of wrapping, on both engines. Integer `as` casts truncate to the target width (`300 as u8` is 44), and float casts saturate.
 - `str::split` takes a `char` pattern.
 - Reading a variable whose value was moved (an element under construction used twice) is reported as "use of moved value" instead of an unknown variable.
