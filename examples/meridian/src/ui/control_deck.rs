@@ -5,7 +5,8 @@
 //! `Popover`, tooltips, a context menu, a notification and an alert dialog.
 //!
 //! Each interactive control carries a small `test_support()` marker so headless tests can
-//! click it.
+//! click it. The view also calls a plain helper function and the associated functions and
+//! consts of [`DeckText`]; a hot reload interprets those along with the view.
 
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::badge::Badge;
@@ -36,6 +37,25 @@ use crate::hot_bridge::UiCallback;
 use crate::icons::MeridianIcon;
 use crate::model::{ControlDeckAction, ControlDeckProps};
 use crate::theme;
+
+/// The readout next to the link-margin bars. A plain (unannotated) helper: after a hot reload
+/// the interpreted deck runs it from the same file.
+fn margin_readout(pct: u32) -> String {
+    format!("MARGIN {pct}%")
+}
+
+/// Text the deck shows, kept in one place.
+struct DeckText;
+
+impl DeckText {
+    /// The deck's heading.
+    const TITLE: &'static str = "UPLINK CONTROL DECK";
+
+    /// The status tag for the uplink's armed state.
+    fn arm_state(armed: bool) -> &'static str {
+        if armed { "ARMED" } else { "SAFE" }
+    }
+}
 
 #[hot_ui::hot_ui]
 pub fn render_control_deck(
@@ -142,7 +162,7 @@ pub fn render_control_deck(
                         .items_center()
                         .gap_2()
                         .child(
-                            Label::new("UPLINK CONTROL DECK")
+                            Label::new(DeckText::TITLE)
                                 .secondary("gpui-kit")
                                 .font_family(mono.clone())
                                 .text_size(px(10.5))
@@ -158,9 +178,13 @@ pub fn render_control_deck(
                             ),
                         )
                         .child(if props.uplink_armed {
-                            Tag::danger().small().child("ARMED")
+                            Tag::danger()
+                                .small()
+                                .child(DeckText::arm_state(props.uplink_armed))
                         } else {
-                            Tag::secondary().small().child("SAFE")
+                            Tag::secondary()
+                                .small()
+                                .child(DeckText::arm_state(props.uplink_armed))
                         })
                         .when_some(Keystroke::parse("cmd-k").ok(), |el, ks| {
                             el.child(Kbd::new(ks).outline())
@@ -289,7 +313,7 @@ pub fn render_control_deck(
                         .font_family(mono.clone())
                         .text_size(px(10.))
                         .text_color(t.text_dim)
-                        .child(format!("MARGIN {}%", props.link_margin_pct)),
+                        .child(margin_readout(props.link_margin_pct)),
                 )
                 .when(props.uplink_armed && !props.carrier_lock, |el| {
                     el.child(Spinner::new().xsmall().color(t.caution))

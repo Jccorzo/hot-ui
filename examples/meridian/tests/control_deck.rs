@@ -234,3 +234,78 @@ fn interpreted_deck_reports_bad_ids_and_misspelled_kit_methods(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[cfg(feature = "hot-ui")]
+#[gpui_kit::test]
+fn a_runaway_loop_after_a_reload_keeps_the_previous_frame(cx: &mut TestAppContext) {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hot_ui::HotRegistry::global().reset_for_test();
+    let reload = |src: &str| {
+        hot_ui::HotRegistry::reload_file_for_test(
+            env!("CARGO_MANIFEST_DIR"),
+            "src/ui/control_deck.rs",
+            src,
+        )
+    };
+
+    // A good interpreted version renders first.
+    let good = deck_source().replace(
+        ".aria_label(\"Uplink control deck\")",
+        ".aria_label(\"Uplink control deck (hot)\")",
+    );
+    reload(&good).expect("control deck reloads");
+    let (window, _deck) = open_deck(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("Uplink control deck (hot)")
+        );
+    })
+    .unwrap();
+
+    // The next save loops forever before it builds anything.
+    let spinning = good.replace(
+        "    let margin = props.link_margin_pct as f32;",
+        "    let mut spin = 0;\n    while spin >= 0 { spin += 1; }\n    let margin = props.link_margin_pct as f32;",
+    );
+    let loop_line = spinning
+        .lines()
+        .position(|l| l.contains("while spin >= 0"))
+        .expect("loop inserted") as u32
+        + 1;
+    reload(&spinning).expect("the loop parses and lowers");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("Uplink control deck (hot)"),
+            "the previous frame stays on screen"
+        );
+        let diag = hot_ui::latest_diagnostic().expect("the limit is reported");
+        assert!(diag.message.contains("render fuel"), "{diag:?}");
+        assert_eq!(diag.line, loop_line, "{diag:?}");
+        assert!(diag.file.ends_with("control_deck.rs"), "{diag:?}");
+    })
+    .unwrap();
+
+    // Fixing the file clears the report and renders the new version.
+    let fixed = deck_source().replace(
+        ".aria_label(\"Uplink control deck\")",
+        ".aria_label(\"Uplink control deck (fixed)\")",
+    );
+    reload(&fixed).expect("fixed deck reloads");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("Uplink control deck (fixed)")
+        );
+    })
+    .unwrap();
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
+}
