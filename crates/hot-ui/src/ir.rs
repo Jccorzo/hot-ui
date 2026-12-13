@@ -70,6 +70,9 @@ pub struct ParamIr {
     pub name: String,
     /// What kind of argument it takes.
     pub kind: ParamKind,
+    /// The parameter is a `&mut` reference to a value (`total: &mut i64`): when the caller
+    /// passes a variable (`&mut total`), the helper's final value is written back to it.
+    pub by_mut_ref: bool,
 }
 
 /// How an argument of a hot function is passed: decided from the parameter's type, the same way
@@ -606,6 +609,11 @@ impl PatIr {
             PatIr::Wild | PatIr::Rest | PatIr::Lit(_) | PatIr::Path(_) | PatIr::Range { .. } => {}
         }
     }
+}
+
+/// Calls `f` on `e` and on every expression inside it.
+pub(crate) fn visit_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
+    walk_expr(e, f);
 }
 
 fn walk_block(b: &BlockIr, f: &mut dyn FnMut(&ExprIr)) {

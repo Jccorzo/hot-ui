@@ -196,6 +196,9 @@ pub struct HotClosure<B: UiBackend> {
     pub(crate) captured: std::cell::RefCell<Vec<(String, RtVal<B>)>>,
     #[cfg(feature = "dev")]
     pub(crate) file: std::sync::Arc<std::path::Path>,
+    /// The version of the file the closure was created in: its helpers and consts.
+    #[cfg(feature = "dev")]
+    pub(crate) scope: std::sync::Arc<crate::scope::FileScope>,
     #[cfg(not(feature = "dev"))]
     pub(crate) _never: std::marker::PhantomData<B>,
 }

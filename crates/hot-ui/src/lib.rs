@@ -27,9 +27,13 @@ pub mod eval;
 #[cfg(feature = "dev")]
 pub mod ir;
 #[cfg(feature = "dev")]
+pub mod limits;
+#[cfg(feature = "dev")]
 pub mod lower;
 #[cfg(feature = "dev")]
 pub mod registry;
+#[cfg(feature = "dev")]
+pub mod scope;
 #[cfg(feature = "dev")]
 pub mod watcher;
 
@@ -43,11 +47,15 @@ pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, Widge
 #[cfg(feature = "dev")]
 pub use dispatch::{register_backend_runner, register_pure_runner, run_with_backend, HotArg};
 #[cfg(feature = "dev")]
+pub use limits::{EvalLimits, FuelKind, HotEvalError};
+#[cfg(feature = "dev")]
 pub use registry::{
     all_diagnostics, closest_match, latest_diagnostic, levenshtein, resolve_source_path, status,
     wake_channel, HotDiagnostic, HotFnMeta, HotRegistry, HotStatus, HotWakeEvent, WakeHandler,
     WakeNext, WakeReceiver, WakeSender,
 };
+#[cfg(feature = "dev")]
+pub use scope::FileScope;
 #[cfg(feature = "dev")]
 pub use watcher::{start_watching, watch_extra_file, WatchConfig};
 

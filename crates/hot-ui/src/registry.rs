@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Instant;
 
-use crate::ir::{ExprIr, HotFileConsts, HotFnIr};
+use crate::ir::{ExprIr, HotFnIr};
+use crate::limits::EvalLimits;
+use crate::scope::{FileScope, ScopeConst};
 
 /// Compile-time location metadata captured by `#[hot_ui]` for every hot function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -272,36 +274,79 @@ pub fn closest_match<'a>(
     best.map(|(s, _)| s)
 }
 
+/// The scopes of one `#[hot_ui]` function that it last rendered cleanly in, newest first.
+#[derive(Clone, Default)]
+struct GoodScopes {
+    newest: Option<Arc<FileScope>>,
+    older: Option<Arc<FileScope>>,
+}
+
+impl GoodScopes {
+    /// The scope to fall back to when a run in `active` fails: the newest good one that is not
+    /// `active` itself.
+    fn fallback_for(&self, active: &Arc<FileScope>) -> Option<Arc<FileScope>> {
+        match &self.newest {
+            Some(n) if !Arc::ptr_eq(n, active) => Some(n.clone()),
+            _ => self.older.clone(),
+        }
+    }
+
+    fn is_newest(&self, scope: &Arc<FileScope>) -> bool {
+        self.newest.as_ref().is_some_and(|n| Arc::ptr_eq(n, scope))
+    }
+
+    fn record(&mut self, scope: &Arc<FileScope>) {
+        if !self.is_newest(scope) {
+            self.older = self.newest.replace(scope.clone());
+        }
+    }
+}
+
+/// One loaded source file: its current scope, and per `#[hot_ui]` function the scopes it last
+/// rendered cleanly in (its last-known-good versions).
+struct FileSlot {
+    scope: Arc<FileScope>,
+    good: HashMap<String, GoodScopes>,
+}
+
+/// A `#[hot_ui]` function resolved for one render: the scope and IR to run, and the
+/// last-known-good scope and IR to fall back to.
+pub(crate) struct ResolvedFn {
+    pub(crate) scope: Arc<FileScope>,
+    pub(crate) ir: Arc<HotFnIr>,
+    /// `scope` is the file's current scope (not a fallback used because the current version of
+    /// the function did not lower).
+    pub(crate) current: bool,
+    pub(crate) fallback: Option<(Arc<FileScope>, Arc<HotFnIr>)>,
+}
+
 #[derive(Default)]
 struct RegistryInner {
     generation: u64,
     last_reload_ms: f64,
-    /// Current IR per `(canonical_path, fn_name)`.
-    active: HashMap<(PathBuf, String), Arc<HotFnIr>>,
-    /// Previous valid IR per `(canonical_path, fn_name)` for runtime LKG rollback.
-    previous_lkg: HashMap<(PathBuf, String), Arc<HotFnIr>>,
-    /// Index by bare function name for dynamic sibling `#[hot_ui]` calls.
-    by_name: HashMap<String, Vec<(PathBuf, Arc<HotFnIr>)>>,
-    /// Best-effort lowered same-file private/pure helper functions per `(canonical_path, fn_name)`.
-    helpers: HashMap<(PathBuf, String), Arc<HotFnIr>>,
-    /// Per-file lowered module-level `const` items.
-    file_consts: HashMap<PathBuf, Arc<HotFileConsts>>,
+    /// The limits every render pass and callback run reads when it starts.
+    limits: EvalLimits,
+    /// Every loaded file: its current [`FileScope`] and last-known-good scopes. A reload
+    /// replaces a file's scope as a whole, under the write lock.
+    files: HashMap<PathBuf, FileSlot>,
+    /// Derived from `files` (rebuilt when a file's scope is swapped): `#[hot_ui]` function name
+    /// to the loaded files that define it, for cross-file sibling calls.
+    entry_index: HashMap<String, Vec<PathBuf>>,
     /// Known resolved source paths registered by `#[hot_ui]` wrappers at runtime.
     registered_paths: HashMap<(&'static str, &'static str), PathBuf>,
     /// Index from `#[hot_ui]` function name to defining source path(s) for lazy cross-file load.
     registered_fns_by_name: HashMap<String, Vec<PathBuf>>,
     /// All canonical files that have ever been registered or loaded.
     known_files: HashSet<PathBuf>,
-    /// Canonical files that currently hold at least one active `#[hot_ui]` function.
-    active_files: HashSet<PathBuf>,
     /// Monotonic sequence counter for ordering diagnostics across files and functions.
     diag_seq: u64,
     /// Syntax and lowering diagnostics per file (cleared only when that file reloads cleanly).
     file_diagnostics: BTreeMap<PathBuf, Vec<(u64, HotDiagnostic)>>,
     /// Runtime evaluation diagnostics per `(file, fn_name)` (cleared on clean render or reload).
     runtime_diagnostics: BTreeMap<(PathBuf, String), (u64, HotDiagnostic)>,
-    /// Last stderr diagnostic key printed, so 60fps repaints don't spam the console.
-    last_logged_error: Option<(u64, String)>,
+    /// `(file, fn_name, generation)` whose runtime error was already printed, so a failing view
+    /// logs one line per version instead of one per frame.
+    logged_runtime: HashSet<(PathBuf, String, u64)>,
     /// Deduplication set for dev-only unused-slot warnings.
     warned_unused_slots: HashSet<(PathBuf, String, Vec<String>)>,
     /// Registered wake handlers (usually one per GPUI app).
@@ -348,6 +393,83 @@ impl RegistryInner {
         let file_errs: usize = self.file_diagnostics.values().map(Vec::len).sum();
         file_errs + self.runtime_diagnostics.len()
     }
+
+    fn scope(&self, path: &Path) -> Option<&Arc<FileScope>> {
+        self.files.get(path).map(|slot| &slot.scope)
+    }
+
+    /// The `#[hot_ui]` function `name` of the loaded file `path`, with its fallback.
+    fn resolve(&self, path: &Path, name: &str) -> Option<ResolvedFn> {
+        let slot = self.files.get(path)?;
+        let good = slot.good.get(name);
+        if let Some(ir) = slot.scope.entry_fn(name) {
+            let fallback = good
+                .and_then(|g| g.fallback_for(&slot.scope))
+                .and_then(|s| s.entry_fn(name).cloned().map(|ir| (s, ir)));
+            return Some(ResolvedFn {
+                scope: slot.scope.clone(),
+                ir: ir.clone(),
+                current: true,
+                fallback,
+            });
+        }
+        // The current version did not lower: run the last version that rendered.
+        let scope = good.and_then(|g| g.newest.clone())?;
+        let ir = scope.entry_fn(name)?.clone();
+        Some(ResolvedFn {
+            scope,
+            ir,
+            current: false,
+            fallback: None,
+        })
+    }
+
+    /// Swaps in `scope` as the current scope of `path` and rebuilds the derived name index.
+    fn install(&mut self, path: &Path, scope: Arc<FileScope>) {
+        for paths in self.entry_index.values_mut() {
+            paths.retain(|p| p != path);
+        }
+        self.entry_index.retain(|_, paths| !paths.is_empty());
+        for name in scope.entry_names() {
+            self.entry_index
+                .entry(name.to_string())
+                .or_default()
+                .push(path.to_path_buf());
+        }
+        self.known_files.insert(path.to_path_buf());
+        self.logged_runtime.retain(|(p, _, _)| p != path);
+        match self.files.get_mut(path) {
+            Some(slot) => slot.scope = scope,
+            None => {
+                self.files.insert(
+                    path.to_path_buf(),
+                    FileSlot {
+                        scope,
+                        good: HashMap::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The generation of the version of `file` that is running now.
+    fn generation_of(&self, file: &Path) -> u64 {
+        self.scope(file)
+            .map_or(self.generation, |scope| scope.generation())
+    }
+
+    /// Records a runtime diagnostic for `(file, fn_name)`. Returns whether this is the first
+    /// one for that function at its current generation (so the caller prints it).
+    fn record_runtime(&mut self, file: &Path, fn_name: &str, diag: HotDiagnostic) -> bool {
+        let gen = self.generation_of(file);
+        let first = self
+            .logged_runtime
+            .insert((file.to_path_buf(), fn_name.to_string(), gen));
+        let seq = self.next_seq();
+        self.runtime_diagnostics
+            .insert((file.to_path_buf(), fn_name.to_string()), (seq, diag));
+        first
+    }
 }
 
 /// Process-wide store of parsed `#[hot_ui]` IRs, LKG backups, and diagnostics.
@@ -361,14 +483,18 @@ pub struct HotRegistry {
 static GLOBAL: OnceLock<HotRegistry> = OnceLock::new();
 
 impl HotRegistry {
-    /// Returns the process-wide [`HotRegistry`].
-    pub fn global() -> &'static HotRegistry {
-        GLOBAL.get_or_init(|| HotRegistry {
+    fn new() -> HotRegistry {
+        HotRegistry {
             generation_fast: AtomicU64::new(0),
             cache_epoch: AtomicU64::new(1),
             has_runtime_errors: AtomicBool::new(false),
             inner: RwLock::new(RegistryInner::default()),
-        })
+        }
+    }
+
+    /// Returns the process-wide [`HotRegistry`].
+    pub fn global() -> &'static HotRegistry {
+        GLOBAL.get_or_init(HotRegistry::new)
     }
 
     /// Current global reload generation (`0` until a file is reloaded).
@@ -385,13 +511,28 @@ impl HotRegistry {
         self.cache_epoch.load(Ordering::Acquire)
     }
 
+    /// The limits interpreted runs use ([`EvalLimits::default`] until changed).
+    pub fn limits(&self) -> EvalLimits {
+        self.inner
+            .read()
+            .map(|g| g.limits)
+            .unwrap_or(EvalLimits::DEFAULT)
+    }
+
+    /// Sets the limits for every render pass and callback run that starts from now on.
+    pub fn set_limits(&self, limits: EvalLimits) {
+        if let Ok(mut g) = self.inner.write() {
+            g.limits = limits;
+        }
+    }
+
     /// Current status snapshot for HUD pills and diagnostics.
     pub fn status(&self) -> HotStatus {
         let g = self.inner.read().expect("hot-ui registry lock poisoned");
         HotStatus {
             generation: g.generation,
             last_reload_ms: g.last_reload_ms,
-            active_fns: g.active.len(),
+            active_fns: g.files.values().map(|slot| slot.scope.entry_count()).sum(),
             error_count: g.error_count(),
             diagnostic: g.latest_diagnostic(),
         }
@@ -460,10 +601,19 @@ impl HotRegistry {
         Some(resolved)
     }
 
-    /// Looks up a module-level `const` initializer expression lowered from `file`.
+    /// The current [`FileScope`] of `file`, if it has been loaded.
+    pub fn file_scope(&self, file: &Path) -> Option<Arc<FileScope>> {
+        self.inner.read().ok()?.scope(file).cloned()
+    }
+
+    /// Looks up a module-level `const` initializer expression lowered from `file` (folded to a
+    /// literal when it is literal arithmetic).
     pub fn lookup_const(&self, file: &Path, name: &str) -> Option<ExprIr> {
         let g = self.inner.read().ok()?;
-        g.file_consts.get(file)?.items.get(name).cloned()
+        match g.scope(file)?.const_item(name)? {
+            ScopeConst::Ready(expr) => Some(expr.clone()),
+            ScopeConst::NotLowerable(_) => None,
+        }
     }
 
     /// Looks up a same-file `#[hot_ui]` function or lowered private pure helper in `caller_file`.
@@ -472,11 +622,10 @@ impl HotRegistry {
             return None;
         }
         let g = self.inner.read().ok()?;
-        let key = (caller_file.to_path_buf(), name.to_string());
-        if let Some(ir) = g.active.get(&key) {
-            return Some(ir.clone());
-        }
-        g.helpers.get(&key).cloned()
+        g.scope(caller_file)?
+            .resolve_fn(&[name.to_string()])?
+            .ok()
+            .cloned()
     }
 
     /// Looks up the active interpreted IR for `meta`, if that function has been hot-reloaded.
@@ -487,12 +636,18 @@ impl HotRegistry {
         self.lookup_with_lkg(meta).map(|(ir, _)| ir)
     }
 
-    /// Looks up both the active IR and optional previous Last-Known-Good IR for `meta` in a
-    /// single read lock when `meta`'s path is already resolved.
+    /// Looks up both the IR to run for `meta` and the Last-Known-Good IR to fall back to if it
+    /// fails at run time.
     pub fn lookup_with_lkg(
         &self,
         meta: &HotFnMeta,
     ) -> Option<(Arc<HotFnIr>, Option<Arc<HotFnIr>>)> {
+        self.resolve_fn(meta)
+            .map(|r| (r.ir, r.fallback.map(|(_, ir)| ir)))
+    }
+
+    /// The function `meta` resolved for one render (`None` runs the compiled body).
+    pub(crate) fn resolve_fn(&self, meta: &HotFnMeta) -> Option<ResolvedFn> {
         if self.generation() == 0 {
             return None;
         }
@@ -500,70 +655,82 @@ impl HotRegistry {
         {
             let g = self.inner.read().ok()?;
             if let Some(path) = g.registered_paths.get(&cache_key) {
-                if !g.active_files.contains(path) {
-                    return None;
-                }
-                let list = g.by_name.get(meta.name)?;
-                let active = list
-                    .iter()
-                    .find(|(p, _)| p == path)
-                    .map(|(_, ir)| ir.clone())?;
-                let prev = if g.previous_lkg.is_empty() {
-                    None
-                } else {
-                    g.previous_lkg
-                        .get(&(path.clone(), meta.name.to_string()))
-                        .cloned()
-                };
-                return Some((active, prev));
+                return g.resolve(path, meta.name);
             }
         }
         let path = self.resolve_meta(meta)?;
-        let g = self.inner.read().ok()?;
-        if !g.active_files.contains(&path) {
-            return None;
-        }
-        let list = g.by_name.get(meta.name)?;
-        let active = list
-            .iter()
-            .find(|(p, _)| p == &path)
-            .map(|(_, ir)| ir.clone())?;
-        let prev = if g.previous_lkg.is_empty() {
-            None
-        } else {
-            g.previous_lkg.get(&(path, meta.name.to_string())).cloned()
-        };
-        Some((active, prev))
+        self.inner.read().ok()?.resolve(&path, meta.name)
     }
 
     /// Looks up the previous Last-Known-Good IR for `meta` (used if the newest IR fails at
     /// runtime evaluation).
     pub fn lookup_previous_lkg(&self, meta: &HotFnMeta) -> Option<Arc<HotFnIr>> {
-        let path = self.resolve_meta(meta)?;
-        let g = self.inner.read().ok()?;
-        g.previous_lkg.get(&(path, meta.name.to_string())).cloned()
+        self.resolve_fn(meta)?.fallback.map(|(_, ir)| ir)
+    }
+
+    /// Records that the `#[hot_ui]` function `name` rendered cleanly in `scope`, the current
+    /// scope of its file: that scope becomes its newest last-known-good version.
+    pub(crate) fn mark_good(&self, scope: &Arc<FileScope>, name: &str) {
+        let known = self.inner.read().ok().is_some_and(|g| {
+            g.files
+                .get(scope.path())
+                .and_then(|slot| slot.good.get(name))
+                .is_some_and(|good| good.is_newest(scope))
+        });
+        if known {
+            return;
+        }
+        if let Ok(mut g) = self.inner.write() {
+            if let Some(slot) = g.files.get_mut(scope.path()) {
+                if Arc::ptr_eq(&slot.scope, scope) {
+                    slot.good.entry(name.to_string()).or_default().record(scope);
+                }
+            }
+        }
+        self.cache_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Looks up a sibling `#[hot_ui]` function or same-file pure helper by name (preferring
     /// `caller_file`), lazily loading defining files registered via `#[hot_ui]` metadata on first
     /// cross-file call.
     pub fn lookup_sibling(&self, caller_file: &Path, name: &str) -> Option<Arc<HotFnIr>> {
+        if let Some(ir) = self.lookup_same_file_fn(caller_file, name) {
+            return Some(ir);
+        }
+        self.sibling_scoped(caller_file, &[name.to_string()])
+            .map(|(_, ir)| ir)
+    }
+
+    /// Looks up a qualified sibling call (`mod_name::fn_name`), falling back to lazy-loading an
+    /// adjacent `<mod_name>.rs` or `<mod_name>/mod.rs` file if not yet registered.
+    pub fn lookup_sibling_path(&self, caller_file: &Path, segs: &[String]) -> Option<Arc<HotFnIr>> {
+        if let [name] = segs {
+            if let Some(ir) = self.lookup_same_file_fn(caller_file, name) {
+                return Some(ir);
+            }
+        }
+        self.sibling_scoped(caller_file, segs).map(|(_, ir)| ir)
+    }
+
+    /// A `#[hot_ui]` function of another file (by bare name, or `mod_name::name` for an adjacent
+    /// module file), with the scope it runs in. Loads the defining file on first use.
+    pub(crate) fn sibling_scoped(
+        &self,
+        caller_file: &Path,
+        segs: &[String],
+    ) -> Option<(Arc<FileScope>, Arc<HotFnIr>)> {
         if self.generation() == 0 {
             return None;
         }
+        let name = segs.last()?.as_str();
         let lazy_candidates: Vec<PathBuf> = {
             let g = self.inner.read().ok()?;
-            let key = (caller_file.to_path_buf(), name.to_string());
-            if let Some(ir) = g.active.get(&key) {
-                return Some(ir.clone());
-            }
-            if let Some(ir) = g.helpers.get(&key) {
-                return Some(ir.clone());
-            }
-            if let Some(list) = g.by_name.get(name) {
-                if let Some((_, ir)) = list.iter().find(|(p, _)| p == caller_file).or(list.first())
-                {
-                    return Some(ir.clone());
+            if let Some(paths) = g.entry_index.get(name) {
+                let path = paths.iter().find(|p| *p == caller_file).or(paths.first());
+                if let Some(scope) = path.and_then(|p| g.scope(p)) {
+                    if let Some(ir) = scope.entry_fn(name) {
+                        return Some((scope.clone(), ir.clone()));
+                    }
                 }
             }
             g.registered_fns_by_name
@@ -571,34 +738,23 @@ impl HotRegistry {
                 .map(|paths| {
                     paths
                         .iter()
-                        .filter(|p| !g.active_files.contains(*p))
+                        .filter(|p| !g.files.contains_key(*p))
                         .cloned()
                         .collect()
                 })
                 .unwrap_or_default()
         };
-
+        let from_file = |path: &Path| -> Option<(Arc<FileScope>, Arc<HotFnIr>)> {
+            let scope = self.file_scope(path)?;
+            let ir = scope.resolve_fn(&[name.to_string()])?.ok()?.clone();
+            Some((scope, ir))
+        };
         for candidate in lazy_candidates {
             if self.lazy_load_file(&candidate) {
-                if let Ok(g) = self.inner.read() {
-                    if let Some(ir) = g.active.get(&(candidate.clone(), name.to_string())) {
-                        return Some(ir.clone());
-                    }
-                    if let Some(ir) = g.helpers.get(&(candidate, name.to_string())) {
-                        return Some(ir.clone());
-                    }
+                if let Some(found) = from_file(&candidate) {
+                    return Some(found);
                 }
             }
-        }
-        None
-    }
-
-    /// Looks up a qualified sibling call (`mod_name::fn_name`), falling back to lazy-loading an
-    /// adjacent `<mod_name>.rs` or `<mod_name>/mod.rs` file if not yet registered.
-    pub fn lookup_sibling_path(&self, caller_file: &Path, segs: &[String]) -> Option<Arc<HotFnIr>> {
-        let name = segs.last()?.as_str();
-        if let Some(ir) = self.lookup_sibling(caller_file, name) {
-            return Some(ir);
         }
         if segs.len() < 2 {
             return None;
@@ -615,13 +771,8 @@ impl HotRegistry {
             if candidate.is_file() {
                 let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
                 if self.lazy_load_file(&canon) {
-                    if let Ok(g) = self.inner.read() {
-                        if let Some(ir) = g.active.get(&(canon.clone(), name.to_string())) {
-                            return Some(ir.clone());
-                        }
-                        if let Some(ir) = g.helpers.get(&(canon, name.to_string())) {
-                            return Some(ir.clone());
-                        }
+                    if let Some(found) = from_file(&canon) {
+                        return Some(found);
                     }
                 }
             }
@@ -629,9 +780,17 @@ impl HotRegistry {
         None
     }
 
-    /// Lazily loads a file from disk into `active`/`helpers`/`file_consts` without emitting wake
+    /// Lazily loads a file from disk (its scope, if it is not loaded yet) without emitting wake
     /// events or bumping the user-visible reload generation.
     fn lazy_load_file(&self, path: &Path) -> bool {
+        if self
+            .inner
+            .read()
+            .ok()
+            .is_some_and(|g| g.files.contains_key(path))
+        {
+            return true;
+        }
         if !path.is_file() {
             return false;
         }
@@ -641,38 +800,17 @@ impl HotRegistry {
         if !source.contains("hot_ui") {
             return false;
         }
-        let Ok(bundle) = crate::lower::lower_file_bundle(path, &source) else {
+        let Ok((mut scope, _)) = crate::lower::lower_file_scope(path, &source) else {
             return false;
         };
-        if bundle.fns.is_empty() && bundle.helpers.is_empty() {
-            return false;
-        }
         let Ok(mut g) = self.inner.write() else {
             return false;
         };
-        g.known_files.insert(path.to_path_buf());
-        if !bundle.fns.is_empty() {
-            g.active_files.insert(path.to_path_buf());
+        if g.files.contains_key(path) {
+            return true;
         }
-        for ir in bundle.fns {
-            let name = ir.name.clone();
-            let key = (path.to_path_buf(), name.clone());
-            let arc = Arc::new(ir);
-            g.active.entry(key).or_insert_with(|| arc.clone());
-            let entry = g.by_name.entry(name).or_default();
-            if !entry.iter().any(|(p, _)| p == path) {
-                entry.push((path.to_path_buf(), arc));
-            }
-        }
-        for ir in bundle.helpers {
-            let key = (path.to_path_buf(), ir.name.clone());
-            g.helpers.entry(key).or_insert_with(|| Arc::new(ir));
-        }
-        if !bundle.consts.items.is_empty() {
-            g.file_consts
-                .entry(path.to_path_buf())
-                .or_insert_with(|| Arc::new(bundle.consts));
-        }
+        scope.set_generation(g.generation);
+        g.install(path, Arc::new(scope));
         drop(g);
         self.cache_epoch.fetch_add(1, Ordering::Release);
         true
@@ -685,21 +823,24 @@ impl HotRegistry {
         self.record_runtime_error_for(&file, "", diag);
     }
 
-    /// Records a runtime evaluation error scoped to `(file, fn_name)`, printing it once per
-    /// generation to stderr while keeping LKG active.
+    /// Records a runtime evaluation error scoped to `(file, fn_name)`, printing it to stderr once
+    /// per version of that function (not once per frame) while keeping LKG active.
     pub fn record_runtime_error_for(&self, file: &Path, fn_name: &str, diag: HotDiagnostic) {
-        let msg = diag.one_line();
-        if let Ok(mut g) = self.inner.write() {
-            let log_key = (g.generation, msg.clone());
-            if g.last_logged_error.as_ref() != Some(&log_key) {
-                eprintln!("[hot-ui] {msg}");
-                g.last_logged_error = Some(log_key);
-            }
-            let seq = g.next_seq();
-            g.runtime_diagnostics
-                .insert((file.to_path_buf(), fn_name.to_string()), (seq, diag));
-            self.has_runtime_errors.store(true, Ordering::Release);
+        let line = diag.one_line();
+        if self.record_quietly(file, fn_name, diag) {
+            eprintln!("[hot-ui] {line}");
         }
+    }
+
+    /// Records a runtime diagnostic without printing it; returns whether it is the first for
+    /// this function at its current generation (the caller prints that one).
+    pub(crate) fn record_quietly(&self, file: &Path, fn_name: &str, diag: HotDiagnostic) -> bool {
+        let Ok(mut g) = self.inner.write() else {
+            return false;
+        };
+        let first = g.record_runtime(file, fn_name, diag);
+        self.has_runtime_errors.store(true, Ordering::Release);
+        first
     }
 
     /// Clears the runtime diagnostic for `(file, fn_name)` after a clean render frame.
@@ -742,7 +883,7 @@ impl HotRegistry {
         if let Ok(mut g) = self.inner.write() {
             g.file_diagnostics.clear();
             g.runtime_diagnostics.clear();
-            g.last_logged_error = None;
+            g.logged_runtime.clear();
             self.has_runtime_errors.store(false, Ordering::Release);
         }
     }
@@ -788,22 +929,20 @@ impl HotRegistry {
         reg.reload_source_inner(&resolved, source, false)
     }
 
-    /// Resets all hot-reloaded IR and diagnostics (intended for isolated unit tests).
+    /// Resets all hot-reloaded IR and diagnostics, and the limits to their defaults (intended
+    /// for isolated unit tests).
     pub fn reset_for_test(&self) {
         self.generation_fast.store(0, Ordering::Release);
         self.has_runtime_errors.store(false, Ordering::Release);
         if let Ok(mut g) = self.inner.write() {
             g.generation = 0;
             g.last_reload_ms = 0.0;
-            g.active.clear();
-            g.active_files.clear();
-            g.previous_lkg.clear();
-            g.by_name.clear();
-            g.helpers.clear();
-            g.file_consts.clear();
+            g.limits = EvalLimits::DEFAULT;
+            g.files.clear();
+            g.entry_index.clear();
             g.file_diagnostics.clear();
             g.runtime_diagnostics.clear();
-            g.last_logged_error = None;
+            g.logged_runtime.clear();
             g.warned_unused_slots.clear();
         }
         self.cache_epoch.fetch_add(1, Ordering::Release);
@@ -838,22 +977,22 @@ impl HotRegistry {
         // previously loaded hot functions (avoids running `syn::parse_file` on multi-thousand-line
         // non-hot files on save).
         if !source.contains("hot_ui") {
-            let had_active = self
+            let loaded = self
                 .inner
                 .read()
                 .ok()
-                .is_some_and(|g| g.active_files.contains(path));
-            if !had_active {
+                .is_some_and(|g| g.files.contains_key(path));
+            if !loaded {
                 return Ok(self.generation());
             }
         }
 
         let started = Instant::now();
-        let bundle = match crate::lower::lower_file_bundle(path, source) {
-            Ok(b) => b,
+        let (mut scope, errors) = match crate::lower::lower_file_scope(path, source) {
+            Ok(lowered) => lowered,
             Err(diag) => {
-                // Syntax error: keep every previous LKG IR intact and record diagnostic for this
-                // file only (leaving other files' diagnostics untouched).
+                // Syntax error: the file's current scope stays as it is, and the diagnostic is
+                // recorded for this file only (leaving other files' diagnostics untouched).
                 eprintln!("[hot-ui] {}", diag.one_line());
                 if let Ok(mut g) = self.inner.write() {
                     let seq = g.next_seq();
@@ -870,48 +1009,25 @@ impl HotRegistry {
         };
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let first_err = bundle.errors.first().cloned();
+        let first_err = errors.first().cloned();
         let new_gen = {
             let mut g = self.inner.write().expect("hot-ui registry lock poisoned");
-            g.known_files.insert(path.to_path_buf());
-            if !bundle.fns.is_empty() {
-                g.active_files.insert(path.to_path_buf());
+            if scope.entry_count() > 0 {
                 g.generation = g.generation.wrapping_add(1);
                 g.last_reload_ms = elapsed_ms;
                 self.generation_fast.store(g.generation, Ordering::Release);
             }
-            for ir in bundle.fns {
-                let name = ir.name.clone();
-                let key = (path.to_path_buf(), name.clone());
-                let arc = Arc::new(ir);
-                if let Some(old) = g.active.insert(key.clone(), arc.clone()) {
-                    g.previous_lkg.insert(key.clone(), old);
-                }
-                g.runtime_diagnostics.remove(&key);
-                let entry = g.by_name.entry(name).or_default();
-                if let Some(slot) = entry.iter_mut().find(|(p, _)| p == path) {
-                    slot.1 = arc;
-                } else {
-                    entry.push((path.to_path_buf(), arc));
-                }
-            }
-            // Refresh same-file private helpers and module-level consts for `path`.
-            g.helpers.retain(|(p, _), _| p != path);
-            for ir in bundle.helpers {
-                g.helpers
-                    .insert((path.to_path_buf(), ir.name.clone()), Arc::new(ir));
-            }
-            if bundle.consts.items.is_empty() {
-                g.file_consts.remove(path);
-            } else {
-                g.file_consts
-                    .insert(path.to_path_buf(), Arc::new(bundle.consts));
+            scope.set_generation(g.generation);
+            let entry_names: Vec<String> = scope.entry_names().map(str::to_string).collect();
+            g.install(path, Arc::new(scope));
+            for name in entry_names {
+                g.runtime_diagnostics.remove(&(path.to_path_buf(), name));
             }
             g.warned_unused_slots.retain(|(p, _, _)| p != path);
 
-            if !bundle.errors.is_empty() {
-                let mut entries = Vec::with_capacity(bundle.errors.len());
-                for err in &bundle.errors {
+            if !errors.is_empty() {
+                let mut entries = Vec::with_capacity(errors.len());
+                for err in &errors {
                     eprintln!("[hot-ui] {}", err.one_line());
                     let seq = g.next_seq();
                     entries.push((seq, err.clone()));
@@ -924,7 +1040,6 @@ impl HotRegistry {
                 if g.runtime_diagnostics.is_empty() {
                     self.has_runtime_errors.store(false, Ordering::Release);
                 }
-                g.last_logged_error = None;
             }
             let current_gen = g.generation;
             drop(g);
@@ -992,13 +1107,46 @@ mod tests {
     }
 
     #[test]
-    fn lkg_survives_syntax_error_and_reports_diagnostic() {
-        let reg = HotRegistry {
-            generation_fast: AtomicU64::new(0),
-            cache_epoch: AtomicU64::new(1),
-            has_runtime_errors: AtomicBool::new(false),
-            inner: RwLock::new(RegistryInner::default()),
+    fn a_failing_view_is_printed_once_per_version() {
+        let reg = HotRegistry::new();
+        let path = PathBuf::from("/virtual/log_once.rs");
+        let diag = |line| HotDiagnostic {
+            file: path.clone(),
+            line,
+            col: 1,
+            message: "limit exceeded: render fuel".into(),
+            hint: None,
         };
+        reg.reload_source_inner(&path, "#[hot_ui] fn demo() -> i64 { 1 }", false)
+            .unwrap();
+        assert!(
+            reg.record_quietly(&path, "demo", diag(1)),
+            "first failure prints"
+        );
+        assert!(
+            !reg.record_quietly(&path, "demo", diag(1)),
+            "the next frame does not"
+        );
+        assert!(
+            reg.record_quietly(&path, "other", diag(2)),
+            "another function prints"
+        );
+        assert_eq!(reg.latest_diagnostic().map(|d| d.line), Some(2));
+
+        // A new version of the file prints again, once.
+        reg.reload_source_inner(&path, "#[hot_ui] fn demo() -> i64 { 2 }", false)
+            .unwrap();
+        assert!(
+            reg.all_diagnostics().is_empty(),
+            "a clean reload clears them"
+        );
+        assert!(reg.record_quietly(&path, "demo", diag(3)));
+        assert!(!reg.record_quietly(&path, "demo", diag(3)));
+    }
+
+    #[test]
+    fn lkg_survives_syntax_error_and_reports_diagnostic() {
+        let reg = HotRegistry::new();
         let path_a = PathBuf::from("/virtual/lkg_test_a.rs");
         let path_b = PathBuf::from("/virtual/lkg_test_b.rs");
         let g1 = reg
@@ -1049,6 +1197,6 @@ mod tests {
 
         // LKG is still active!
         let g = reg.inner.read().unwrap();
-        assert!(g.active.contains_key(&(path_a, "demo".to_string())));
+        assert!(g.scope(&path_a).unwrap().entry_fn("demo").is_some());
     }
 }

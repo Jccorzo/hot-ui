@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::limits::EvalLimits;
 use crate::registry::{HotRegistry, HotWakeEvent};
 
 /// Per-path debounce window (coalesces atomic temp-rename + rustfmt double writes).
@@ -38,6 +39,31 @@ impl WatchConfig {
     /// are caught cleanly).
     pub fn watch_extra_file(mut self, file: impl Into<PathBuf>) -> Self {
         self.extra_files.push(file.into());
+        self
+    }
+
+    /// Sets the limits interpreted runs use (operations per render pass and per callback, call
+    /// depth, collection and string sizes).
+    ///
+    /// The limits live in one place, the [`HotRegistry`](crate::HotRegistry): this forwards to
+    /// [`HotRegistry::set_limits`](crate::HotRegistry::set_limits) at once, and every render pass
+    /// and callback that starts afterwards reads them.
+    ///
+    /// ```
+    /// # #[cfg(feature = "dev")] {
+    /// use hot_ui::{EvalLimits, WatchConfig};
+    ///
+    /// let config = WatchConfig::default().limits(EvalLimits {
+    ///     max_render_ops: 400_000,
+    ///     ..EvalLimits::DEFAULT
+    /// });
+    /// # let _ = config;
+    /// assert_eq!(hot_ui::HotRegistry::global().limits().max_render_ops, 400_000);
+    /// # hot_ui::HotRegistry::global().set_limits(EvalLimits::DEFAULT);
+    /// # }
+    /// ```
+    pub fn limits(self, limits: EvalLimits) -> Self {
+        HotRegistry::global().set_limits(limits);
         self
     }
 

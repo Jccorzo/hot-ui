@@ -11,16 +11,31 @@ use std::sync::{Arc, OnceLock, RwLock};
 use crate::backend::{Ctx, RtVal, UiBackend};
 use crate::callback::ErasedCallback;
 use crate::ir::HotFnIr;
-use crate::registry::{HotFnMeta, HotRegistry};
+use crate::registry::{HotFnMeta, HotRegistry, ResolvedFn};
+use crate::scope::FileScope;
 use crate::slots::HotSlots;
 use crate::value::HotVal;
 
-/// Cached active + optional previous LKG IR pair for one `#[hot_ui]` function.
+/// Cached resolution of one `#[hot_ui]` function: the scope and IR to run, and the
+/// last-known-good scope and IR to fall back to.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct HotFnEntry {
-    active: Arc<HotFnIr>,
-    prev_lkg: Option<Arc<HotFnIr>>,
+    scope: Arc<FileScope>,
+    ir: Arc<HotFnIr>,
+    current: bool,
+    fallback: Option<(Arc<FileScope>, Arc<HotFnIr>)>,
+}
+
+impl HotFnEntry {
+    fn new(r: ResolvedFn) -> Self {
+        HotFnEntry {
+            scope: r.scope,
+            ir: r.ir,
+            current: r.current,
+            fallback: r.fallback,
+        }
+    }
 }
 
 /// Per-callsite thread-local cache keyed by [`HotRegistry::cache_epoch`].
@@ -61,9 +76,7 @@ impl HotFnCache {
                 return guard.1.clone();
             }
         }
-        let entry = reg
-            .lookup_with_lkg(meta)
-            .map(|(active, prev_lkg)| HotFnEntry { active, prev_lkg });
+        let entry = reg.resolve_fn(meta).map(HotFnEntry::new);
         *self.inner.borrow_mut() = (epoch, entry.clone());
         entry
     }
@@ -297,9 +310,9 @@ fn run_with_backend_entry<B: UiBackend>(
     cx: &mut B::Cx,
 ) -> Option<B::Element> {
     let reg = HotRegistry::global();
-    let (ir, prev_lkg) = match entry {
-        Some(e) => (e.active, e.prev_lkg),
-        None => reg.lookup_with_lkg(meta)?,
+    let entry = match entry {
+        Some(e) => e,
+        None => reg.resolve_fn(meta).map(HotFnEntry::new)?,
     };
 
     let mut slots_ref: Option<&mut HotSlots<B::Element>> = None;
@@ -323,42 +336,66 @@ fn run_with_backend_entry<B: UiBackend>(
         }
     }
 
-    // Only clone args upfront when a previous LKG IR actually exists for runtime retry.
-    let retry_args: Option<Vec<RtVal<B>>> = if prev_lkg.is_some() {
+    // Only clone args upfront when a last-known-good version exists to retry with.
+    let retry_args: Option<Vec<RtVal<B>>> = if entry.fallback.is_some() {
         rt_args.iter().map(RtVal::try_clone).collect()
     } else {
         None
     };
     let slots_before = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
+    let file = entry.ir.file.clone();
+    let name = entry.ir.name.clone();
 
-    match crate::eval::eval_fn(
+    match crate::eval::eval_fn_in_scope(
         backend,
-        &ir,
+        &entry.scope,
+        &entry.ir,
         rt_args,
         slots_ref.as_deref_mut(),
         window.as_deref_mut(),
         cx,
     ) {
         Ok(el) => {
-            reg.clear_runtime_error(&ir.file, &ir.name);
+            reg.clear_runtime_error(&file, &name);
+            if entry.current {
+                reg.mark_good(&entry.scope, &name);
+            }
             Some(el)
         }
         Err(diag) => {
-            reg.record_runtime_error_for(&ir.file, &ir.name, diag.clone());
+            // Any failure, a limit included, takes this one path: record the diagnostic (printed
+            // once per version of the function), then show the last version that rendered, or
+            // the compiled function if none did.
+            let first = reg.record_quietly(&file, &name, diag.clone());
             let slots_after = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
-            // If a previous LKG IR exists, try rendering it (safe even if slots were touched,
-            // because the interpreter's `slots.take` never panics).
-            if let (Some(prev_ir), Some(args_copy)) = (prev_lkg, retry_args) {
-                if let Ok(el) = crate::eval::eval_fn(
+            // Rendering the last-known-good version is safe even if slots were touched, because
+            // the interpreter's `slots.take` never panics.
+            let mut shown = None;
+            if let (Some((lkg_scope, lkg_ir)), Some(args_copy)) = (entry.fallback, retry_args) {
+                if let Ok(el) = crate::eval::eval_fn_in_scope(
                     backend,
-                    &prev_ir,
+                    &lkg_scope,
+                    &lkg_ir,
                     args_copy,
                     slots_ref,
                     window.as_deref_mut(),
                     cx,
                 ) {
-                    return Some(el);
+                    shown = Some(el);
                 }
+            }
+            if first {
+                let showing = if shown.is_some() {
+                    "showing the last version that rendered"
+                } else if slots_before == slots_after {
+                    "showing the compiled version"
+                } else {
+                    "showing the error in place of the view"
+                };
+                eprintln!("[hot-ui] {} ({showing})", diag.one_line());
+            }
+            if shown.is_some() {
+                return shown;
             }
             // If slots were untouched, return `None` so the caller falls back to the compiled
             // `__hot_cold_<fn>` body with full live slots intact!

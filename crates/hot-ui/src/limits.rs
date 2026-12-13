@@ -1,0 +1,212 @@
+//! Limits on one interpreted run, so a half-edited view (an endless `loop`, a runaway
+//! recursion, a billion-item range) stops with a diagnostic instead of freezing the UI thread.
+//!
+//! Every limit is counted, never timed: evaluation reads no clock. The active limits live in the
+//! [`crate::HotRegistry`] ([`crate::HotRegistry::set_limits`], or
+//! [`crate::WatchConfig::limits`] when starting the watcher); each render pass and each
+//! callback run reads them from there when it starts.
+
+use std::fmt;
+
+use crate::ir::Span;
+use crate::registry::HotDiagnostic;
+
+/// The budgets of one interpreted run.
+///
+/// A *render pass* is one call of a `#[hot_ui]` function from compiled code, including the
+/// sibling views and helpers it calls. A *callback run* is one invocation of an interpreted event
+/// handler (`.on_click(..)`), including the closures it calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalLimits {
+    /// Operations (expression evaluations, loop iterations, calls) in one render pass.
+    /// Default: 100,000.
+    pub max_render_ops: u32,
+    /// Operations in one callback run. Default: 250,000.
+    pub max_callback_ops: u32,
+    /// Nested helper, view and closure calls. Default: 64.
+    pub max_call_depth: u16,
+    /// Items in one list built by a range, `vec![x; n]`, `.collect()`, `.push(..)` and the
+    /// like, checked before the list is allocated. Default: 16,384.
+    pub max_collection_len: usize,
+    /// Bytes in one string built by `format!`, `.repeat(..)`, `.push_str(..)`, `+` and the
+    /// like, checked before the string is allocated. Default: 262,144.
+    pub max_string_bytes: usize,
+}
+
+impl EvalLimits {
+    /// The defaults: 100,000 render operations, 250,000 callback operations, call depth 64,
+    /// 16,384 items per collection and 262,144 bytes per string.
+    pub const DEFAULT: EvalLimits = EvalLimits {
+        max_render_ops: 100_000,
+        max_callback_ops: 250_000,
+        max_call_depth: 64,
+        max_collection_len: 16_384,
+        max_string_bytes: 262_144,
+    };
+}
+
+impl Default for EvalLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Which budget a run draws its operations from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuelKind {
+    /// A render pass ([`EvalLimits::max_render_ops`]).
+    Render,
+    /// A callback run ([`EvalLimits::max_callback_ops`]).
+    Callback,
+}
+
+/// A limit that stopped an interpreted run. Each carries the source position where it tripped;
+/// [`HotEvalError::to_diagnostic`] turns it into the [`HotDiagnostic`] the registry records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HotEvalError {
+    /// The run used up its operation budget.
+    FuelExhausted {
+        /// Where the last operation was.
+        span: Span,
+        /// Which budget ran out.
+        kind: FuelKind,
+        /// The budget's size.
+        budget: u32,
+    },
+    /// Calls nested deeper than [`EvalLimits::max_call_depth`] (or deeper than the
+    /// interpreter's own stack allows, whichever comes first).
+    CallDepthExceeded {
+        /// The call that went too deep.
+        span: Span,
+        /// The depth allowed.
+        max: u16,
+    },
+    /// A list would have held more than [`EvalLimits::max_collection_len`] items.
+    CollectionLimitExceeded {
+        /// The expression that would build it.
+        span: Span,
+        /// How many items it asked for (saturated at `u128::MAX`).
+        requested: u128,
+        /// The limit.
+        max: usize,
+    },
+    /// A string would have been longer than [`EvalLimits::max_string_bytes`].
+    StringLimitExceeded {
+        /// The expression that would build it.
+        span: Span,
+        /// How many bytes it asked for (saturated at `u128::MAX`).
+        requested: u128,
+        /// The limit.
+        max: usize,
+    },
+}
+
+impl HotEvalError {
+    /// Where the limit tripped.
+    pub fn span(&self) -> Span {
+        match self {
+            HotEvalError::FuelExhausted { span, .. }
+            | HotEvalError::CallDepthExceeded { span, .. }
+            | HotEvalError::CollectionLimitExceeded { span, .. }
+            | HotEvalError::StringLimitExceeded { span, .. } => *span,
+        }
+    }
+
+    /// The `EvalLimits` field that controls this limit.
+    pub fn limit_name(&self) -> &'static str {
+        match self {
+            HotEvalError::FuelExhausted {
+                kind: FuelKind::Render,
+                ..
+            } => "max_render_ops",
+            HotEvalError::FuelExhausted {
+                kind: FuelKind::Callback,
+                ..
+            } => "max_callback_ops",
+            HotEvalError::CallDepthExceeded { .. } => "max_call_depth",
+            HotEvalError::CollectionLimitExceeded { .. } => "max_collection_len",
+            HotEvalError::StringLimitExceeded { .. } => "max_string_bytes",
+        }
+    }
+
+    /// The diagnostic for this error in `file`, at its span.
+    pub fn to_diagnostic(&self, file: &std::path::Path) -> HotDiagnostic {
+        let span = self.span();
+        HotDiagnostic {
+            file: file.to_path_buf(),
+            line: span.line,
+            col: span.col,
+            message: self.to_string(),
+            hint: Some(format!(
+                "change `EvalLimits::{}` with `HotRegistry::set_limits` or `WatchConfig::limits` \
+                 if this is not a mistake",
+                self.limit_name()
+            )),
+        }
+    }
+}
+
+impl fmt::Display for HotEvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HotEvalError::FuelExhausted {
+                kind: FuelKind::Render,
+                budget,
+                ..
+            } => write!(
+                f,
+                "limit exceeded: render fuel ({budget} operations) exhausted; an endless loop?"
+            ),
+            HotEvalError::FuelExhausted {
+                kind: FuelKind::Callback,
+                budget,
+                ..
+            } => write!(
+                f,
+                "limit exceeded: callback fuel ({budget} operations) exhausted; an endless loop?"
+            ),
+            HotEvalError::CallDepthExceeded { max, .. } => write!(
+                f,
+                "limit exceeded: call depth (more than {max} nested calls); runaway recursion?"
+            ),
+            HotEvalError::CollectionLimitExceeded { requested, max, .. } => write!(
+                f,
+                "limit exceeded: collection length ({requested} items requested, at most {max})"
+            ),
+            HotEvalError::StringLimitExceeded { requested, max, .. } => write!(
+                f,
+                "limit exceeded: string length ({requested} bytes requested, at most {max})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for HotEvalError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_the_documented_values() {
+        let d = EvalLimits::default();
+        assert_eq!(d.max_render_ops, 100_000);
+        assert_eq!(d.max_callback_ops, 250_000);
+        assert_eq!(d.max_call_depth, 64);
+        assert_eq!(d.max_collection_len, 16_384);
+        assert_eq!(d.max_string_bytes, 262_144);
+    }
+
+    #[test]
+    fn errors_render_with_location_and_limit() {
+        let e = HotEvalError::CollectionLimitExceeded {
+            span: Span { line: 7, col: 3 },
+            requested: 1_000_000_000,
+            max: 16_384,
+        };
+        let d = e.to_diagnostic(std::path::Path::new("/src/view.rs"));
+        assert_eq!(d.short_location(), "view.rs:7:3");
+        assert!(d.message.contains("1000000000 items requested"), "{d:?}");
+        assert!(d.hint.unwrap().contains("max_collection_len"));
+    }
+}

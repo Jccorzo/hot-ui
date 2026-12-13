@@ -1,0 +1,520 @@
+//! One watched source file as the interpreter sees it: a [`FileScope`] snapshot built in one
+//! pass when the file is reloaded and swapped into the registry as a whole, so a run never mixes
+//! items of two versions of a file.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::ir::{BinOp, ExprIr, ExprKind, HotFnIr, LitIr, Span, UnOp};
+
+/// Why an item of a file cannot be interpreted, and where. Recorded when the file is reloaded;
+/// reported only when a run actually uses the item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotLowerable {
+    /// What the interpreter does not support (`` `unsafe` is not supported ``).
+    pub reason: String,
+    /// Where the unsupported code is.
+    pub span: Span,
+}
+
+/// A function of a file scope: lowered, or recorded as not interpretable.
+#[derive(Clone, Debug)]
+pub enum ScopeFn {
+    /// Lowered and ready to run.
+    Ready(Arc<HotFnIr>),
+    /// Uses syntax the interpreter does not support.
+    NotLowerable(NotLowerable),
+}
+
+/// A `const` item of a file scope.
+#[derive(Clone, Debug)]
+pub enum ScopeConst {
+    /// Its value: a literal when the initializer folds (literals and arithmetic over other
+    /// consts), otherwise the initializer itself, evaluated where the const is used.
+    Ready(ExprIr),
+    /// Unsupported syntax, a cycle between consts, or an overflow in its arithmetic.
+    NotLowerable(NotLowerable),
+}
+
+/// Everything the interpreter knows about one source file at one reload.
+///
+/// - entry functions: the `#[hot_ui]` functions that lowered;
+/// - helper functions: the other free functions, lowered best-effort;
+/// - associated functions without `self` from inherent `impl` blocks, keyed by
+///   `(type, name)` and lowered best-effort (`Self` already resolved to the type);
+/// - `const` items at the top level (`NAME`) and in inherent `impl` blocks (`Type::NAME`).
+///
+/// A helper, associated function or const that uses syntax the interpreter does not support is
+/// kept as [`NotLowerable`]: the reload succeeds, and only a run that uses it reports it.
+#[derive(Debug)]
+pub struct FileScope {
+    path: PathBuf,
+    generation: u64,
+    entry_fns: HashMap<String, Arc<HotFnIr>>,
+    helper_fns: HashMap<String, ScopeFn>,
+    assoc_fns: HashMap<(String, String), ScopeFn>,
+    consts: HashMap<String, ScopeConst>,
+}
+
+impl FileScope {
+    /// An empty scope for `path` (a file nothing was loaded from).
+    pub fn empty(path: &Path) -> FileScope {
+        FileScope {
+            path: path.to_path_buf(),
+            generation: 0,
+            entry_fns: HashMap::new(),
+            helper_fns: HashMap::new(),
+            assoc_fns: HashMap::new(),
+            consts: HashMap::new(),
+        }
+    }
+
+    /// The source file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The registry generation this scope was installed at.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    /// The `#[hot_ui]` function `name`, if it lowered.
+    pub fn entry_fn(&self, name: &str) -> Option<&Arc<HotFnIr>> {
+        self.entry_fns.get(name)
+    }
+
+    /// Names of the `#[hot_ui]` functions that lowered.
+    pub fn entry_names(&self) -> impl Iterator<Item = &str> {
+        self.entry_fns.keys().map(String::as_str)
+    }
+
+    /// How many `#[hot_ui]` functions lowered.
+    pub fn entry_count(&self) -> usize {
+        self.entry_fns.len()
+    }
+
+    /// The unannotated free function `name`.
+    pub fn helper_fn(&self, name: &str) -> Option<&ScopeFn> {
+        self.helper_fns.get(name)
+    }
+
+    /// The associated function `ty::name` of an inherent `impl` block.
+    pub fn assoc_fn(&self, ty: &str, name: &str) -> Option<&ScopeFn> {
+        self.assoc_fns.get(&(ty.to_string(), name.to_string()))
+    }
+
+    /// The const `key`: `NAME` at the top level, `Type::NAME` in an `impl` block.
+    pub fn const_item(&self, key: &str) -> Option<&ScopeConst> {
+        self.consts.get(key)
+    }
+
+    /// The function a call path names in this file: `name` / `self::name` (an entry function,
+    /// then a helper) or `Type::name` (an associated function). `Err` when it is not lowerable.
+    pub fn resolve_fn(&self, segs: &[String]) -> Option<Result<&Arc<HotFnIr>, &NotLowerable>> {
+        let local = match segs {
+            [name] => Some(name),
+            [first, name] if first == "self" => Some(name),
+            _ => None,
+        };
+        let found = match (local, segs) {
+            (Some(name), _) => {
+                if let Some(ir) = self.entry_fns.get(name) {
+                    return Some(Ok(ir));
+                }
+                self.helper_fns.get(name)
+            }
+            (None, [.., ty, name]) => self.assoc_fns.get(&(ty.clone(), name.clone())),
+            (None, _) => None,
+        }?;
+        Some(match found {
+            ScopeFn::Ready(ir) => Ok(ir),
+            ScopeFn::NotLowerable(n) => Err(n),
+        })
+    }
+
+    /// The const a path names in this file (`NAME`, `self::NAME`, `Type::NAME`), with its key.
+    pub fn resolve_const(&self, segs: &[String]) -> Option<(String, &ScopeConst)> {
+        let key = const_key(segs)?;
+        let item = self.consts.get(&key)?;
+        Some((key, item))
+    }
+}
+
+fn const_key(segs: &[String]) -> Option<String> {
+    match segs {
+        [name] => Some(name.clone()),
+        [first, name] if first == "self" => Some(name.clone()),
+        [.., ty, name] => Some(format!("{ty}::{name}")),
+        [] => None,
+    }
+}
+
+/// Collects the items of one file in source order, then builds the [`FileScope`].
+#[derive(Default)]
+pub(crate) struct ScopeBuilder {
+    pub(crate) entries: Vec<HotFnIr>,
+    pub(crate) failed_entries: Vec<(String, NotLowerable)>,
+    pub(crate) helpers: Vec<(String, ScopeFn)>,
+    pub(crate) assoc: Vec<((String, String), ScopeFn)>,
+    /// `(key, initializer or why it did not lower, where the const is declared)`.
+    pub(crate) consts: Vec<(String, Result<ExprIr, NotLowerable>, Span)>,
+}
+
+impl ScopeBuilder {
+    pub(crate) fn build(self, path: &Path) -> FileScope {
+        let mut scope = FileScope::empty(path);
+        // A `#[hot_ui]` function that did not lower still names a function of this file: a call
+        // to it is reported with its reason rather than resolved elsewhere.
+        for (name, why) in self.failed_entries {
+            scope.helper_fns.insert(name, ScopeFn::NotLowerable(why));
+        }
+        for (name, f) in self.helpers {
+            scope.helper_fns.insert(name, f);
+        }
+        for ir in self.entries {
+            scope.helper_fns.remove(&ir.name);
+            scope.entry_fns.insert(ir.name.clone(), Arc::new(ir));
+        }
+        for (key, f) in self.assoc {
+            scope.assoc_fns.insert(key, f);
+        }
+        scope.consts = fold_consts(self.consts);
+        scope
+    }
+}
+
+/// Folds const initializers to literals where they are literals or arithmetic over other consts,
+/// and marks every const on a reference cycle as not lowerable.
+fn fold_consts(
+    raw: Vec<(String, Result<ExprIr, NotLowerable>, Span)>,
+) -> HashMap<String, ScopeConst> {
+    let mut exprs: HashMap<String, (Result<ExprIr, NotLowerable>, Span)> = HashMap::new();
+    for (key, init, span) in raw {
+        exprs.insert(key, (init, span));
+    }
+    let keys: HashSet<String> = exprs.keys().cloned().collect();
+    let deps: HashMap<String, Vec<String>> = exprs
+        .iter()
+        .map(|(k, (init, _))| {
+            let refs = match init {
+                Ok(e) => const_refs(e, &keys),
+                Err(_) => Vec::new(),
+            };
+            (k.clone(), refs)
+        })
+        .collect();
+
+    let mut out = HashMap::new();
+    let mut folded: HashMap<String, Result<Option<LitIr>, String>> = HashMap::new();
+    let mut names: Vec<&String> = exprs.keys().collect();
+    names.sort();
+    for key in names {
+        let (init, decl_span) = &exprs[key];
+        let item = match init {
+            Err(why) => ScopeConst::NotLowerable(why.clone()),
+            Ok(expr) => {
+                if let Some(cycle) = find_cycle(key, &deps) {
+                    ScopeConst::NotLowerable(NotLowerable {
+                        reason: format!("it depends on itself ({})", cycle.join(" -> ")),
+                        span: *decl_span,
+                    })
+                } else {
+                    match fold_key(key, &exprs, &deps, &mut folded) {
+                        Ok(Some(lit)) => ScopeConst::Ready(ExprIr {
+                            kind: ExprKind::Lit(lit),
+                            span: expr.span,
+                        }),
+                        Ok(None) => ScopeConst::Ready(expr.clone()),
+                        Err(reason) => ScopeConst::NotLowerable(NotLowerable {
+                            reason,
+                            span: expr.span,
+                        }),
+                    }
+                }
+            }
+        };
+        out.insert(key.clone(), item);
+    }
+    out
+}
+
+/// The const keys `expr` reads.
+fn const_refs(expr: &ExprIr, keys: &HashSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    crate::ir::visit_expr(expr, &mut |e| match &e.kind {
+        ExprKind::Path(segs) => {
+            if let Some(k) = const_key(segs) {
+                if keys.contains(&k) && !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        ExprKind::Format { fmt, .. } => {
+            for piece in &fmt.pieces {
+                if let crate::ir::FmtPiece::Arg(crate::ir::FmtArg {
+                    arg: crate::ir::FmtRef::Name(n),
+                    ..
+                }) = piece
+                {
+                    if keys.contains(n) && !out.contains(n) {
+                        out.push(n.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+/// The shortest path from `start` back to itself, if there is one (`["A", "B", "A"]`).
+fn find_cycle(start: &str, deps: &HashMap<String, Vec<String>>) -> Option<Vec<String>> {
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(start);
+    while let Some(cur) = queue.pop_front() {
+        for next in deps.get(cur).into_iter().flatten() {
+            if next == start {
+                let mut path = vec![start.to_string()];
+                let mut at = cur;
+                let mut rev = Vec::new();
+                while at != start {
+                    rev.push(at.to_string());
+                    at = parent[at];
+                }
+                rev.reverse();
+                path.extend(rev);
+                path.push(start.to_string());
+                return Some(path);
+            }
+            if next != start && !parent.contains_key(next.as_str()) {
+                parent.insert(next, cur);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+type Folded = HashMap<String, Result<Option<LitIr>, String>>;
+
+/// Folds the const `key` (whose dependencies are acyclic) to a literal, or `None` when its
+/// initializer is not a literal expression.
+fn fold_key(
+    key: &str,
+    exprs: &HashMap<String, (Result<ExprIr, NotLowerable>, Span)>,
+    deps: &HashMap<String, Vec<String>>,
+    folded: &mut Folded,
+) -> Result<Option<LitIr>, String> {
+    if let Some(done) = folded.get(key) {
+        return done.clone();
+    }
+    let res = match exprs.get(key) {
+        Some((Ok(expr), _)) => {
+            if deps
+                .get(key)
+                .is_some_and(|d| d.iter().any(|k| find_cycle(k, deps).is_some()))
+            {
+                // Reads a const on a cycle: left to evaluate where used (which reports it).
+                Ok(None)
+            } else {
+                fold_expr(expr, &mut |k| fold_key(k, exprs, deps, folded))
+            }
+        }
+        Some((Err(_), _)) | None => Ok(None),
+    };
+    folded.insert(key.to_string(), res.clone());
+    res
+}
+
+fn fold_expr(
+    e: &ExprIr,
+    lookup: &mut dyn FnMut(&str) -> Result<Option<LitIr>, String>,
+) -> Result<Option<LitIr>, String> {
+    Ok(match &e.kind {
+        ExprKind::Lit(l) => Some(l.clone()),
+        ExprKind::Path(segs) => match const_key(segs) {
+            Some(k) => lookup(&k)?,
+            None => None,
+        },
+        ExprKind::Unary { op, expr } => match (op, fold_expr(expr, lookup)?) {
+            (UnOp::Neg, Some(LitIr::Int(i))) => Some(LitIr::Int(
+                i.checked_neg()
+                    .ok_or_else(|| "overflow in const arithmetic".to_string())?,
+            )),
+            (UnOp::Neg, Some(LitIr::Float(f))) => Some(LitIr::Float(-f)),
+            (UnOp::Not, Some(LitIr::Bool(b))) => Some(LitIr::Bool(!b)),
+            (UnOp::Not, Some(LitIr::Int(i))) => Some(LitIr::Int(!i)),
+            _ => None,
+        },
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (Some(l), Some(r)) = (fold_expr(lhs, lookup)?, fold_expr(rhs, lookup)?) else {
+                return Ok(None);
+            };
+            fold_binop(*op, &l, &r)?
+        }
+        ExprKind::Cast { expr, ty } => match fold_expr(expr, lookup)? {
+            Some(v) => fold_cast(v, ty),
+            None => None,
+        },
+        _ => None,
+    })
+}
+
+fn fold_cast(v: LitIr, ty: &str) -> Option<LitIr> {
+    match ty {
+        "f32" | "f64" => match v {
+            LitIr::Int(i) => Some(LitIr::Float(i as f64)),
+            LitIr::Float(f) => Some(LitIr::Float(f)),
+            _ => None,
+        },
+        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
+            match v {
+                LitIr::Int(i) => Some(LitIr::Int(i)),
+                LitIr::Float(f) => Some(LitIr::Int(f as i64)),
+                LitIr::Bool(b) => Some(LitIr::Int(i64::from(b))),
+                LitIr::Char(c) => Some(LitIr::Int(i64::from(u32::from(c)))),
+                LitIr::Str(_) => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fold_binop(op: BinOp, l: &LitIr, r: &LitIr) -> Result<Option<LitIr>, String> {
+    let overflow = || "overflow in const arithmetic".to_string();
+    Ok(Some(match (l, r) {
+        (LitIr::Int(a), LitIr::Int(b)) => {
+            let (a, b) = (*a, *b);
+            match op {
+                BinOp::Add => LitIr::Int(a.checked_add(b).ok_or_else(overflow)?),
+                BinOp::Sub => LitIr::Int(a.checked_sub(b).ok_or_else(overflow)?),
+                BinOp::Mul => LitIr::Int(a.checked_mul(b).ok_or_else(overflow)?),
+                BinOp::Div | BinOp::Rem if b == 0 => {
+                    return Err("division by zero in const arithmetic".into())
+                }
+                BinOp::Div => LitIr::Int(a.checked_div(b).ok_or_else(overflow)?),
+                BinOp::Rem => LitIr::Int(a.checked_rem(b).ok_or_else(overflow)?),
+                BinOp::BitAnd => LitIr::Int(a & b),
+                BinOp::BitOr => LitIr::Int(a | b),
+                BinOp::BitXor => LitIr::Int(a ^ b),
+                BinOp::Shl | BinOp::Shr => {
+                    let s = u32::try_from(b).map_err(|_| overflow())?;
+                    LitIr::Int(if op == BinOp::Shl {
+                        a.checked_shl(s).ok_or_else(overflow)?
+                    } else {
+                        a.checked_shr(s).ok_or_else(overflow)?
+                    })
+                }
+                BinOp::Eq => LitIr::Bool(a == b),
+                BinOp::Ne => LitIr::Bool(a != b),
+                BinOp::Lt => LitIr::Bool(a < b),
+                BinOp::Le => LitIr::Bool(a <= b),
+                BinOp::Gt => LitIr::Bool(a > b),
+                BinOp::Ge => LitIr::Bool(a >= b),
+                BinOp::And | BinOp::Or => return Ok(None),
+            }
+        }
+        (LitIr::Bool(a), LitIr::Bool(b)) => LitIr::Bool(match op {
+            BinOp::And | BinOp::BitAnd => *a && *b,
+            BinOp::Or | BinOp::BitOr => *a || *b,
+            BinOp::BitXor | BinOp::Ne => a != b,
+            BinOp::Eq => a == b,
+            _ => return Ok(None),
+        }),
+        (LitIr::Float(_) | LitIr::Int(_), LitIr::Float(_) | LitIr::Int(_)) => {
+            let as_f = |v: &LitIr| match v {
+                LitIr::Int(i) => *i as f64,
+                LitIr::Float(f) => *f,
+                _ => 0.0,
+            };
+            let (a, b) = (as_f(l), as_f(r));
+            match op {
+                BinOp::Add => LitIr::Float(a + b),
+                BinOp::Sub => LitIr::Float(a - b),
+                BinOp::Mul => LitIr::Float(a * b),
+                BinOp::Div => LitIr::Float(a / b),
+                BinOp::Rem => LitIr::Float(a % b),
+                BinOp::Eq => LitIr::Bool(a == b),
+                BinOp::Ne => LitIr::Bool(a != b),
+                BinOp::Lt => LitIr::Bool(a < b),
+                BinOp::Le => LitIr::Bool(a <= b),
+                BinOp::Gt => LitIr::Bool(a > b),
+                BinOp::Ge => LitIr::Bool(a >= b),
+                _ => return Ok(None),
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lit(v: i64) -> Result<ExprIr, NotLowerable> {
+        Ok(ExprIr {
+            kind: ExprKind::Lit(LitIr::Int(v)),
+            span: Span::default(),
+        })
+    }
+
+    fn path(name: &str) -> ExprIr {
+        ExprIr {
+            kind: ExprKind::Path(vec![name.to_string()]),
+            span: Span::default(),
+        }
+    }
+
+    fn add(l: ExprIr, r: i64) -> Result<ExprIr, NotLowerable> {
+        Ok(ExprIr {
+            kind: ExprKind::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(l),
+                rhs: Box::new(lit(r).unwrap()),
+            },
+            span: Span::default(),
+        })
+    }
+
+    #[test]
+    fn folds_chains_and_reports_cycles() {
+        let consts = fold_consts(vec![
+            ("A".into(), add(path("B"), 1), Span::default()),
+            ("B".into(), lit(2), Span::default()),
+            ("C".into(), add(path("D"), 1), Span::default()),
+            ("D".into(), add(path("C"), 1), Span::default()),
+            ("E".into(), add(path("C"), 1), Span::default()),
+        ]);
+        match &consts["A"] {
+            ScopeConst::Ready(ExprIr {
+                kind: ExprKind::Lit(LitIr::Int(3)),
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        match &consts["C"] {
+            ScopeConst::NotLowerable(n) => assert!(n.reason.contains("C -> D -> C"), "{n:?}"),
+            other => panic!("{other:?}"),
+        }
+        // E reads a const on a cycle without being on it: kept, reported where it is used.
+        assert!(matches!(&consts["E"], ScopeConst::Ready(_)));
+    }
+
+    #[test]
+    fn overflow_is_not_lowerable() {
+        let consts = fold_consts(vec![
+            ("M".into(), add(path("N"), 1), Span::default()),
+            ("N".into(), lit(i64::MAX), Span::default()),
+        ]);
+        assert!(
+            matches!(&consts["M"], ScopeConst::NotLowerable(n) if n.reason.contains("overflow"))
+        );
+    }
+}

@@ -8,6 +8,7 @@ use syn::spanned::Spanned;
 
 use crate::ir::*;
 use crate::registry::HotDiagnostic;
+use crate::scope::{FileScope, NotLowerable, ScopeBuilder, ScopeFn};
 
 /// Every `#[hot_ui]` function in `source` (free functions, also inside inline modules).
 ///
@@ -25,6 +26,44 @@ pub fn lower_file(
 /// Lowers every `#[hot_ui]` function, best-effort same-file pure helper `fn`, and module-level
 /// `const` item from `source`.
 pub fn lower_file_bundle(path: &Path, source: &str) -> Result<LoweredFile, HotDiagnostic> {
+    let (builder, errors) = collect_file(path, source)?;
+    let mut bundle = LoweredFile {
+        errors,
+        ..LoweredFile::default()
+    };
+    for (name, f) in &builder.helpers {
+        if let ScopeFn::Ready(ir) = f {
+            if !builder.entries.iter().any(|e| &e.name == name) {
+                bundle.helpers.push((**ir).clone());
+            }
+        }
+    }
+    for (key, init, _) in &builder.consts {
+        if let (false, Ok(expr)) = (key.contains("::"), init) {
+            bundle.consts.items.insert(key.clone(), expr.clone());
+        }
+    }
+    bundle.fns = builder.entries;
+    Ok(bundle)
+}
+
+/// Builds the [`FileScope`] of `source` in one pass: its `#[hot_ui]` functions (each lowers or
+/// produces a diagnostic, returned in the second list), and best-effort its other free
+/// functions, the associated functions without `self` of its inherent `impl` blocks and its
+/// `const` items (an item that does not lower is recorded as not lowerable, never an error
+/// here). A syntax error fails the whole file.
+pub fn lower_file_scope(
+    path: &Path,
+    source: &str,
+) -> Result<(FileScope, Vec<HotDiagnostic>), HotDiagnostic> {
+    let (builder, errors) = collect_file(path, source)?;
+    Ok((builder.build(path), errors))
+}
+
+fn collect_file(
+    path: &Path,
+    source: &str,
+) -> Result<(ScopeBuilder, Vec<HotDiagnostic>), HotDiagnostic> {
     let file = syn::parse_file(source).map_err(|e| {
         let start = e.span().start();
         HotDiagnostic {
@@ -35,10 +74,17 @@ pub fn lower_file_bundle(path: &Path, source: &str) -> Result<LoweredFile, HotDi
             hint: None,
         }
     })?;
-    let mut bundle = LoweredFile::default();
+    let mut builder = ScopeBuilder::default();
+    let mut errors = Vec::new();
     let collect_helpers = items_have_hot_fn(&file.items);
-    collect_items(path, &file.items, collect_helpers, &mut bundle);
-    Ok(bundle)
+    collect_items(
+        path,
+        &file.items,
+        collect_helpers,
+        &mut builder,
+        &mut errors,
+    );
+    Ok((builder, errors))
 }
 
 fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
@@ -66,43 +112,128 @@ fn items_have_hot_fn(items: &[syn::Item]) -> bool {
     })
 }
 
+fn not_lowerable(d: HotDiagnostic) -> NotLowerable {
+    NotLowerable {
+        reason: d.message,
+        span: Span {
+            line: d.line,
+            col: d.col,
+        },
+    }
+}
+
 fn collect_items(
     path: &Path,
     items: &[syn::Item],
     collect_helpers: bool,
-    bundle: &mut LoweredFile,
+    out: &mut ScopeBuilder,
+    errors: &mut Vec<HotDiagnostic>,
 ) {
-    let lower = Lower { path };
+    let lower = Lower {
+        path,
+        self_ty: None,
+    };
     for item in items {
         match item {
-            syn::Item::Fn(f) if has_hot_attr(&f.attrs) => match lower_fn(path, f) {
-                Ok(ir) => bundle.fns.push(ir),
-                Err(e) => bundle.errors.push(e),
-            },
-            syn::Item::Fn(f)
-                if collect_helpers
-                    && !has_cfg_test_attr(&f.attrs)
-                    && f.sig.asyncness.is_none()
-                    && f.sig.unsafety.is_none() =>
-            {
-                // Best-effort lower same-file private/pure helper functions; ignore failures
-                // cleanly since non-hot functions may use host-only Rust constructs.
-                if let Ok(ir) = lower_fn(path, f) {
-                    bundle.helpers.push(ir);
+            syn::Item::Fn(f) if has_hot_attr(&f.attrs) => {
+                match lower_fn(path, None, &f.sig, &f.block) {
+                    Ok(ir) => out.entries.push(ir),
+                    Err(e) => {
+                        out.failed_entries
+                            .push((f.sig.ident.to_string(), not_lowerable(e.clone())));
+                        errors.push(e);
+                    }
                 }
             }
+            syn::Item::Fn(f) if collect_helpers && !has_cfg_test_attr(&f.attrs) => {
+                // Best-effort: an unannotated function may use code the interpreter does not
+                // support; that is recorded and only reported if a view calls it.
+                out.helpers.push((
+                    f.sig.ident.to_string(),
+                    lower_helper(path, None, &f.sig, &f.block),
+                ));
+            }
             syn::Item::Const(c) if collect_helpers && !has_cfg_test_attr(&c.attrs) => {
-                if let Ok(expr) = lower.expr(&c.expr) {
-                    bundle.consts.items.insert(c.ident.to_string(), expr);
-                }
+                out.consts.push((
+                    c.ident.to_string(),
+                    lower.expr(&c.expr).map_err(not_lowerable),
+                    span_of(c.ident.span()),
+                ));
+            }
+            syn::Item::Impl(imp)
+                if collect_helpers && imp.trait_.is_none() && !has_cfg_test_attr(&imp.attrs) =>
+            {
+                collect_impl(path, imp, out);
             }
             syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_items(path, inner, collect_helpers, bundle);
+                    collect_items(path, inner, collect_helpers, out, errors);
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// The associated functions and consts of an inherent `impl` block, with `Self` read as the
+/// block's type.
+fn collect_impl(path: &Path, imp: &syn::ItemImpl, out: &mut ScopeBuilder) {
+    let (ty, _) = type_shape(&imp.self_ty);
+    if ty.is_empty() {
+        return;
+    }
+    let lower = Lower {
+        path,
+        self_ty: Some(&ty),
+    };
+    for item in &imp.items {
+        match item {
+            syn::ImplItem::Fn(f) if !has_cfg_test_attr(&f.attrs) => {
+                let lowered = match f.sig.receiver() {
+                    Some(r) => ScopeFn::NotLowerable(NotLowerable {
+                        reason: "it takes `self`; a hot view can call associated functions \
+                                 without `self` (`Type::name(..)`)"
+                            .into(),
+                        span: span_of(r.span()),
+                    }),
+                    None => lower_helper(path, Some(&ty), &f.sig, &f.block),
+                };
+                out.assoc
+                    .push(((ty.clone(), f.sig.ident.to_string()), lowered));
+            }
+            syn::ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                out.consts.push((
+                    format!("{ty}::{}", c.ident),
+                    lower.expr(&c.expr).map_err(not_lowerable),
+                    span_of(c.ident.span()),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lower_helper(
+    path: &Path,
+    self_ty: Option<&str>,
+    sig: &syn::Signature,
+    block: &syn::Block,
+) -> ScopeFn {
+    let unsupported = |span: PmSpan, reason: &str| {
+        ScopeFn::NotLowerable(NotLowerable {
+            reason: reason.to_string(),
+            span: span_of(span),
+        })
+    };
+    if let Some(a) = &sig.asyncness {
+        return unsupported(a.span(), "`async fn` is not supported in a hot view");
+    }
+    if let Some(u) = &sig.unsafety {
+        return unsupported(u.span(), "`unsafe fn` is not supported in a hot view");
+    }
+    match lower_fn(path, self_ty, sig, block) {
+        Ok(ir) => ScopeFn::Ready(std::sync::Arc::new(ir)),
+        Err(e) => ScopeFn::NotLowerable(not_lowerable(e)),
     }
 }
 
@@ -118,6 +249,8 @@ pub fn has_hot_attr(attrs: &[syn::Attribute]) -> bool {
 
 struct Lower<'a> {
     path: &'a Path,
+    /// The type of the `impl` block being lowered: a leading `Self` in a path names it.
+    self_ty: Option<&'a str>,
 }
 
 type LResult<T> = Result<T, HotDiagnostic>;
@@ -131,6 +264,17 @@ fn span_of(s: PmSpan) -> Span {
 }
 
 impl Lower<'_> {
+    /// The segments of `p`, with a leading `Self` replaced by the `impl` block's type.
+    fn path_segs(&self, p: &syn::Path) -> Vec<String> {
+        let mut segs = path_segments(p);
+        if let (Some(ty), Some(first)) = (self.self_ty, segs.first_mut()) {
+            if first == "Self" {
+                *first = ty.to_string();
+            }
+        }
+        segs
+    }
+
     fn err<T>(&self, s: PmSpan, message: impl Into<String>) -> LResult<T> {
         let sp = span_of(s);
         Err(HotDiagnostic {
@@ -153,7 +297,7 @@ impl Lower<'_> {
                         "qualified paths (`<T as Trait>::x`) are not supported",
                     );
                 }
-                ExprKind::Path(path_segments(&p.path))
+                ExprKind::Path(self.path_segs(&p.path))
             }
             syn::Expr::Call(c) => ExprKind::Call {
                 func: Box::new(self.expr(&c.func)?),
@@ -276,7 +420,7 @@ impl Lower<'_> {
                     return self.err(e.span(), "qualified struct paths are not supported");
                 }
                 ExprKind::Struct {
-                    path: path_segments(&s.path),
+                    path: self.path_segs(&s.path),
                     fields: s
                         .fields
                         .iter()
@@ -640,7 +784,7 @@ impl Lower<'_> {
                     .collect::<LResult<_>>()?,
             ),
             syn::Pat::TupleStruct(t) => PatIr::TupleStruct {
-                path: path_segments(&t.path),
+                path: self.path_segs(&t.path),
                 elems: t
                     .elems
                     .iter()
@@ -648,7 +792,7 @@ impl Lower<'_> {
                     .collect::<LResult<_>>()?,
             },
             syn::Pat::Struct(s) => PatIr::Struct {
-                path: path_segments(&s.path),
+                path: self.path_segs(&s.path),
                 fields: s
                     .fields
                     .iter()
@@ -661,7 +805,7 @@ impl Lower<'_> {
                     })
                     .collect::<LResult<_>>()?,
             },
-            syn::Pat::Path(pp) => PatIr::Path(path_segments(&pp.path)),
+            syn::Pat::Path(pp) => PatIr::Path(self.path_segs(&pp.path)),
             syn::Pat::Or(o) => PatIr::Or(
                 o.cases
                     .iter()
@@ -742,10 +886,18 @@ fn quote_bracketed(tokens: &proc_macro2::TokenStream) -> proc_macro2::TokenStrea
     proc_macro2::TokenTree::Group(group).into()
 }
 
-fn lower_fn(path: &Path, f: &syn::ItemFn) -> LResult<HotFnIr> {
-    let l = Lower { path };
+fn lower_fn(
+    path: &Path,
+    self_ty: Option<&str>,
+    sig: &syn::Signature,
+    block: &syn::Block,
+) -> LResult<HotFnIr> {
+    let l = Lower { path, self_ty };
     let mut params = Vec::new();
-    for input in &f.sig.inputs {
+    // Parameters written as patterns (`(w, h): (i64, i64)`, `&Card { title, .. }: &Card`) take
+    // a hidden name and are destructured by a `let` at the top of the body.
+    let mut destructure = Vec::new();
+    for (ix, input) in sig.inputs.iter().enumerate() {
         match input {
             syn::FnArg::Receiver(r) => {
                 return l.err(
@@ -755,24 +907,43 @@ fn lower_fn(path: &Path, f: &syn::ItemFn) -> LResult<HotFnIr> {
             }
             syn::FnArg::Typed(t) => {
                 let name = match &*t.pat {
-                    syn::Pat::Ident(i) => i.ident.to_string(),
+                    syn::Pat::Ident(i) if i.subpat.is_none() => i.ident.to_string(),
                     syn::Pat::Wild(_) => "_".to_string(),
-                    other => return l.err(other.span(), "parameters must be plain names"),
+                    other => {
+                        let hidden = format!("__hot_param_{ix}");
+                        let span = span_of(other.span());
+                        destructure.push(StmtIr::Let {
+                            pat: l.pat(other)?,
+                            init: Some(ExprIr {
+                                kind: ExprKind::Path(vec![hidden.clone()]),
+                                span,
+                            }),
+                            diverge: None,
+                        });
+                        hidden
+                    }
                 };
                 let (ty_name, is_ref_mut) = type_shape(&t.ty);
+                let kind = ParamKind::classify(&ty_name, is_ref_mut);
                 params.push(ParamIr {
                     name,
-                    kind: ParamKind::classify(&ty_name, is_ref_mut),
+                    kind,
+                    by_mut_ref: is_ref_mut && kind == ParamKind::Value,
                 });
             }
         }
     }
+    let mut body = l.block(block)?;
+    if !destructure.is_empty() {
+        destructure.append(&mut body.stmts);
+        body.stmts = destructure;
+    }
     Ok(HotFnIr {
-        name: f.sig.ident.to_string(),
+        name: sig.ident.to_string(),
         params,
-        body: l.block(&f.block)?,
+        body,
         file: path.to_path_buf(),
-        span: span_of(f.sig.ident.span()),
+        span: span_of(sig.ident.span()),
     })
 }
 
