@@ -504,15 +504,142 @@ pub type HostField = Rc<dyn Fn(&OpaqueVal, &str) -> Option<HotVal>>;
 
 /// Functions, methods, constants and fields a consumer registers for its own types (theme
 /// getters, icon helpers, brand constants), so interpreted views can call them.
+///
+/// A path guest code writes reaches a registered function or constant only when the two agree
+/// on the qualifier that was written (see [`HostTable::register_fn`]): `TypeA::f` never reaches
+/// an item registered as `TypeB::f`.
 pub struct HostTable<B: UiBackend> {
-    fns: HashMap<String, HostFn<B>>,
-    fn_aliases: HashMap<String, HostFn<B>>,
+    fns: HostPaths<HostFn<B>>,
     methods: HashMap<String, HostMethod<B>>,
     method_names: Vec<&'static str>,
     fields: HashMap<TypeId, HostField>,
-    consts: HashMap<String, HotVal>,
-    const_aliases: HashMap<String, HotVal>,
+    consts: HostPaths<HotVal>,
     stamp: u64,
+}
+
+/// What the host table has for a path.
+pub(crate) enum HostLookup<T> {
+    Found(T),
+    /// Several registered paths agree with it, none exactly: these, sorted.
+    Ambiguous(Vec<String>),
+    /// Nothing agrees with it; the registered paths with the same last segment under another
+    /// qualifier (not those registered exact-only), sorted.
+    Missing(Vec<String>),
+}
+
+/// Host items of one kind by the path they were registered at.
+struct HostPaths<T> {
+    /// Each item, and whether it answers only its exact path.
+    items: HashMap<String, (T, bool)>,
+    /// The registered paths by their last segment, in the order they were first registered.
+    by_last: HashMap<String, Vec<String>>,
+}
+
+impl<T> Default for HostPaths<T> {
+    fn default() -> Self {
+        HostPaths {
+            items: HashMap::new(),
+            by_last: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> HostPaths<T> {
+    fn insert(&mut self, path: &str, value: T, exact_only: bool) {
+        if !self.items.contains_key(path) {
+            let last = path.rsplit("::").next().unwrap_or(path);
+            self.by_last
+                .entry(last.to_string())
+                .or_default()
+                .push(path.to_string());
+        }
+        self.items.insert(path.to_string(), (value, exact_only));
+    }
+
+    /// An item that may answer a path other than its own.
+    fn loose(&self, path: &str) -> Option<&T> {
+        match self.items.get(path) {
+            Some((v, false)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The item registered at exactly `path`, or (for three or more segments) one registered at
+    /// its last two.
+    fn exact(&self, path: &[String]) -> Option<T> {
+        if let [single] = path {
+            return self.items.get(single).map(|(v, _)| v.clone());
+        }
+        if let Some((v, _)) = self.items.get(&path.join("::")) {
+            return Some(v.clone());
+        }
+        if path.len() > 2 {
+            let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
+            return self.loose(&tail2).cloned();
+        }
+        None
+    }
+
+    /// The item `path` reaches (see [`HostTable::register_fn`]). A one-segment `path` also
+    /// finds the first item registered with that last segment when `alias`.
+    fn lookup(&self, path: &[String], alias: bool) -> HostLookup<T> {
+        let Some(last) = path.last() else {
+            return HostLookup::Missing(Vec::new());
+        };
+        let same_last = self.by_last.get(last).map(Vec::as_slice).unwrap_or(&[]);
+        if let [single] = path {
+            if let Some((v, _)) = self.items.get(single) {
+                return HostLookup::Found(v.clone());
+            }
+            if alias {
+                if let Some(v) = same_last.iter().find_map(|p| self.loose(p)) {
+                    return HostLookup::Found(v.clone());
+                }
+            }
+            return HostLookup::Missing(Vec::new());
+        }
+        let joined = path.join("::");
+        if let Some((v, _)) = self.items.get(&joined) {
+            return HostLookup::Found(v.clone());
+        }
+        // A longer registered path that ends with the written one (`Button::new` finds
+        // `kit::Button::new`).
+        let tail = format!("::{joined}");
+        let mut longer: Vec<(&String, &T)> = same_last
+            .iter()
+            .filter(|p| p.ends_with(&tail))
+            .filter_map(|p| Some((p, self.loose(p)?)))
+            .collect();
+        match longer.as_slice() {
+            [(_, v)] => return HostLookup::Found((*v).clone()),
+            [] => {}
+            _ => {
+                longer.sort_by(|a, b| a.0.cmp(b.0));
+                return HostLookup::Ambiguous(longer.into_iter().map(|(p, _)| p.clone()).collect());
+            }
+        }
+        // A shorter registered path the written one ends with, longest first
+        // (`app::theme::accent` finds `theme::accent`, `gpui::rgb` finds `rgb`).
+        for k in (1..path.len()).rev() {
+            if let Some(v) = self.loose(&path[path.len() - k..].join("::")) {
+                return HostLookup::Found(v.clone());
+            }
+        }
+        let mut near: Vec<String> = same_last
+            .iter()
+            .filter(|p| self.loose(p).is_some())
+            .cloned()
+            .collect();
+        near.sort();
+        HostLookup::Missing(near)
+    }
+
+    fn found(&self, path: &[String]) -> Option<T> {
+        match self.lookup(path, true) {
+            HostLookup::Found(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// A number no other host table state has had: see [`HostTable::stamp`].
@@ -524,13 +651,11 @@ fn next_stamp() -> u64 {
 impl<B: UiBackend> Default for HostTable<B> {
     fn default() -> Self {
         HostTable {
-            fns: HashMap::new(),
-            fn_aliases: HashMap::new(),
+            fns: HostPaths::default(),
             methods: HashMap::new(),
             method_names: Vec::new(),
             fields: HashMap::new(),
-            consts: HashMap::new(),
-            const_aliases: HashMap::new(),
+            consts: HostPaths::default(),
             stamp: next_stamp(),
         }
     }
@@ -542,25 +667,45 @@ impl<B: UiBackend> HostTable<B> {
         Self::default()
     }
 
-    /// Registers a function under its path (`theme::palette`). Names resolve in the engine first:
-    /// the function answers a call whose path nothing in the engine names, when that path is
-    /// its registered path (or ends with its last two segments), and otherwise by its last
-    /// segment: `palette()`, or a path ending in `palette` registered under `palette` alone.
+    /// Registers a function under its path (`theme::palette`, `Button::new`). Names resolve in
+    /// the engine first; the function answers a call whose path nothing in the engine names
+    /// (after `use` and type aliases are followed: `use kit::Button as B; B::new()` asks for
+    /// `kit::Button::new`) when the two paths agree on what was written:
+    ///
+    /// - the call's path is the registered path;
+    /// - the registered path ends with the call's path: `Button::new()` finds
+    ///   `kit::button::Button::new`, `theme::accent()` finds `app::theme::accent` (when several
+    ///   registered paths end with it, the call is a diagnostic that names them);
+    /// - the call's path ends with the registered path: `app::theme::accent()` finds
+    ///   `theme::accent`, and `gpui::rgb()` finds a function registered as `rgb` alone (a
+    ///   one-segment registration answers any qualifier);
+    /// - a one-segment call (`palette()`) finds the function registered under that name, or
+    ///   else the first one registered whose path ends with it (`theme::palette`).
+    ///
+    /// A qualified call under another qualifier is never answered: `Vault::default()` does
+    /// not reach `Camera::default`, and its diagnostic names the function the host does
+    /// have. To answer only one exact path, use [`HostTable::register_fn_exact`].
     pub fn register_fn(
         &mut self,
         path: &str,
         f: impl Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<RtVal<B>, String> + 'static,
     ) {
         self.stamp = next_stamp();
-        let f: HostFn<B> = Rc::new(f);
-        if let Some(last) = path.rsplit("::").next() {
-            if last != path {
-                self.fn_aliases
-                    .entry(last.to_string())
-                    .or_insert_with(|| f.clone());
-            }
-        }
-        self.fns.insert(path.to_string(), f);
+        self.fns.insert(path, Rc::new(f), false);
+    }
+
+    /// Registers a function that answers only a call whose path is exactly `path` (after `use`
+    /// and type aliases are followed, so `use caps::Http; Http::new()` reaches
+    /// `caps::Http::new`): never a shorter, longer or differently qualified spelling, nor a
+    /// one-segment alias, and it is not offered as a near miss in diagnostics. For an item that
+    /// must not be reachable any other way, such as the constructor of a capability type.
+    pub fn register_fn_exact(
+        &mut self,
+        path: &str,
+        f: impl Fn(Vec<RtVal<B>>, &mut Ctx<'_, B>) -> Result<RtVal<B>, String> + 'static,
+    ) {
+        self.stamp = next_stamp();
+        self.fns.insert(path, Rc::new(f), true);
     }
 
     /// Registers an async function under its path (`api::fetch_order`), as
@@ -577,50 +722,37 @@ impl<B: UiBackend> HostTable<B> {
         });
     }
 
-    /// Registers a constant value under its path (`brand::APP_NAME`); also found by its last
-    /// segment (`APP_NAME`) when no local variable or file constant shadows it.
+    /// Registers a constant value under its path (`brand::APP_NAME`). A path reaches it as a
+    /// path reaches a function (see [`HostTable::register_fn`]): `APP_NAME` (when no local
+    /// variable or file constant shadows it), `brand::APP_NAME`, `app::brand::APP_NAME`, but
+    /// not `other::APP_NAME`.
     pub fn register_const(&mut self, path: &str, value: HotVal) {
         self.stamp = next_stamp();
-        if let Some(last) = path.rsplit("::").next() {
-            if last != path {
-                self.const_aliases
-                    .entry(last.to_string())
-                    .or_insert_with(|| value.clone());
-            }
-        }
-        self.consts.insert(path.to_string(), value);
+        self.consts.insert(path, value, false);
     }
 
-    /// Looks up a registered constant by path (checking exact path, trailing `mod::CONST`, and
-    /// single-segment alias).
+    /// Registers a constant that answers only its exact path, as
+    /// [`HostTable::register_fn_exact`] does for functions.
+    pub fn register_const_exact(&mut self, path: &str, value: HotVal) {
+        self.stamp = next_stamp();
+        self.consts.insert(path, value, true);
+    }
+
+    /// The registered constant `path` reaches (see [`HostTable::register_const`]).
     pub fn const_value(&self, path: &[String]) -> Option<HotVal> {
-        if let [single] = path {
-            return self
-                .consts
-                .get(single)
-                .or_else(|| self.const_aliases.get(single))
-                .cloned();
-        }
-        let joined = path.join("::");
-        if let Some(v) = self.consts.get(&joined) {
-            return Some(v.clone());
-        }
-        if path.len() > 2 {
-            let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
-            if let Some(v) = self.consts.get(&tail2) {
-                return Some(v.clone());
-            }
-        }
-        None
+        self.consts.found(path)
     }
 
-    /// The constant registered at exactly `path` (or its trailing `mod::CONST`), without the
-    /// last-segment alias.
+    /// The constant registered at exactly `path` (or, for three or more segments, at its last
+    /// two), without any other alias.
     pub(crate) fn exact_const(&self, path: &[String]) -> Option<HotVal> {
-        if let [single] = path {
-            return self.consts.get(single).cloned();
-        }
-        self.const_value(path)
+        self.consts.exact(path)
+    }
+
+    /// What the table has for the const path `path`; a one-segment path uses its alias only
+    /// when `alias`.
+    pub(crate) fn lookup_const(&self, path: &[String], alias: bool) -> HostLookup<HotVal> {
+        self.consts.lookup(path, alias)
     }
 
     /// Registers the methods of values whose type (enum or opaque Rust type) is named
@@ -651,31 +783,22 @@ impl<B: UiBackend> HostTable<B> {
         );
     }
 
-    /// The function registered at the exact `path` (or trailing `mod::fn` for qualified paths).
+    /// The function registered at the exact `path` (or, for three or more segments, at its
+    /// last two: `app::theme::accent` finds `theme::accent`).
     pub fn exact_function(&self, path: &[String]) -> Option<HostFn<B>> {
-        if let [single] = path {
-            return self.fns.get(single).cloned();
-        }
-        let joined = path.join("::");
-        if let Some(f) = self.fns.get(&joined) {
-            return Some(f.clone());
-        }
-        if path.len() > 2 {
-            let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
-            if let Some(f) = self.fns.get(&tail2) {
-                return Some(f.clone());
-            }
-        }
-        None
+        self.fns.exact(path)
     }
 
-    /// The function registered at `path` (or via its last-segment alias).
+    /// The function `path` reaches (see [`HostTable::register_fn`]); `None` when none does, or
+    /// when several do.
     pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
-        self.exact_function(path).or_else(|| {
-            path.last()
-                .and_then(|l| self.fns.get(l).or_else(|| self.fn_aliases.get(l)))
-                .cloned()
-        })
+        self.fns.found(path)
+    }
+
+    /// What the table has for the call path `path`; a one-segment path uses its alias only
+    /// when `alias`.
+    pub(crate) fn lookup_fn(&self, path: &[String], alias: bool) -> HostLookup<HostFn<B>> {
+        self.fns.lookup(path, alias)
     }
 
     /// Looks up the registered method dispatcher for `recv`'s type, if any.
@@ -723,7 +846,7 @@ impl<B: UiBackend> HostTable<B> {
 
     /// The registered function paths.
     pub fn function_names(&self) -> Vec<String> {
-        self.fns.keys().cloned().collect()
+        self.fns.items.keys().cloned().collect()
     }
 
     /// Registers a custom widget plugin (`Widget::new(...)` and its builder methods).
@@ -734,8 +857,9 @@ impl<B: UiBackend> HostTable<B> {
         let ctor_path = format!("{type_name}::new");
         let p_ctor = plugin.clone();
         self.fns.insert(
-            ctor_path,
+            &ctor_path,
             Rc::new(move |args, ctx| p_ctor.construct(args, ctx)),
+            false,
         );
         let p_meth = plugin.clone();
         let methods = plugin.methods();

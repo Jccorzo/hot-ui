@@ -1,7 +1,8 @@
 //! Which item a name means when both the engine and the host table could answer it. Names
 //! resolve in the engine first, as Rust resolves them (a local, an item of the module, an
 //! import, the module tree); the host answers only a path nothing in the engine names: by the
-//! path it was registered at, then by the documented last-segment alias. Guest code is never
+//! path it was registered at, then at a registered path that agrees with its qualifier (see
+//! `host_qualifiers.rs`). Guest code is never
 //! redirected to a host function because of how a name is spelled.
 
 #![cfg(feature = "vm")]

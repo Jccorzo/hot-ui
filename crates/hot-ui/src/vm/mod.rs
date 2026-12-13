@@ -32,7 +32,7 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::args::{Args, NodeCall};
-use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
+use crate::backend::{Ctx, HostLookup, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::diag::{HotDiagnostic, Span};
@@ -1787,7 +1787,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             },
             link::ValueLink::Value(v) => ConstOut::Found(PathOut::Value(RtVal::Data(v))),
             link::ValueLink::Failed(why) => ConstOut::Failed(why),
-            link::ValueLink::Unknown(import) => ConstOut::Unknown(import),
+            link::ValueLink::Unknown(out) => ConstOut::Unknown(out),
         })
     }
 
@@ -1837,12 +1837,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 Err(m) => self.fail(span, m),
             };
         }
-        // As for calls: what the engine names first, then the host by registered path, then by
-        // last segment for a path nothing in the engine names.
-        let (import, failed) = match self.linked_const(module, segs, span)? {
+        // As for calls: what the engine names first, then the host, for a path nothing in the
+        // engine names, at a registered path that agrees with it (see `HostTable::register_fn`).
+        let (outside, failed) = match self.linked_const(module, segs, span)? {
             ConstOut::Found(out) => return Ok(out),
             ConstOut::Failed(why) => (None, Some(why)),
-            ConstOut::Unknown(import) => (import, None),
+            ConstOut::Unknown(out) => (Some(out), None),
         };
         if let Some(v) = self.backend.host().exact_const(segs) {
             return Ok(PathOut::Value(RtVal::Data(v)));
@@ -1850,10 +1850,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
         }
-        if import.is_none() {
-            if let Some(v) = self.backend.host().const_value(segs) {
-                return Ok(PathOut::Value(RtVal::Data(v)));
+        let outside = outside.unwrap_or_else(|| link::Outside::written(segs));
+        let import = outside.import.clone();
+        let near = match self
+            .backend
+            .host()
+            .lookup_const(&outside.path, import.is_none())
+        {
+            HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+            HostLookup::Ambiguous(paths) => {
+                return self.fail(span, ambiguous_host("const", &outside.path, &paths))
             }
+            HostLookup::Missing(near) => near,
+        };
+        if import.is_none() {
             if let Some(v) = self.backend.path_value(segs) {
                 return Ok(PathOut::Value(v));
             }
@@ -1877,11 +1887,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 ))));
             }
         }
-        Err(Flow::Err(self.mk_diag(
-            span,
-            format!("unknown variable or path `{}`", segs.join("::")),
-            import.map(|p| import_hint(&segs[0], &p)),
-        )))
+        let shown = segs.join("::");
+        let (message, hint) = unknown_item("variable or path", &shown, &near);
+        let hint = match import {
+            Some(p) => Some(import_hint(&segs[0], &p)),
+            None => join_hints(hint, link::glob_note(module, segs)),
+        };
+        Err(Flow::Err(self.mk_diag(span, message, hint)))
     }
 
     fn resolve_call(
@@ -1895,7 +1907,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let segs = &desc.path[..];
         // Names resolve as in Rust: a local closure, an item of the module, what its imports
         // and the module tree name; the host answers only a path nothing in the engine names,
-        // by its registered path, then by its last segment (see `HostTable::register_fn`).
+        // at a registered path that agrees with its qualifier (see `HostTable::register_fn`).
         if let Some(slot) = desc.local {
             if let Some(RtVal::Closure(c)) = self.stack[base + slot as usize].other() {
                 return Ok(CallOut::Closure(c.clone(), args));
@@ -1903,7 +1915,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
         let epoch = module.engine().map_or(0, |s| s.link_epoch.get()) + 1;
-        let mut import = None;
+        let mut outside = None;
         let mut failed = None;
         if !is_core_ctor && desc.engine_absent.get() != epoch {
             // A function the engine cannot run may be answered by the host under its exact
@@ -1938,11 +1950,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     return self.fail(span, "`default()` takes no arguments");
                 }
                 link::CallLink::Failed(why) => failed = Some(why),
-                link::CallLink::Unknown(i) => {
-                    import = i;
-                    if import.is_none() {
+                link::CallLink::Unknown(out) => {
+                    // Nothing in the engine, and the path is asked of the host as written.
+                    if out.import.is_none() && out.path[..] == *segs {
                         desc.engine_absent.set(epoch);
                     }
+                    outside = Some(out);
                 }
             }
         }
@@ -1955,15 +1968,27 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
         }
-        // A name the module imported, from a module that is not loaded yet, is not the host's.
-        if import.is_none() {
-            if let Some(f) = self.backend.host().function(segs) {
+        // The host, at a registered path that agrees with the path once `use` and aliases are
+        // followed. A one-segment name the module imported (from a module that is not loaded
+        // yet) is not answered by an alias.
+        let outside = outside.unwrap_or_else(|| link::Outside::written(segs));
+        let import = outside.import.clone();
+        let near = match self
+            .backend
+            .host()
+            .lookup_fn(&outside.path, import.is_none())
+        {
+            HostLookup::Found(f) => {
                 let mut ctx = self.ctx_now();
                 return f(args, &mut ctx)
                     .map(CallOut::Value)
                     .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
             }
-        }
+            HostLookup::Ambiguous(paths) => {
+                return self.fail(span, ambiguous_host("function", &outside.path, &paths))
+            }
+            HostLookup::Missing(near) => near,
+        };
         if !is_core_ctor {
             // A longer path read without its leading segments, as earlier versions did.
             match module.scope.resolve_fn(segs) {
@@ -1999,10 +2024,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         match rt::ctor_call(self, segs, args, span) {
-            Err(Flow::Err(mut d))
-                if import.is_some() && d.message.starts_with("unknown function") =>
-            {
-                d.hint = import.map(|p| import_hint(&segs[0], &p));
+            Err(Flow::Err(mut d)) if d.message.starts_with("unknown function") => {
+                let (message, hint) = unknown_item("function", &segs.join("::"), &near);
+                d.message = message;
+                d.hint = match import {
+                    Some(p) => Some(import_hint(&segs[0], &p)),
+                    None => join_hints(hint.or(d.hint), link::glob_note(module, segs)),
+                };
                 Err(Flow::Err(d))
             }
             other => other.map(CallOut::Value),
@@ -3315,6 +3343,46 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
 /// The hint for a path whose first segment `name` a `use` imports from `path`, which names
 /// nothing loaded.
+/// The message and hint for a path nothing answered: when the host has items with the same last
+/// segment under another qualifier, the message names them.
+fn unknown_item(what: &str, shown: &str, near: &[String]) -> (String, Option<String>) {
+    if near.is_empty() {
+        return (format!("unknown {what} `{shown}`"), None);
+    }
+    let has = near
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    (
+        format!("unknown {what} `{shown}`; the host has {has}"),
+        Some(format!(
+            "a host item answers a qualified path only under its own qualifier: write its \
+             path, or register `{shown}`"
+        )),
+    )
+}
+
+/// The diagnostic for a path several host items agree with.
+fn ambiguous_host(what: &str, path: &[String], paths: &[String]) -> String {
+    let all = paths
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "`{}` is ambiguous: the host has a {what} at each of {all}; write more of its path",
+        path.join("::")
+    )
+}
+
+fn join_hints(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
 fn import_hint(name: &str, path: &str) -> String {
     let root = path.split("::").next().unwrap_or(path);
     format!(
@@ -3328,8 +3396,8 @@ enum ConstOut<B: UiBackend> {
     Found(PathOut<B>),
     /// The path goes into the engine and does not resolve: why.
     Failed(String),
-    /// Nothing in the engine; the path a `use` gave its first segment, if any.
-    Unknown(Option<String>),
+    /// Nothing in the engine: how the host is asked for it.
+    Unknown(link::Outside),
 }
 
 enum PathOut<B: UiBackend> {

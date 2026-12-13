@@ -167,9 +167,11 @@ pub(crate) enum Target {
 pub(crate) enum Resolution {
     Found(Target),
     /// The path names nothing in the engine (a host path, a crate outside the engine, or a
-    /// module that is not loaded). `import` is the path a `use` gave the first segment.
+    /// module that is not loaded). `import` is the whole path as it reads once the `use` that
+    /// brought in its first segment is followed (`use kit::Button as B;` makes `B::new`
+    /// `kit::Button::new`); `None` when no `use` was involved.
     Unknown {
-        import: Option<String>,
+        import: Option<Vec<String>>,
     },
     /// The path goes into the engine and does not resolve: why.
     Failed(String),
@@ -299,7 +301,10 @@ impl Names {
         let mut out = Vec::new();
         let mut seen: HashMap<&str, Span> = HashMap::default();
         for imp in &names.imports {
-            let shown = imp.path.join("::");
+            let mut shown = imp.path.join("::");
+            if imp.local.is_none() {
+                shown.push_str("::*");
+            }
             if let Some(local) = &imp.local {
                 if let Some(first) = seen.get(local.as_str()) {
                     out.push((
@@ -342,6 +347,43 @@ impl Names {
             out.push((imp.span, format!("unresolved import `{shown}`: {why}")));
         }
         out
+    }
+
+    /// A note for a diagnostic about `name`, which nothing in module `module` or the host
+    /// names: the glob imports of the module that could have brought it in but do not resolve
+    /// in the engine (one that fails, with why, or one of a module that is not loaded).
+    pub(crate) fn glob_note(&self, module: &str, name: &str) -> Option<String> {
+        let names = self.modules.get_key_value(module)?;
+        let mut notes = Vec::new();
+        for (ix, imp) in names.1.imports.iter().enumerate() {
+            if imp.local.is_some() {
+                continue;
+            }
+            let mut walk = Walk::default();
+            walk.sources.push((names.0.clone(), ix));
+            let shown = imp.path.join("::");
+            match self.path(module, &imp.path, imp.absolute, Ns::Type, &mut walk) {
+                Resolution::Failed(why) => notes.push(format!(
+                    "`use {shown}::*` (line {}) does not resolve ({why}), so `{name}` may be \
+                     missing from it",
+                    imp.span.line
+                )),
+                Resolution::Unknown { import } => {
+                    let root = import
+                        .as_ref()
+                        .unwrap_or(&imp.path)
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    notes.push(format!(
+                        "`{name}` may come from `use {shown}::*`, and no module `{root}` is \
+                         loaded: upsert it (or register the host item)"
+                    ));
+                }
+                Resolution::Found(_) => {}
+            }
+        }
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     fn path(
@@ -389,8 +431,11 @@ impl Names {
                     match found {
                         Resolution::Found(t) => return self.descend(t, &segs[1..], ns, walk),
                         Resolution::Failed(why) => return Resolution::Failed(why),
-                        Resolution::Unknown { import: Some(p) } => {
-                            return Resolution::Unknown { import: Some(p) }
+                        Resolution::Unknown {
+                            import: Some(mut p),
+                        } => {
+                            p.extend(segs[1..].iter().cloned());
+                            return Resolution::Unknown { import: Some(p) };
                         }
                         Resolution::Unknown { import: None } => {
                             // A function or const used as a module (`f::x`).
@@ -551,8 +596,8 @@ impl Names {
                 Resolution::Found(t) if in_ns(&t, ns) => Resolution::Found(t),
                 // The import names something of the other namespace.
                 Resolution::Found(_) => Resolution::Unknown { import: None },
-                Resolution::Unknown { .. } => Resolution::Unknown {
-                    import: Some(imp.path.join("::")),
+                Resolution::Unknown { import } => Resolution::Unknown {
+                    import: Some(import.unwrap_or_else(|| imp.path.clone())),
                 },
                 Resolution::Failed(why) => Resolution::Failed(format!(
                     "`use {}` does not resolve: {why}",
@@ -599,10 +644,8 @@ impl Names {
                         Resolution::Unknown { import: None }
                     }
                 }
-                Resolution::Failed(why) => Resolution::Failed(format!(
-                    "`use {}::*` does not resolve: {why}",
-                    imp.path.join("::")
-                )),
+                // A glob whose own path does not resolve brings nothing in: it is reported at
+                // the glob, and a name found nowhere else may mention it ([`Names::glob_note`]).
                 _ => Resolution::Unknown { import: None },
             };
             walk.globs.pop();

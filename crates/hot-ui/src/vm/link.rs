@@ -21,9 +21,43 @@ pub(super) enum CallLink {
     /// `Type::default()` of a declared type.
     Value(HotVal),
     Failed(String),
-    /// Nothing in the engine: the host's, or a module that is not loaded (`import` is the path
-    /// a `use` gave it).
-    Unknown(Option<String>),
+    /// Nothing in the engine: the host's, or a module that is not loaded.
+    Unknown(Outside),
+}
+
+/// A path nothing in the engine names, as the host is to be asked for it.
+pub(super) struct Outside {
+    /// The path a `use` gave the first segment (`kit::Button` for `B` after
+    /// `use kit::Button as B;`), for hints; `None` when no `use` was involved.
+    pub import: Option<String>,
+    /// The whole path once `use` and type aliases are followed (`kit::Button::new` for
+    /// `B::new`): what the host is asked for.
+    pub path: Vec<String>,
+}
+
+impl Outside {
+    fn new(import: Option<Vec<String>>, asked: Vec<String>) -> Outside {
+        match import {
+            Some(path) => {
+                let first = path.len().saturating_sub(asked.len().saturating_sub(1));
+                Outside {
+                    import: Some(path[..first.max(1).min(path.len())].join("::")),
+                    path,
+                }
+            }
+            None => Outside {
+                import: None,
+                path: asked,
+            },
+        }
+    }
+
+    pub(super) fn written(segs: &[String]) -> Outside {
+        Outside {
+            import: None,
+            path: segs.to_vec(),
+        }
+    }
 }
 
 /// What a value path names in another module.
@@ -32,7 +66,7 @@ pub(super) enum ValueLink {
     Const(Rc<VmModule>, Vec<String>),
     Value(HotVal),
     Failed(String),
-    Unknown(Option<String>),
+    Unknown(Outside),
 }
 
 /// What a struct literal's or a pattern's path names.
@@ -65,9 +99,16 @@ fn engine_of(module: &VmModule) -> Option<Rc<EngineShared>> {
 }
 
 /// Resolves `segs` from `module`, following a type alias that a path goes through
-/// (`type O = Order; O::new()`).
-fn resolve(shared: &EngineShared, module: &VmModule, segs: &[String], ns: Ns) -> Resolution {
+/// (`type O = Order; O::new()`), with the path that was resolved last (the alias's target
+/// followed by the rest, when an alias was followed).
+fn resolve(
+    shared: &EngineShared,
+    module: &VmModule,
+    segs: &[String],
+    ns: Ns,
+) -> (Resolution, Vec<String>) {
     let types = shared.types.borrow();
+    let mut asked = segs.to_vec();
     let mut res = types.names().resolve(&module.name, segs, ns);
     for _ in 0..8 {
         let Resolution::Found(Target::Item {
@@ -90,8 +131,9 @@ fn resolve(shared: &EngineShared, module: &VmModule, segs: &[String], ns: Ns) ->
         let mut full = path.clone();
         full.extend(rest.iter().cloned());
         res = types.names().resolve(am, &full, ns);
+        asked = full;
     }
-    res
+    (res, asked)
 }
 
 fn module_named(shared: &EngineShared, name: &str) -> Option<Rc<VmModule>> {
@@ -107,14 +149,27 @@ fn is_variant(shared: &EngineShared, module: &str, ty: &str, name: &str) -> bool
         .is_some_and(|n| n.is_variant(ty, name))
 }
 
+/// The note for a diagnostic about `segs`, which nothing answered: the glob imports of `module`
+/// its first segment could have come from that do not resolve in the engine.
+pub(super) fn glob_note(module: &VmModule, segs: &[String]) -> Option<String> {
+    let first = segs.first()?;
+    if matches!(first.as_str(), "crate" | "self" | "super") {
+        return None;
+    }
+    let shared = engine_of(module)?;
+    let types = shared.types.borrow();
+    types.names().glob_note(&module.name, first)
+}
+
 /// What the call path `segs` of `module` names, when it is not a function of `module` itself.
 pub(super) fn call(module: &VmModule, segs: &[String]) -> CallLink {
     let Some(shared) = engine_of(module) else {
-        return CallLink::Unknown(None);
+        return CallLink::Unknown(Outside::written(segs));
     };
     let shown = segs.join("::");
-    let (m, name, kind, rest) = match resolve(&shared, module, segs, Ns::Value) {
-        Resolution::Unknown { import } => return CallLink::Unknown(import),
+    let (res, asked) = resolve(&shared, module, segs, Ns::Value);
+    let (m, name, kind, rest) = match res {
+        Resolution::Unknown { import } => return CallLink::Unknown(Outside::new(import, asked)),
         Resolution::Failed(why) => return CallLink::Failed(why),
         Resolution::Found(Target::Module(_)) => {
             return CallLink::Failed(format!("`{shown}` is a module, not a function"))
@@ -167,11 +222,12 @@ pub(super) fn call(module: &VmModule, segs: &[String]) -> CallLink {
 /// What the value path `segs` of `module` names, when it is not a const of `module` itself.
 pub(super) fn value(module: &VmModule, segs: &[String]) -> ValueLink {
     let Some(shared) = engine_of(module) else {
-        return ValueLink::Unknown(None);
+        return ValueLink::Unknown(Outside::written(segs));
     };
     let shown = segs.join("::");
-    let (m, name, kind, rest) = match resolve(&shared, module, segs, Ns::Value) {
-        Resolution::Unknown { import } => return ValueLink::Unknown(import),
+    let (res, asked) = resolve(&shared, module, segs, Ns::Value);
+    let (m, name, kind, rest) = match res {
+        Resolution::Unknown { import } => return ValueLink::Unknown(Outside::new(import, asked)),
         Resolution::Failed(why) => return ValueLink::Failed(why),
         Resolution::Found(Target::Module(_)) => {
             return ValueLink::Failed(format!("`{shown}` is a module, not a value"))
@@ -203,7 +259,7 @@ pub(super) fn value(module: &VmModule, segs: &[String]) -> ValueLink {
             ))
         }
         // A function used as a value is left to the caller.
-        (Kind::Fn, []) => ValueLink::Unknown(None),
+        (Kind::Fn, []) => ValueLink::Unknown(Outside::written(segs)),
         _ => ValueLink::Failed(format!("`{shown}` is not a value")),
     }
 }
@@ -213,7 +269,7 @@ pub(crate) fn type_path(module: &VmModule, segs: &[String]) -> TypeLink {
     let Some(shared) = engine_of(module) else {
         return TypeLink::Unknown;
     };
-    match resolve(&shared, module, segs, Ns::Any) {
+    match resolve(&shared, module, segs, Ns::Any).0 {
         Resolution::Unknown { .. } => TypeLink::Unknown,
         Resolution::Failed(why) => TypeLink::Failed(why),
         Resolution::Found(Target::Item {

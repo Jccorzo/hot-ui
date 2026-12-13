@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.2 (2026-12-13)
+
+### Fixed
+
+- A `use` that does not resolve no longer changes how the module's other imports resolve. Before, a glob into the engine that did not resolve (`use lib::prelude::*;` when the loaded module `lib` has no `prelude`) made every later lookup through the module fail with the glob's reason: `use helpers::twice;` was reported as an unresolved import, and `twice()` failed. Now `compile_all` reports one diagnostic, at the glob, written as the glob is ("unresolved import `lib::prelude::*`: module `lib` has no `prelude`"); every other import and the names it brings in resolve, in the module and in the modules that import from it. A name found nowhere else carries a note naming the glob that could have brought it in and why it does not resolve.
+- A glob of a module that is not loaded (`use missing::*;`) is still not reported (it may name a host module or one not upserted yet), and a name found nowhere else now carries a note saying it may come from that glob and that no module `missing` is loaded.
+- A qualified call or const path is no longer answered by a host item registered under a different qualifier. Before, a path nothing in the engine named fell back to any host function whose path ended with its last segment, so with only `Camera::default` registered, `Vault::default()` ran it and returned a value of the wrong type, and `AnyType::new()` ran whichever host `X::new` was registered first. Now such a call is a diagnostic that names what the host does have ("unknown function `Vault::default`; the host has `Camera::default`").
+- A host item is asked for the path a name stands for: `use kit::Button as B; B::new()` and `type O = scene::Orbit; O::new()` reach `Button::new` and `Orbit::new` registered on the host. Before, a renamed import was not answered by the host at all, and a type alias reached whichever host `new` was registered first.
+- A path that ends a longer registered path reaches it, for consts too: `Color::RED` finds a const registered as `ui::Color::RED`, and `Button::new()` finds `kit::button::Button::new` without relying on the last-segment alias. When several registered paths end with the path, the call is a diagnostic naming them instead of the first one registered.
+
+### Added
+
+- `HostTable::register_fn_exact` and `HostTable::register_const_exact`: a host function or const answered only at its exact path (after `use` and aliases are followed), never by a shorter, longer or differently qualified spelling or a one-segment alias, and never offered as a near miss in diagnostics. For items guest code must reach only by their full name, such as a capability type's constructor.
+
+### Behaviour changes
+
+- A host function or const answers a path of two or more segments only when its registered path agrees with what was written: the same path, a registered path that ends with it, or a registered path it ends with (a one-segment registration such as `rgb` answers any qualifier, as `gpui::rgb`). Written `A::f`, an item registered as `B::f` no longer answers. One-segment names (`accent()`) keep their alias. To migrate, call the item by the path it is registered at (the diagnostic names it), or register it under the path guest code writes; nothing in the bundled GPUI bridges, the showcase or the tests relied on the old fallback.
+- `HostTable::function` and `HostTable::const_value` follow the same rule, and return `None` when several registered paths agree with the path.
+- The diagnostic for a glob `use` that does not resolve names the glob as written (`lib::prelude::*`, not `lib::prelude`) and gives its own reason.
+
 ## 0.2.1 (2026-12-13)
 
 ### Fixed
