@@ -105,7 +105,7 @@ fn dual_mode_runs_compiled_before_reload_and_interprets_after() {
     #[cfg(feature = "dev")]
     {
         hot_ui::register_backend_runner(FakeBackend::new);
-        hot_ui::HotRegistry::global().reset_for_test();
+        reset_registry();
     }
 
     let props = CardProps {
@@ -257,7 +257,7 @@ fn dual_mode_runs_compiled_before_reload_and_interprets_after() {
 fn interpreter_extended_syntax_and_std_features_work_end_to_end() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    hot_ui::HotRegistry::global().reset_for_test();
+    reset_registry();
 
     // Test let-chains, module consts, inline const, host const, local pure helper,
     // Pixels arithmetic via UiBackend::binop, while let, range slicing, Result,
@@ -382,7 +382,7 @@ fn interpreter_extended_syntax_and_std_features_work_end_to_end() {
 fn cross_file_lazy_sibling_and_per_fn_runtime_error_clear() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    hot_ui::HotRegistry::global().reset_for_test();
+    reset_registry();
 
     // Create a sibling file on disk and register its HotFnMeta WITHOUT reloading it first.
     let tmp_dir = std::env::temp_dir().join(format!("hot_ui_lazy_sib_{}", std::process::id()));

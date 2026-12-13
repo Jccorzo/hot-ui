@@ -154,7 +154,7 @@ fn recorder() -> TestCallback<DeckAction> {
 fn typed_payloads_and_ids_match_in_compiled_and_interpreted_views() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    hot_ui::HotRegistry::global().reset_for_test();
+    reset_registry();
 
     let props = DeckProps {
         armed: false,
@@ -199,7 +199,7 @@ fn typed_payloads_and_ids_match_in_compiled_and_interpreted_views() {
 fn deref_payload_and_short_closures_bind_the_value() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    hot_ui::HotRegistry::global().reset_for_test();
+    reset_registry();
 
     // `*checked` on a by-reference payload, a payload-only closure and a `(value, cx)` closure.
     let src = r#"
@@ -284,7 +284,7 @@ fn deref_payload_and_short_closures_bind_the_value() {
 fn an_id_that_is_not_an_element_id_is_a_diagnostic() {
     let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    hot_ui::HotRegistry::global().reset_for_test();
+    reset_registry();
 
     let props = DeckProps {
         armed: false,

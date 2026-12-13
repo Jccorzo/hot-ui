@@ -176,6 +176,47 @@ pub fn resolve_source_path(manifest_dir: &str, file_macro: &str) -> Option<PathB
 
 pub use crate::diag::{closest_match, levenshtein};
 
+/// Which engine runs `#[hot_ui]` functions.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineKind {
+    /// The tree-walking interpreter (the default).
+    TreeWalker,
+    /// The bytecode compiler and VM.
+    Vm,
+}
+
+static ENGINE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The engine `#[hot_ui]` functions run on: [`set_engine`] when called, else
+/// `HOT_UI_ENGINE=vm` (or `tree`) in the environment when first asked, else the tree-walker.
+/// The one place the choice is read.
+#[doc(hidden)]
+pub fn engine() -> EngineKind {
+    match ENGINE.load(Ordering::Relaxed) {
+        1 => EngineKind::TreeWalker,
+        2 => EngineKind::Vm,
+        _ => {
+            let kind = match std::env::var("HOT_UI_ENGINE").as_deref() {
+                Ok("vm") => EngineKind::Vm,
+                _ => EngineKind::TreeWalker,
+            };
+            set_engine(kind);
+            kind
+        }
+    }
+}
+
+/// Selects the engine for the whole process (tests run each suite on both).
+#[doc(hidden)]
+pub fn set_engine(kind: EngineKind) {
+    let n = match kind {
+        EngineKind::TreeWalker => 1,
+        EngineKind::Vm => 2,
+    };
+    ENGINE.store(n, Ordering::Relaxed);
+}
+
 /// The scopes of one `#[hot_ui]` function that it last rendered cleanly in, newest first.
 #[derive(Clone, Default)]
 struct GoodScopes {

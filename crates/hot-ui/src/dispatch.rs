@@ -10,6 +10,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::backend::{Ctx, RtVal, UiBackend};
 use crate::callback::ErasedCallback;
+use crate::diag::HotDiagnostic;
 use crate::ir::HotFnIr;
 use crate::registry::{HotFnMeta, HotRegistry, ResolvedFn};
 use crate::scope::FileScope;
@@ -346,7 +347,7 @@ fn run_with_backend_entry<B: UiBackend>(
     let file = entry.ir.file.clone();
     let name = entry.ir.name.clone();
 
-    match crate::eval::eval_fn_in_scope(
+    match eval_entry(
         backend,
         &entry.scope,
         &entry.ir,
@@ -372,7 +373,7 @@ fn run_with_backend_entry<B: UiBackend>(
             // the interpreter's `slots.take` never panics.
             let mut shown = None;
             if let (Some((lkg_scope, lkg_ir)), Some(args_copy)) = (entry.fallback, retry_args) {
-                if let Ok(el) = crate::eval::eval_fn_in_scope(
+                if let Ok(el) = eval_entry(
                     backend,
                     &lkg_scope,
                     &lkg_ir,
@@ -410,6 +411,53 @@ fn run_with_backend_entry<B: UiBackend>(
             Some(backend.error_element(&diag, &mut ctx))
         }
     }
+}
+
+/// Runs a `#[hot_ui]` function as one render pass on the selected engine (see
+/// [`crate::registry::engine`]).
+fn eval_entry<B: UiBackend>(
+    backend: &B,
+    scope: &Arc<FileScope>,
+    ir: &Arc<HotFnIr>,
+    args: Vec<RtVal<B>>,
+    slots: Option<&mut HotSlots<B::Element>>,
+    mut window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<B::Element, HotDiagnostic> {
+    if crate::registry::engine() == crate::registry::EngineKind::TreeWalker {
+        return crate::eval::eval_fn_in_scope(backend, scope, ir, args, slots, window, cx);
+    }
+    let module = crate::vm::registry_module(scope);
+    let mut slots = slots;
+    let val = crate::vm::run_fn(
+        backend,
+        &module,
+        ir,
+        args,
+        slots.as_deref_mut(),
+        window.as_deref_mut(),
+        cx,
+    )?;
+    if let Some(slots) = slots.as_deref() {
+        let remaining = slots.remaining();
+        if !remaining.is_empty() {
+            HotRegistry::global().warn_unused_slots(&ir.file, &ir.name, remaining);
+        }
+    }
+    let mut ctx = crate::backend::Ctx {
+        window,
+        cx,
+        backend,
+    };
+    backend
+        .into_element(val, &mut ctx)
+        .map_err(|msg| HotDiagnostic {
+            file: ir.file.clone(),
+            line: ir.span.line,
+            col: ir.span.col,
+            message: msg,
+            hint: None,
+        })
 }
 
 /// Invokes a captured event handler closure (e.g. `.on_click`) from a backend listener.

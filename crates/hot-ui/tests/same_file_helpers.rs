@@ -47,7 +47,7 @@ fn props() -> ViewProps {
 fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     hot_ui::register_backend_runner(FakeBackend::new);
-    HotRegistry::global().reset_for_test();
+    reset_registry();
     guard
 }
 

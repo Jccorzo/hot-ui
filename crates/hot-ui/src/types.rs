@@ -1,1 +1,539 @@
-//! Types.
+//! Types declared in interpreted code: the [`TypeRegistry`] of struct and enum schemas.
+//!
+//! Every struct or enum a module declares gets a [`TypeId`]. A declaration that changes (a field
+//! added, removed, renamed or retyped; a variant changed) gets a new id, and the old one records
+//! the new one in [`TypeDef::superseded_by`]; values built from the old version are carried over
+//! with [`TypeRegistry::migrate_value`], field by field by name. Types are namespaced per
+//! module: two modules may each declare a `Card` without colliding.
+//!
+//! Field types are kept as exact [`TypeHint`]s (integer widths, container kinds) so a value can
+//! later be checked or encoded against its declaration.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rustc_hash::FxHashMap;
+
+use crate::value::{EnumFields, HotVal, StructShape, StructVal};
+
+/// The id of one version of one type declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TypeId(pub u32);
+
+/// The declared type of a field, as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeHint {
+    /// `()`.
+    Unit,
+    /// `bool`.
+    Bool,
+    /// `char`.
+    Char,
+    /// `i8` .. `i128`, `isize` (`bits` 0 for `isize`).
+    Int {
+        /// Width in bits; 0 for `isize`.
+        bits: u8,
+    },
+    /// `u8` .. `u128`, `usize` (`bits` 0 for `usize`).
+    UInt {
+        /// Width in bits; 0 for `usize`.
+        bits: u8,
+    },
+    /// `f32` or `f64`.
+    Float {
+        /// 32 or 64.
+        bits: u8,
+    },
+    /// `String`, `&str`, `Rc<str>`, `Arc<str>`, `SharedString`.
+    Str,
+    /// `Vec<T>` or a slice.
+    Vec(Box<TypeHint>),
+    /// `Option<T>`.
+    Option(Box<TypeHint>),
+    /// `Box<T>`, `Rc<T>`, `Arc<T>`.
+    Box(Box<TypeHint>),
+    /// `(A, B, ..)`.
+    Tuple(Vec<TypeHint>),
+    /// `[T; N]`.
+    Array(Box<TypeHint>, usize),
+    /// `HashMap<K, V>`.
+    HashMap(Box<TypeHint>, Box<TypeHint>),
+    /// `BTreeMap<K, V>`.
+    BTreeMap(Box<TypeHint>, Box<TypeHint>),
+    /// Another named type (`Card`, `theme::Color`), with its path segments.
+    Named(Vec<String>),
+    /// A type not described above, as written.
+    Other(String),
+}
+
+impl TypeHint {
+    /// The hint for a `syn` type.
+    pub fn from_syn(ty: &syn::Type) -> TypeHint {
+        match ty {
+            syn::Type::Reference(r) => match &*r.elem {
+                syn::Type::Path(p) if p.path.is_ident("str") => TypeHint::Str,
+                syn::Type::Slice(s) => TypeHint::Vec(Box::new(TypeHint::from_syn(&s.elem))),
+                other => TypeHint::from_syn(other),
+            },
+            syn::Type::Paren(p) => TypeHint::from_syn(&p.elem),
+            syn::Type::Group(g) => TypeHint::from_syn(&g.elem),
+            syn::Type::Tuple(t) if t.elems.is_empty() => TypeHint::Unit,
+            syn::Type::Tuple(t) => {
+                TypeHint::Tuple(t.elems.iter().map(TypeHint::from_syn).collect())
+            }
+            syn::Type::Slice(s) => TypeHint::Vec(Box::new(TypeHint::from_syn(&s.elem))),
+            syn::Type::Array(a) => {
+                let len = match &a.len {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Int(i),
+                        ..
+                    }) => i.base10_parse::<usize>().unwrap_or(0),
+                    _ => 0,
+                };
+                TypeHint::Array(Box::new(TypeHint::from_syn(&a.elem)), len)
+            }
+            syn::Type::Path(p) if p.qself.is_none() => {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                let last = p.path.segments.last();
+                let args: Vec<TypeHint> = match last.map(|s| &s.arguments) {
+                    Some(syn::PathArguments::AngleBracketed(a)) => a
+                        .args
+                        .iter()
+                        .filter_map(|g| match g {
+                            syn::GenericArgument::Type(t) => Some(TypeHint::from_syn(t)),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let arg = |i: usize| Box::new(args.get(i).cloned().unwrap_or(TypeHint::Unit));
+                match segs.last().map(String::as_str).unwrap_or("") {
+                    "bool" => TypeHint::Bool,
+                    "char" => TypeHint::Char,
+                    "i8" => TypeHint::Int { bits: 8 },
+                    "i16" => TypeHint::Int { bits: 16 },
+                    "i32" => TypeHint::Int { bits: 32 },
+                    "i64" => TypeHint::Int { bits: 64 },
+                    "i128" => TypeHint::Int { bits: 128 },
+                    "isize" => TypeHint::Int { bits: 0 },
+                    "u8" => TypeHint::UInt { bits: 8 },
+                    "u16" => TypeHint::UInt { bits: 16 },
+                    "u32" => TypeHint::UInt { bits: 32 },
+                    "u64" => TypeHint::UInt { bits: 64 },
+                    "u128" => TypeHint::UInt { bits: 128 },
+                    "usize" => TypeHint::UInt { bits: 0 },
+                    "f32" => TypeHint::Float { bits: 32 },
+                    "f64" => TypeHint::Float { bits: 64 },
+                    "String" | "str" | "SharedString" => TypeHint::Str,
+                    "Rc" | "Arc" if matches!(args.first(), Some(TypeHint::Str)) => TypeHint::Str,
+                    "Vec" | "VecDeque" => TypeHint::Vec(arg(0)),
+                    "Option" => TypeHint::Option(arg(0)),
+                    "Box" | "Rc" | "Arc" => TypeHint::Box(arg(0)),
+                    "HashMap" => TypeHint::HashMap(arg(0), arg(1)),
+                    "BTreeMap" => TypeHint::BTreeMap(arg(0), arg(1)),
+                    _ => TypeHint::Named(segs),
+                }
+            }
+            other => TypeHint::Other(quote::ToTokens::to_token_stream(other).to_string()),
+        }
+    }
+
+    /// The value a field of this type takes under `#[derive(Default)]`, when it is known.
+    pub fn default_value(&self, registry: &TypeRegistry, module: &str) -> Option<HotVal> {
+        Some(match self {
+            TypeHint::Unit => HotVal::Unit,
+            TypeHint::Bool => HotVal::Bool(false),
+            TypeHint::Char => HotVal::Char('\0'),
+            TypeHint::Int { .. } | TypeHint::UInt { .. } => HotVal::Int(0),
+            TypeHint::Float { .. } => HotVal::Float(0.0),
+            TypeHint::Str => HotVal::str(""),
+            TypeHint::Vec(_) | TypeHint::HashMap(..) | TypeHint::BTreeMap(..) => {
+                HotVal::list(Vec::new())
+            }
+            TypeHint::Option(_) => HotVal::none(),
+            TypeHint::Box(inner) => inner.default_value(registry, module)?,
+            TypeHint::Tuple(items) => HotVal::tuple(
+                items
+                    .iter()
+                    .map(|t| t.default_value(registry, module))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            TypeHint::Array(item, n) => {
+                let v = item.default_value(registry, module)?;
+                HotVal::list(vec![v; *n])
+            }
+            TypeHint::Named(segs) => {
+                let id = registry.lookup(module, segs.last()?)?;
+                registry.default_value(id)?
+            }
+            TypeHint::Other(_) => return None,
+        })
+    }
+}
+
+/// One field of a struct or of a struct-like enum variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldDef {
+    /// The field name (`"0"`, `"1"` for tuple fields).
+    pub name: Rc<str>,
+    /// Its declared type.
+    pub hint: TypeHint,
+}
+
+/// The fields of a struct or variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldsDef {
+    /// No fields.
+    Unit,
+    /// Positional fields.
+    Tuple(Vec<FieldDef>),
+    /// Named fields.
+    Named(Vec<FieldDef>),
+}
+
+impl FieldsDef {
+    fn from_syn(fields: &syn::Fields) -> FieldsDef {
+        let def = |name: String, f: &syn::Field| FieldDef {
+            name: Rc::from(name),
+            hint: TypeHint::from_syn(&f.ty),
+        };
+        match fields {
+            syn::Fields::Unit => FieldsDef::Unit,
+            syn::Fields::Unnamed(u) => FieldsDef::Tuple(
+                u.unnamed
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| def(i.to_string(), f))
+                    .collect(),
+            ),
+            syn::Fields::Named(n) => FieldsDef::Named(
+                n.named
+                    .iter()
+                    .map(|f| {
+                        def(
+                            f.ident.as_ref().map(|i| i.to_string()).unwrap_or_default(),
+                            f,
+                        )
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The fields, in order.
+    pub fn list(&self) -> &[FieldDef] {
+        match self {
+            FieldsDef::Unit => &[],
+            FieldsDef::Tuple(f) | FieldsDef::Named(f) => f,
+        }
+    }
+}
+
+/// One variant of an enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariantDef {
+    /// The variant name.
+    pub name: Rc<str>,
+    /// Its fields.
+    pub fields: FieldsDef,
+}
+
+/// What a type is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeKind {
+    /// A struct, with the shape its values carry.
+    Struct {
+        /// The fields.
+        fields: FieldsDef,
+    },
+    /// An enum.
+    Enum {
+        /// The variants, in order.
+        variants: Vec<VariantDef>,
+        /// The variant marked `#[default]`.
+        default_variant: Option<usize>,
+    },
+}
+
+/// One version of one type declaration.
+#[derive(Debug)]
+pub struct TypeDef {
+    /// The id of this version.
+    pub id: TypeId,
+    /// The module that declares it.
+    pub module: Rc<str>,
+    /// The type name.
+    pub name: Rc<str>,
+    /// Struct or enum, with fields or variants.
+    pub kind: TypeKind,
+    /// Whether it has `#[derive(Default)]`.
+    pub derives_default: bool,
+    /// The struct shape values of this version carry (structs with named fields only).
+    pub shape: Option<Rc<StructShape>>,
+    superseded: Cell<Option<TypeId>>,
+}
+
+impl TypeDef {
+    /// The version that replaced this one, if the declaration has changed since.
+    pub fn superseded_by(&self) -> Option<TypeId> {
+        self.superseded.get()
+    }
+}
+
+/// The struct and enum declarations of the modules of one engine, by module and name, with every
+/// version kept so older values can still be read and migrated.
+#[derive(Default, Debug)]
+pub struct TypeRegistry {
+    defs: Vec<Rc<TypeDef>>,
+    current: FxHashMap<(Rc<str>, Rc<str>), TypeId>,
+}
+
+impl TypeRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declares (or redeclares) a struct or enum of `module` from its source item. An unchanged
+    /// declaration keeps its id; a changed one gets a new id and supersedes the old.
+    pub fn declare(&mut self, module: &str, item: &syn::Item) -> Option<TypeId> {
+        let (ident, attrs, kind) = match item {
+            syn::Item::Struct(s) => (
+                &s.ident,
+                &s.attrs,
+                TypeKind::Struct {
+                    fields: FieldsDef::from_syn(&s.fields),
+                },
+            ),
+            syn::Item::Enum(e) => (
+                &e.ident,
+                &e.attrs,
+                TypeKind::Enum {
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| VariantDef {
+                            name: Rc::from(v.ident.to_string()),
+                            fields: FieldsDef::from_syn(&v.fields),
+                        })
+                        .collect(),
+                    default_variant: e
+                        .variants
+                        .iter()
+                        .position(|v| v.attrs.iter().any(|a| a.path().is_ident("default"))),
+                },
+            ),
+            _ => return None,
+        };
+        let derives_default = attrs.iter().any(|a| {
+            a.path().is_ident("derive")
+                && a.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|ps| {
+                    ps.iter()
+                        .any(|p| p.segments.last().is_some_and(|s| s.ident == "Default"))
+                })
+        });
+        let name: Rc<str> = Rc::from(ident.to_string());
+        let module: Rc<str> = Rc::from(module);
+        let key = (module.clone(), name.clone());
+        if let Some(old) = self
+            .current
+            .get(&key)
+            .map(|id| self.defs[id.0 as usize].clone())
+        {
+            if old.kind == kind && old.derives_default == derives_default {
+                return Some(old.id);
+            }
+        }
+        let id = TypeId(self.defs.len() as u32);
+        let shape = match &kind {
+            TypeKind::Struct {
+                fields: FieldsDef::Named(fields),
+            } => Some(Rc::new(StructShape {
+                type_id: id.0,
+                type_name: name.clone(),
+                names: fields.iter().map(|f| f.name.clone()).collect(),
+            })),
+            _ => None,
+        };
+        if let Some(old) = self.current.get(&key) {
+            self.defs[old.0 as usize].superseded.set(Some(id));
+        }
+        self.defs.push(Rc::new(TypeDef {
+            id,
+            module,
+            name,
+            kind,
+            derives_default,
+            shape,
+            superseded: Cell::new(None),
+        }));
+        self.current.insert(key, id);
+        Some(id)
+    }
+
+    /// Forgets that `module` declares `name` (the declaration was removed). Old versions stay
+    /// readable by id.
+    pub fn remove(&mut self, module: &str, name: &str) {
+        self.current.remove(&(Rc::from(module), Rc::from(name)));
+    }
+
+    /// The names of the types `module` currently declares.
+    pub fn names_in(&self, module: &str) -> Vec<Rc<str>> {
+        self.current
+            .keys()
+            .filter(|(m, _)| &**m == module)
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+
+    /// The current id of type `name` in `module`.
+    pub fn lookup(&self, module: &str, name: &str) -> Option<TypeId> {
+        self.current
+            .get(&(Rc::from(module), Rc::from(name)))
+            .copied()
+    }
+
+    /// The declaration version `id`.
+    pub fn get(&self, id: TypeId) -> Option<&Rc<TypeDef>> {
+        self.defs.get(id.0 as usize)
+    }
+
+    /// The newest version of the type `id` is a version of.
+    pub fn latest(&self, mut id: TypeId) -> TypeId {
+        while let Some(next) = self.get(id).and_then(|d| d.superseded_by()) {
+            id = next;
+        }
+        id
+    }
+
+    /// The value of type `id` under `#[derive(Default)]` (or the `#[default]` unit variant of an
+    /// enum), when the type has one.
+    pub fn default_value(&self, id: TypeId) -> Option<HotVal> {
+        let def = self.get(id)?;
+        match &def.kind {
+            TypeKind::Struct { fields } if def.derives_default => {
+                let vals = fields
+                    .list()
+                    .iter()
+                    .map(|f| f.hint.default_value(self, &def.module))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(match (&def.shape, fields) {
+                    (Some(shape), _) => {
+                        HotVal::Struct(Rc::new(StructVal::with_shape(shape.clone(), vals)))
+                    }
+                    (None, FieldsDef::Unit) => HotVal::new_struct(def.name.clone(), Vec::new()),
+                    (None, _) => HotVal::new_struct(
+                        def.name.clone(),
+                        fields
+                            .list()
+                            .iter()
+                            .map(|f| f.name.clone())
+                            .zip(vals)
+                            .collect(),
+                    ),
+                })
+            }
+            TypeKind::Enum {
+                variants,
+                default_variant: Some(ix),
+            } if def.derives_default => {
+                let v = variants.get(*ix)?;
+                Some(HotVal::unit_variant(&def.name, &v.name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Carries a value built from an older version of a struct over to the newest version: fields
+    /// are matched by name, a new field takes its default, a removed field is dropped. Values of
+    /// current types, and values the registry cannot place, are returned unchanged. Nested
+    /// structs, lists, options and tuples are migrated too.
+    pub fn migrate_value(&self, value: &HotVal) -> HotVal {
+        match value {
+            HotVal::Struct(s) => {
+                let migrated_fields: Vec<(Rc<str>, HotVal)> = s
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.migrate_value(v)))
+                    .collect();
+                let Some(shape) = s.shape() else {
+                    return HotVal::Struct(Rc::new(StructVal::new(
+                        s.name.clone(),
+                        migrated_fields,
+                    )));
+                };
+                let old = TypeId(shape.type_id);
+                let new = self.latest(old);
+                let Some(def) = self.get(new) else {
+                    return value.clone();
+                };
+                let Some(new_shape) = &def.shape else {
+                    return value.clone();
+                };
+                if new == old {
+                    return HotVal::Struct(Rc::new(StructVal::with_shape(
+                        new_shape.clone(),
+                        migrated_fields.into_iter().map(|(_, v)| v).collect(),
+                    )));
+                }
+                let fields = def.kind_fields();
+                let vals = fields
+                    .iter()
+                    .map(|f| {
+                        migrated_fields
+                            .iter()
+                            .find(|(k, _)| **k == *f.name)
+                            .map(|(_, v)| v.clone())
+                            .or_else(|| f.hint.default_value(self, &def.module))
+                            .unwrap_or(HotVal::Unit)
+                    })
+                    .collect();
+                HotVal::Struct(Rc::new(StructVal::with_shape(new_shape.clone(), vals)))
+            }
+            HotVal::List(items) => {
+                HotVal::list(items.iter().map(|v| self.migrate_value(v)).collect())
+            }
+            HotVal::Opt(Some(v)) => HotVal::some(self.migrate_value(v)),
+            HotVal::Tuple(items) => {
+                HotVal::tuple(items.iter().map(|v| self.migrate_value(v)).collect())
+            }
+            HotVal::Enum {
+                ty,
+                variant,
+                fields,
+            } => HotVal::Enum {
+                ty: ty.clone(),
+                variant: variant.clone(),
+                fields: match fields {
+                    EnumFields::Unit => EnumFields::Unit,
+                    EnumFields::Tuple(v) => {
+                        EnumFields::Tuple(v.iter().map(|x| self.migrate_value(x)).collect())
+                    }
+                    EnumFields::Named(v) => EnumFields::Named(
+                        v.iter()
+                            .map(|(k, x)| (k.clone(), self.migrate_value(x)))
+                            .collect(),
+                    ),
+                },
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+impl TypeDef {
+    fn kind_fields(&self) -> &[FieldDef] {
+        match &self.kind {
+            TypeKind::Struct { fields } => fields.list(),
+            TypeKind::Enum { .. } => &[],
+        }
+    }
+}

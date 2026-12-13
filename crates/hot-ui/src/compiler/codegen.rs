@@ -1,0 +1,1240 @@
+//! Code generation: one lowered function, closure or const initializer into a [`Proto`].
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+
+use super::{CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, Proto, StructDesc};
+use crate::diag::{HotDiagnostic, Span};
+use crate::fmtspec::{FmtPiece, FmtRef};
+use crate::ir::*;
+use crate::scope::FileScope;
+use crate::types::TypeRegistry;
+use crate::value::{HotVal, StructShape};
+use crate::vm::op::{abx, Op};
+
+type R<T> = Result<T, HotDiagnostic>;
+
+/// What code generation reads besides the function: the module's items and declared types.
+pub(crate) struct ModuleCtx<'a> {
+    pub scope: &'a FileScope,
+    pub file: &'a Path,
+    /// The module's name among the declared types, when the module has declared types.
+    pub types: Option<(&'a TypeRegistry, &'a str)>,
+}
+
+/// Compiles a function of the module.
+pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
+    let mut g = Gen::new(ctx, Rc::from(ir.name.as_str()), ir.span);
+    g.scopes.push(Vec::new());
+    for p in &ir.params {
+        let slot = g.new_slot(&p.name)?;
+        if p.name != "_" {
+            g.scopes
+                .last_mut()
+                .unwrap()
+                .push((p.name.clone(), slot, None));
+        }
+        g.param_mut_ref.push(p.by_mut_ref);
+    }
+    g.nparams = ir.params.len() as u16;
+    g.block(&ir.body)?;
+    g.emit(Op::Return, 0, 0, ir.span)?;
+    g.finish()
+}
+
+/// Compiles a const initializer as a function without parameters.
+pub(crate) fn compile_const(ctx: &ModuleCtx<'_>, key: &str, expr: &ExprIr) -> R<Proto> {
+    let mut g = Gen::new(ctx, Rc::from(key), expr.span);
+    g.scopes.push(Vec::new());
+    g.expr(expr)?;
+    g.emit(Op::Return, 0, 0, expr.span)?;
+    g.finish()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    Loop,
+    While,
+    For,
+}
+
+struct LoopCtx {
+    kind: LoopKind,
+    /// Stack depth when the loop started (the loop's value goes on top of it).
+    depth: i32,
+    continue_to: usize,
+    breaks: Vec<usize>,
+}
+
+type Binding = (String, u16, Option<Rc<StructShape>>);
+
+struct Gen<'c, 'a> {
+    ctx: &'c ModuleCtx<'a>,
+    name: Rc<str>,
+    span: Span,
+    code: Vec<u32>,
+    lines: Vec<(u32, Span)>,
+    consts: Vec<HotVal>,
+    strs: Vec<Rc<str>>,
+    paths: Vec<Rc<[String]>>,
+    calls: Vec<CallDesc>,
+    methods: Vec<MethodDesc>,
+    fields: Vec<FieldDesc>,
+    structs: Vec<StructDesc>,
+    formats: Vec<FormatDesc>,
+    pats: Vec<Pat>,
+    protos: Vec<Rc<Proto>>,
+    slot_names: Vec<Rc<str>>,
+    nparams: u16,
+    captures: Vec<u16>,
+    param_mut_ref: Vec<bool>,
+    first_param_slot: Option<u16>,
+    scopes: Vec<Vec<Binding>>,
+    depth: i32,
+    loops: Vec<LoopCtx>,
+    /// Bindings of the current pattern start at this index of the innermost scope (an
+    /// or-pattern binds the same name to the same slot in every alternative).
+    pat_mark: usize,
+}
+
+const MUT_METHODS: &[&str] = &["push", "pop", "extend", "push_str", "retain", "sort_by_key"];
+
+impl<'c, 'a> Gen<'c, 'a> {
+    fn new(ctx: &'c ModuleCtx<'a>, name: Rc<str>, span: Span) -> Self {
+        Gen {
+            ctx,
+            name,
+            span,
+            code: Vec::new(),
+            lines: Vec::new(),
+            consts: Vec::new(),
+            strs: Vec::new(),
+            paths: Vec::new(),
+            calls: Vec::new(),
+            methods: Vec::new(),
+            fields: Vec::new(),
+            structs: Vec::new(),
+            formats: Vec::new(),
+            pats: Vec::new(),
+            protos: Vec::new(),
+            slot_names: Vec::new(),
+            nparams: 0,
+            captures: Vec::new(),
+            param_mut_ref: Vec::new(),
+            first_param_slot: None,
+            scopes: Vec::new(),
+            depth: 0,
+            loops: Vec::new(),
+            pat_mark: 0,
+        }
+    }
+
+    fn finish(self) -> R<Proto> {
+        if self.code.len() > u16::MAX as usize + 1 {
+            return Err(self.error(
+                self.span,
+                format!(
+                    "`{}` is too large to compile ({} instructions, at most 65536); split it into \
+                     smaller functions",
+                    self.name,
+                    self.code.len()
+                ),
+            ));
+        }
+        Ok(Proto {
+            name: self.name,
+            code: self.code,
+            lines: self.lines,
+            consts: self.consts,
+            strs: self.strs,
+            paths: self.paths,
+            calls: self.calls,
+            methods: self.methods,
+            fields: self.fields,
+            structs: self.structs,
+            formats: self.formats,
+            pats: self.pats,
+            protos: self.protos,
+            nslots: self.slot_names.len() as u16,
+            slot_names: self.slot_names,
+            nparams: self.nparams,
+            captures: self.captures,
+            param_mut_ref: self.param_mut_ref,
+            first_param_slot: self.first_param_slot,
+            span: self.span,
+        })
+    }
+
+    fn error(&self, span: Span, msg: impl Into<String>) -> HotDiagnostic {
+        HotDiagnostic {
+            file: self.ctx.file.to_path_buf(),
+            line: span.line,
+            col: span.col,
+            message: msg.into(),
+            hint: None,
+        }
+    }
+
+    // ---- emission ----
+
+    fn emit(&mut self, op: Op, a: u8, x: u32, span: Span) -> R<usize> {
+        if x > u16::MAX as u32 {
+            self.word(abx(Op::Ext, 0, (x >> 16) as u16), span);
+        }
+        Ok(self.word(abx(op, a, x as u16), span))
+    }
+
+    fn word(&mut self, w: u32, span: Span) -> usize {
+        let pc = self.code.len();
+        if self.lines.last().is_none_or(|(_, s)| *s != span) {
+            self.lines.push((pc as u32, span));
+        }
+        self.code.push(w);
+        pc
+    }
+
+    /// Emits a jump whose target is patched later.
+    fn jump(&mut self, op: Op, a: u8, span: Span) -> usize {
+        self.word(abx(op, a, 0), span)
+    }
+
+    fn patch(&mut self, at: usize, target: usize) -> R<()> {
+        if target > u16::MAX as usize {
+            return Err(self.error(
+                self.span,
+                format!(
+                    "`{}` is too large to compile (a jump past instruction 65535); split it into \
+                     smaller functions",
+                    self.name
+                ),
+            ));
+        }
+        let w = self.code[at];
+        self.code[at] = (w & 0xFFFF) | ((target as u32) << 16);
+        Ok(())
+    }
+
+    fn here(&self) -> usize {
+        self.code.len()
+    }
+
+    fn konst(&mut self, v: HotVal, span: Span) -> R<()> {
+        let ix = self.consts.len() as u32;
+        self.consts.push(v);
+        self.emit(Op::Const, 0, ix, span)?;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn unit(&mut self, span: Span) -> R<()> {
+        self.emit(Op::Unit, 0, 0, span)?;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn str_ix(&mut self, s: &str) -> u32 {
+        self.strs.push(Rc::from(s));
+        (self.strs.len() - 1) as u32
+    }
+
+    fn path_ix(&mut self, segs: &[String]) -> u32 {
+        self.paths.push(Rc::from(segs));
+        (self.paths.len() - 1) as u32
+    }
+
+    fn fail(&mut self, msg: &str, span: Span) -> R<()> {
+        let ix = self.str_ix(msg);
+        self.emit(Op::Fail, 0, ix, span)?;
+        Ok(())
+    }
+
+    fn argc(&self, n: usize, span: Span) -> R<u8> {
+        u8::try_from(n).map_err(|_| {
+            self.error(
+                span,
+                format!("too many arguments in one call ({n}, at most 255)"),
+            )
+        })
+    }
+
+    // ---- scopes and slots ----
+
+    fn new_slot(&mut self, name: &str) -> R<u16> {
+        let n = self.slot_names.len();
+        if n >= u16::MAX as usize {
+            return Err(self.error(
+                self.span,
+                format!(
+                    "`{}` has too many local variables (at most 65535)",
+                    self.name
+                ),
+            ));
+        }
+        self.slot_names.push(Rc::from(name));
+        Ok(n as u16)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Binding> {
+        self.scopes
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().rev())
+            .find(|(n, _, _)| n == name)
+    }
+
+    fn local(&self, name: &str) -> Option<u16> {
+        self.lookup(name).map(|b| b.1)
+    }
+
+    fn bind(&mut self, name: &str, shape: Option<Rc<StructShape>>) -> R<u16> {
+        let mark = self.pat_mark;
+        if let Some(scope) = self.scopes.last() {
+            if let Some((_, slot, _)) = scope.iter().skip(mark).find(|(n, _, _)| n == name) {
+                return Ok(*slot);
+            }
+        }
+        let slot = self.new_slot(name)?;
+        self.scopes
+            .last_mut()
+            .expect("a scope is open")
+            .push((name.to_string(), slot, shape));
+        Ok(slot)
+    }
+
+    fn is_scope_const(&self, name: &str) -> bool {
+        self.ctx
+            .scope
+            .resolve_const(std::slice::from_ref(&name.to_string()))
+            .is_some()
+    }
+
+    // ---- blocks and statements ----
+
+    fn block(&mut self, b: &BlockIr) -> R<()> {
+        self.scopes.push(Vec::new());
+        for stmt in &b.stmts {
+            match stmt {
+                StmtIr::Let { pat, init, diverge } => {
+                    self.let_stmt(pat, init.as_ref(), diverge.as_deref())?
+                }
+                StmtIr::Expr(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::Pop, 0, 0, e.span)?;
+                    self.depth -= 1;
+                }
+            }
+        }
+        match &b.tail {
+            Some(t) => self.expr(t)?,
+            None => self.unit(self.span_of_block(b))?,
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
+    fn span_of_block(&self, b: &BlockIr) -> Span {
+        b.tail
+            .as_ref()
+            .map(|t| t.span)
+            .or_else(|| {
+                b.stmts.last().map(|s| match s {
+                    StmtIr::Let { init, .. } => init.as_ref().map_or(self.span, |e| e.span),
+                    StmtIr::Expr(e) => e.span,
+                })
+            })
+            .unwrap_or(self.span)
+    }
+
+    fn known_shape(&self, e: &ExprIr) -> Option<Rc<StructShape>> {
+        match &e.kind {
+            ExprKind::Struct { path, .. } if path.len() == 1 => self.type_shape(&path[0]),
+            ExprKind::Path(segs) if segs.len() == 1 => self.lookup(&segs[0])?.2.clone(),
+            ExprKind::Ref(inner) => self.known_shape(inner),
+            _ => None,
+        }
+    }
+
+    fn type_shape(&self, name: &str) -> Option<Rc<StructShape>> {
+        let (types, module) = self.ctx.types?;
+        let id = types.lookup(module, name)?;
+        types.get(id)?.shape.clone()
+    }
+
+    fn let_stmt(&mut self, pat: &PatIr, init: Option<&ExprIr>, diverge: Option<&ExprIr>) -> R<()> {
+        let span = init.map_or(Span::default(), |e| e.span);
+        match init {
+            Some(e) => self.expr(e)?,
+            None => self.unit(self.span)?,
+        }
+        if let PatIr::Ident { name, sub: None } = pat {
+            if !self.is_scope_const(name) {
+                let shape = init.and_then(|e| self.known_shape(e));
+                self.pat_mark = self.scopes.last().map_or(0, Vec::len);
+                let slot = self.bind(name, shape)?;
+                self.emit(Op::StoreLocal, 0, slot as u32, span)?;
+                self.depth -= 1;
+                return Ok(());
+            }
+        }
+        let p = self.pattern(pat)?;
+        self.pats.push(p);
+        let pix = (self.pats.len() - 1) as u32;
+        self.emit(Op::Match, 0, pix, span)?;
+        let to_fail = self.jump(Op::JumpIfFalse, 0, span);
+        self.depth -= 1;
+        let to_ok = self.jump(Op::Jump, 0, span);
+        let fail_at = self.here();
+        self.patch(to_fail, fail_at)?;
+        match diverge {
+            Some(div) => {
+                self.expr(div)?;
+                self.emit(Op::Pop, 0, 0, div.span)?;
+                self.depth -= 1;
+                self.fail("`let ... else` block did not diverge", div.span)?;
+            }
+            None => self.fail("pattern did not match in `let` binding", span)?,
+        }
+        let ok = self.here();
+        self.patch(to_ok, ok)
+    }
+
+    // ---- patterns ----
+
+    fn pattern(&mut self, pat: &PatIr) -> R<Pat> {
+        self.pat_mark = self.scopes.last().map_or(0, Vec::len);
+        self.pat(pat)
+    }
+
+    fn pat(&mut self, pat: &PatIr) -> R<Pat> {
+        Ok(match pat {
+            PatIr::Wild => Pat::Wild,
+            PatIr::Rest => Pat::Rest,
+            PatIr::Ident { name, sub: None } if self.is_scope_const(name) => {
+                Pat::Const(Rc::from(vec![name.clone()]))
+            }
+            PatIr::Ident { name, sub } => {
+                let sub = match sub {
+                    Some(s) => Some(Box::new(self.pat(s)?)),
+                    None => None,
+                };
+                let slot = self.bind(name, None)?;
+                Pat::Bind(slot, sub)
+            }
+            PatIr::Lit(l) => Pat::Lit(lit_value(l)),
+            PatIr::Ref(inner) => self.pat(inner)?,
+            PatIr::Or(cases) => Pat::Or(cases.iter().map(|c| self.pat(c)).collect::<R<_>>()?),
+            PatIr::Range { lo, hi, inclusive } => Pat::Range(
+                lo.as_ref().map(lit_value),
+                hi.as_ref().map(lit_value),
+                *inclusive,
+            ),
+            PatIr::Tuple(ps) => Pat::Tuple(ps.iter().map(|p| self.pat(p)).collect::<R<_>>()?),
+            PatIr::Slice(ps) => Pat::Slice(ps.iter().map(|p| self.pat(p)).collect::<R<_>>()?),
+            PatIr::Path(segs) => Pat::Path(Rc::from(segs.as_slice())),
+            PatIr::TupleStruct { path, elems } => Pat::TupleStruct(
+                Rc::from(path.as_slice()),
+                elems.iter().map(|p| self.pat(p)).collect::<R<_>>()?,
+            ),
+            PatIr::Struct { path, fields } => Pat::Struct(
+                Rc::from(path.as_slice()),
+                fields
+                    .iter()
+                    .map(|(n, p)| Ok((Rc::from(n.as_str()), self.pat(p)?)))
+                    .collect::<R<_>>()?,
+            ),
+        })
+    }
+
+    // ---- expressions: each pushes exactly one value ----
+
+    fn expr(&mut self, e: &ExprIr) -> R<()> {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Lit(l) => self.konst(lit_value(l), span),
+            ExprKind::Path(segs) => {
+                if segs.len() == 1 {
+                    if let Some(slot) = self.local(&segs[0]) {
+                        self.emit(Op::LoadLocal, 0, slot as u32, span)?;
+                        self.depth += 1;
+                        return Ok(());
+                    }
+                }
+                let ix = self.path_ix(segs);
+                self.emit(Op::Path, 0, ix, span)?;
+                self.depth += 1;
+                Ok(())
+            }
+            ExprKind::Call { func, args } => self.call(func, args, span),
+            ExprKind::MethodCall {
+                recv,
+                method,
+                args,
+                turbofish,
+            } => self.method_call(recv, method, args, turbofish.as_deref(), span),
+            ExprKind::Field { base, member } => {
+                let known = self
+                    .known_shape(base)
+                    .and_then(|s| s.index_of(member).map(|i| (s, i)));
+                self.expr(base)?;
+                self.fields.push(FieldDesc {
+                    name: Rc::from(member.as_str()),
+                    local: None,
+                    known,
+                    ic: RefCell::new(None),
+                });
+                let ix = (self.fields.len() - 1) as u32;
+                self.emit(Op::GetField, 0, ix, span)?;
+                Ok(())
+            }
+            ExprKind::Index { base, index } => {
+                if let ExprKind::Range {
+                    from,
+                    to,
+                    inclusive,
+                } = &index.kind
+                {
+                    let mut flags = 0u8;
+                    if let Some(f) = from {
+                        self.expr(f)?;
+                        self.emit(Op::ExpectInt, 2, 0, f.span)?;
+                        flags |= 1;
+                    }
+                    if let Some(t) = to {
+                        self.expr(t)?;
+                        self.emit(Op::ExpectInt, 3, 0, t.span)?;
+                        flags |= 2;
+                    }
+                    if *inclusive {
+                        flags |= 4;
+                    }
+                    self.expr(base)?;
+                    self.emit(Op::Slice, flags, 0, span)?;
+                    self.depth -= i32::from(flags & 1) + i32::from((flags >> 1) & 1);
+                    return Ok(());
+                }
+                self.expr(index)?;
+                self.emit(Op::ExpectInt, 5, 0, index.span)?;
+                self.expr(base)?;
+                self.emit(Op::GetIndex, 0, 0, span)?;
+                self.depth -= 1;
+                Ok(())
+            }
+            ExprKind::Unary { op, expr } => {
+                self.expr(expr)?;
+                match op {
+                    UnOp::Deref => {}
+                    UnOp::Not => {
+                        self.emit(Op::Not, 0, 0, span)?;
+                    }
+                    UnOp::Neg => {
+                        self.emit(Op::Neg, 0, 0, span)?;
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Ref(inner) => self.expr(inner),
+            ExprKind::Binary { op, lhs, rhs } => {
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let a = u8::from(*op == BinOp::Or);
+                    self.expr(lhs)?;
+                    let j = self.jump(Op::ShortCircuit, a, lhs.span);
+                    self.depth -= 1;
+                    self.expr(rhs)?;
+                    self.emit(Op::ExpectBool, a, 0, rhs.span)?;
+                    let end = self.here();
+                    return self.patch(j, end);
+                }
+                self.expr(lhs)?;
+                self.expr(rhs)?;
+                self.emit(Op::Binary, binop_ix(*op), 0, span)?;
+                self.depth -= 1;
+                Ok(())
+            }
+            ExprKind::Assign { target, value } => self.assign(None, target, value, span),
+            ExprKind::AssignOp { op, target, value } => self.assign(Some(*op), target, value, span),
+            ExprKind::If { cond, then, els } => {
+                self.expr(cond)?;
+                let j = self.jump(Op::JumpIfFalse, 0, cond.span);
+                self.depth -= 1;
+                self.block(then)?;
+                self.depth -= 1;
+                self.else_part(j, els.as_deref(), span)
+            }
+            ExprKind::IfLet {
+                pat,
+                expr,
+                then,
+                els,
+            } => {
+                self.scopes.push(Vec::new());
+                self.expr(expr)?;
+                let p = self.pattern(pat)?;
+                self.pats.push(p);
+                let pix = (self.pats.len() - 1) as u32;
+                self.emit(Op::Match, 0, pix, expr.span)?;
+                let j = self.jump(Op::JumpIfFalse, 0, expr.span);
+                self.depth -= 1;
+                self.block(then)?;
+                self.depth -= 1;
+                self.scopes.pop();
+                self.else_part(j, els.as_deref(), span)
+            }
+            ExprKind::IfChain { conds, then, els } => {
+                self.scopes.push(Vec::new());
+                let mut to_else = Vec::new();
+                for c in conds {
+                    match c {
+                        CondIr::Bool(e) => {
+                            self.expr(e)?;
+                            to_else.push(self.jump(Op::JumpIfFalse, 0, e.span));
+                            self.depth -= 1;
+                        }
+                        CondIr::Let { pat, expr } => {
+                            self.expr(expr)?;
+                            let p = self.pattern(pat)?;
+                            self.pats.push(p);
+                            let pix = (self.pats.len() - 1) as u32;
+                            self.emit(Op::Match, 0, pix, expr.span)?;
+                            to_else.push(self.jump(Op::JumpIfFalse, 0, expr.span));
+                            self.depth -= 1;
+                        }
+                    }
+                }
+                self.block(then)?;
+                self.depth -= 1;
+                self.scopes.pop();
+                let to_end = self.jump(Op::Jump, 0, span);
+                let else_at = self.here();
+                for j in to_else {
+                    self.patch(j, else_at)?;
+                }
+                match els {
+                    Some(e) => self.expr(e)?,
+                    None => self.unit(span)?,
+                }
+                let end = self.here();
+                self.patch(to_end, end)
+            }
+            ExprKind::Match { expr, arms } => self.match_expr(expr, arms, span),
+            ExprKind::Block(b) => self.block(b),
+            ExprKind::Closure {
+                params,
+                body,
+                captures,
+            } => self.closure(params, body, captures, span),
+            ExprKind::Tuple(items) | ExprKind::Array(items) => {
+                for it in items {
+                    self.expr(it)?;
+                }
+                let op = if matches!(e.kind, ExprKind::Tuple(_)) {
+                    Op::MakeTuple
+                } else {
+                    Op::MakeList
+                };
+                self.emit(op, 0, items.len() as u32, span)?;
+                self.depth += 1 - items.len() as i32;
+                Ok(())
+            }
+            ExprKind::Repeat { expr, len } => {
+                self.expr(expr)?;
+                self.expr(len)?;
+                self.emit(Op::ExpectInt, 4, 0, len.span)?;
+                self.emit(Op::MakeRepeat, 0, 0, span)?;
+                self.depth -= 1;
+                Ok(())
+            }
+            ExprKind::Struct { path, fields, rest } => {
+                for (_, f) in fields {
+                    self.expr(f)?;
+                }
+                if let Some(r) = rest {
+                    self.expr(r)?;
+                }
+                let (shape, type_default) = if path.len() == 1 {
+                    let shape = self.type_shape(&path[0]);
+                    let def = self.ctx.types.and_then(|(t, m)| {
+                        t.lookup(m, &path[0]).and_then(|id| t.default_value(id))
+                    });
+                    (shape, def)
+                } else {
+                    (None, None)
+                };
+                self.structs.push(StructDesc {
+                    path: Rc::from(path.as_slice()),
+                    fields: fields
+                        .iter()
+                        .map(|(n, f)| (Rc::from(n.as_str()), f.span))
+                        .collect(),
+                    has_rest: rest.is_some(),
+                    shape,
+                    type_default,
+                });
+                let ix = (self.structs.len() - 1) as u32;
+                self.emit(Op::MakeStruct, 0, ix, span)?;
+                self.depth += 1 - fields.len() as i32 - i32::from(rest.is_some());
+                Ok(())
+            }
+            ExprKind::Range {
+                from,
+                to,
+                inclusive,
+            } => {
+                let mut flags = 0u8;
+                if let Some(f) = from {
+                    self.expr(f)?;
+                    self.emit(Op::ExpectInt, 0, 0, f.span)?;
+                    flags |= 1;
+                }
+                let Some(t) = to else {
+                    self.fail("unbounded range cannot be materialized", span)?;
+                    if from.is_none() {
+                        self.depth += 1;
+                    }
+                    return Ok(());
+                };
+                self.expr(t)?;
+                self.emit(Op::ExpectInt, 1, 0, t.span)?;
+                flags |= 2;
+                if *inclusive {
+                    flags |= 4;
+                }
+                self.emit(Op::MakeRange, flags, 0, span)?;
+                self.depth -= i32::from(flags & 1);
+                Ok(())
+            }
+            ExprKind::Cast { expr, ty } => {
+                self.expr(expr)?;
+                let ix = self.str_ix(ty);
+                self.emit(Op::Cast, 0, ix, span)?;
+                Ok(())
+            }
+            ExprKind::For { pat, iter, body } => self.for_loop(pat, iter, body, span),
+            ExprKind::While { cond, body } => {
+                let top = self.here();
+                self.emit(Op::CheckFuel, 0, 0, span)?;
+                let depth = self.depth;
+                self.loops.push(LoopCtx {
+                    kind: LoopKind::While,
+                    depth,
+                    continue_to: top,
+                    breaks: Vec::new(),
+                });
+                self.expr(cond)?;
+                let done = self.jump(Op::JumpIfFalse, 1, cond.span);
+                self.depth -= 1;
+                self.block(body)?;
+                self.emit(Op::Pop, 0, 0, span)?;
+                self.depth -= 1;
+                self.emit(Op::Jump, 0, top as u32, span)?;
+                let d = self.here();
+                self.patch(done, d)?;
+                self.unit(span)?;
+                self.end_loop()
+            }
+            ExprKind::Loop(body) => {
+                let top = self.here();
+                self.emit(Op::CheckFuel, 0, 0, span)?;
+                let depth = self.depth;
+                self.loops.push(LoopCtx {
+                    kind: LoopKind::Loop,
+                    depth,
+                    continue_to: top,
+                    breaks: Vec::new(),
+                });
+                self.block(body)?;
+                self.emit(Op::Pop, 0, 0, span)?;
+                self.depth -= 1;
+                self.emit(Op::Jump, 0, top as u32, span)?;
+                self.depth += 1;
+                self.end_loop()
+            }
+            ExprKind::Break(v) => {
+                let saved = self.depth;
+                match v {
+                    Some(v) => self.expr(v)?,
+                    None => self.unit(span)?,
+                }
+                let Some(lp) = self.loops.last() else {
+                    self.fail("`break` outside of a loop", span)?;
+                    self.depth = saved + 1;
+                    return Ok(());
+                };
+                let (kind, ldepth) = (lp.kind, lp.depth);
+                if kind != LoopKind::Loop {
+                    self.emit(Op::Pop, 0, 0, span)?;
+                    self.emit(Op::Unit, 0, 0, span)?;
+                }
+                let drop = self.depth - ldepth - 1;
+                if drop > 0 {
+                    self.emit(Op::Squash, 0, drop as u32, span)?;
+                }
+                let j = self.jump(Op::Jump, 0, span);
+                self.loops.last_mut().unwrap().breaks.push(j);
+                self.depth = saved + 1;
+                Ok(())
+            }
+            ExprKind::Continue => {
+                let saved = self.depth;
+                let Some(lp) = self.loops.last() else {
+                    self.fail("`continue` outside of a loop", span)?;
+                    self.depth = saved + 1;
+                    return Ok(());
+                };
+                let (to, ldepth) = (lp.continue_to, lp.depth);
+                for _ in 0..(self.depth - ldepth).max(0) {
+                    self.emit(Op::Pop, 0, 0, span)?;
+                }
+                self.emit(Op::Jump, 0, to as u32, span)?;
+                self.depth = saved + 1;
+                Ok(())
+            }
+            ExprKind::Return(v) => {
+                let saved = self.depth;
+                match v {
+                    Some(v) => self.expr(v)?,
+                    None => self.unit(span)?,
+                }
+                self.emit(Op::Return, 0, 0, span)?;
+                self.depth = saved + 1;
+                Ok(())
+            }
+            ExprKind::Try(inner) => {
+                self.expr(inner)?;
+                self.emit(Op::Try, 0, 0, span)?;
+                Ok(())
+            }
+            ExprKind::Format { mac, fmt } => self.format(mac, fmt, span),
+            ExprKind::Dbg(inner) => {
+                self.expr(inner)?;
+                self.emit(Op::Dbg, 0, 0, span)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn else_part(&mut self, j: usize, els: Option<&ExprIr>, span: Span) -> R<()> {
+        let to_end = self.jump(Op::Jump, 0, span);
+        let else_at = self.here();
+        self.patch(j, else_at)?;
+        match els {
+            Some(e) => self.expr(e)?,
+            None => self.unit(span)?,
+        }
+        let end = self.here();
+        self.patch(to_end, end)
+    }
+
+    fn end_loop(&mut self) -> R<()> {
+        let lp = self.loops.pop().expect("loop open");
+        let exit = self.here();
+        for b in lp.breaks {
+            self.patch(b, exit)?;
+        }
+        if lp.kind == LoopKind::For {
+            self.emit(Op::IterEnd, 0, 0, self.span)?;
+        }
+        Ok(())
+    }
+
+    fn for_loop(&mut self, pat: &PatIr, iter: &ExprIr, body: &BlockIr, span: Span) -> R<()> {
+        if let ExprKind::Range {
+            from,
+            to: Some(to),
+            inclusive,
+        } = &iter.kind
+        {
+            match from {
+                Some(f) => {
+                    self.expr(f)?;
+                    self.emit(Op::ExpectInt, 0, 0, f.span)?;
+                }
+                None => self.konst(HotVal::Int(0), iter.span)?,
+            }
+            self.expr(to)?;
+            self.emit(Op::ExpectInt, 1, 0, to.span)?;
+            self.emit(Op::IterStart, 1 + u8::from(*inclusive), 0, iter.span)?;
+            self.depth -= 2;
+        } else {
+            self.expr(iter)?;
+            self.emit(Op::IterStart, 0, 0, iter.span)?;
+            self.depth -= 1;
+        }
+        let top = self.jump(Op::IterNext, 0, span);
+        self.depth += 1;
+        let depth = self.depth - 1;
+        self.loops.push(LoopCtx {
+            kind: LoopKind::For,
+            depth,
+            continue_to: top,
+            breaks: Vec::new(),
+        });
+        self.scopes.push(Vec::new());
+        match pat {
+            PatIr::Ident { name, sub: None } if !self.is_scope_const(name) => {
+                self.pat_mark = self.scopes.last().map_or(0, Vec::len);
+                let slot = self.bind(name, None)?;
+                self.emit(Op::StoreLocal, 0, slot as u32, span)?;
+                self.depth -= 1;
+            }
+            _ => {
+                let p = self.pattern(pat)?;
+                self.pats.push(p);
+                let pix = (self.pats.len() - 1) as u32;
+                self.emit(Op::Match, 0, pix, span)?;
+                let ok = self.jump(Op::ShortCircuit, 1, span);
+                self.depth -= 1;
+                self.fail("`for` pattern did not match", span)?;
+                let at = self.here();
+                self.patch(ok, at)?;
+                self.emit(Op::Pop, 0, 0, span)?;
+            }
+        }
+        self.block(body)?;
+        self.emit(Op::Pop, 0, 0, span)?;
+        self.depth -= 1;
+        self.scopes.pop();
+        self.emit(Op::Jump, 0, top as u32, span)?;
+        let done = self.here();
+        self.patch(top, done)?;
+        self.unit(span)?;
+        self.end_loop()
+    }
+
+    fn match_expr(&mut self, scrut: &ExprIr, arms: &[ArmIr], span: Span) -> R<()> {
+        self.expr(scrut)?;
+        let mut to_end = Vec::new();
+        for arm in arms {
+            self.scopes.push(Vec::new());
+            let p = self.pattern(&arm.pat)?;
+            self.pats.push(p);
+            let pix = (self.pats.len() - 1) as u32;
+            self.emit(Op::MatchProbe, 0, pix, arm.body.span)?;
+            let next = self.jump(Op::JumpIfFalse, 0, arm.body.span);
+            let mut next_guard = None;
+            if let Some(g) = &arm.guard {
+                self.expr(g)?;
+                next_guard = Some(self.jump(Op::JumpIfFalse, 1, g.span));
+                self.depth -= 1;
+            }
+            self.expr(&arm.body)?;
+            self.emit(Op::Squash, 0, 1, arm.body.span)?;
+            self.depth -= 1;
+            to_end.push(self.jump(Op::Jump, 0, arm.body.span));
+            self.scopes.pop();
+            let at = self.here();
+            self.patch(next, at)?;
+            if let Some(j) = next_guard {
+                self.patch(j, at)?;
+            }
+        }
+        self.fail("non-exhaustive `match`: no arm matched value", span)?;
+        let end = self.here();
+        for j in to_end {
+            self.patch(j, end)?;
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, func: &ExprIr, args: &[ExprIr], span: Span) -> R<()> {
+        let argc = self.argc(args.len(), span)?;
+        for a in args {
+            self.expr(a)?;
+        }
+        if let ExprKind::Path(segs) = &func.kind {
+            let local = if segs.len() == 1 {
+                self.local(&segs[0])
+            } else {
+                None
+            };
+            let arg_locals = args
+                .iter()
+                .map(|a| mut_ref_target(a).and_then(|v| self.local(v)))
+                .collect();
+            self.calls.push(CallDesc {
+                path: Rc::from(segs.as_slice()),
+                local,
+                arg_locals,
+            });
+            let ix = (self.calls.len() - 1) as u32;
+            self.emit(Op::Call, argc, ix, span)?;
+            self.depth += 1 - i32::from(argc);
+            return Ok(());
+        }
+        self.expr(func)?;
+        self.emit(Op::CallValue, argc, 0, span)?;
+        self.depth -= i32::from(argc);
+        Ok(())
+    }
+
+    fn method_call(
+        &mut self,
+        recv: &ExprIr,
+        method: &str,
+        args: &[ExprIr],
+        turbofish: Option<&str>,
+        span: Span,
+    ) -> R<()> {
+        let argc = self.argc(args.len(), span)?;
+        let mut_local = if MUT_METHODS.contains(&method) {
+            unwrap_deref_var(recv).and_then(|v| self.local(v))
+        } else {
+            None
+        };
+        if mut_local.is_none() {
+            self.expr(recv)?;
+        }
+        for a in args {
+            self.expr(a)?;
+        }
+        self.methods.push(MethodDesc {
+            name: Rc::from(method),
+            turbofish: turbofish.map(Rc::from),
+            mut_local,
+        });
+        let ix = (self.methods.len() - 1) as u32;
+        self.emit(Op::CallMethod, argc, ix, span)?;
+        if mut_local.is_some() {
+            self.depth += 1 - i32::from(argc);
+        } else {
+            self.depth -= i32::from(argc);
+        }
+        Ok(())
+    }
+
+    fn assign(&mut self, op: Option<BinOp>, target: &ExprIr, value: &ExprIr, span: Span) -> R<()> {
+        self.expr(value)?;
+        let mut t = target;
+        while let ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } = &t.kind
+        {
+            t = expr;
+        }
+        match &t.kind {
+            ExprKind::Path(segs) if segs.len() == 1 => {
+                let Some(slot) = self.local(&segs[0]) else {
+                    let msg = match op {
+                        Some(_) => format!("unknown variable `{}`", segs[0]),
+                        None => format!("cannot assign to unknown variable `{}`", segs[0]),
+                    };
+                    self.fail(&msg, span)?;
+                    return Ok(());
+                };
+                if let Some(op) = op {
+                    self.emit(Op::LoadLocal, 0, slot as u32, span)?;
+                    self.emit(Op::Binary, binop_ix(op), 1, span)?;
+                }
+                self.emit(Op::StoreLocal, 0, slot as u32, span)?;
+                self.emit(Op::Unit, 0, 0, span)?;
+                Ok(())
+            }
+            ExprKind::Field { base, member } => {
+                let mut b = base.as_ref();
+                while let ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr,
+                } = &b.kind
+                {
+                    b = expr;
+                }
+                let Some(var) = b.as_var() else {
+                    self.fail("unsupported nested field assignment", span)?;
+                    return Ok(());
+                };
+                if let Some(op) = op {
+                    self.expr(target_field_read(base, member, t.span).as_ref())?;
+                    self.emit(Op::Binary, binop_ix(op), 1, span)?;
+                    self.depth -= 1;
+                }
+                let Some(slot) = self.local(var) else {
+                    self.fail(&format!("cannot assign field `.{member}` on `{var}`"), span)?;
+                    return Ok(());
+                };
+                self.fields.push(FieldDesc {
+                    name: Rc::from(member.as_str()),
+                    local: Some(slot),
+                    known: None,
+                    ic: RefCell::new(None),
+                });
+                let ix = (self.fields.len() - 1) as u32;
+                self.emit(Op::StoreField, 0, ix, span)?;
+                self.emit(Op::Unit, 0, 0, span)?;
+                Ok(())
+            }
+            _ => {
+                self.fail("unsupported assignment target", span)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn closure(
+        &mut self,
+        params: &[PatIr],
+        body: &ExprIr,
+        captures: &[String],
+        span: Span,
+    ) -> R<()> {
+        let caps: Vec<(String, u16)> = captures
+            .iter()
+            .filter_map(|n| self.local(n).map(|s| (n.clone(), s)))
+            .collect();
+        let mut g = Gen::new(
+            self.ctx,
+            Rc::from(format!("{}::{{closure}}", self.name)),
+            span,
+        );
+        g.scopes.push(Vec::new());
+        let mut destructure = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            match p {
+                PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
+                    let slot = g.new_slot(name)?;
+                    g.scopes[0].push((name.clone(), slot, None));
+                    if i == 0 {
+                        g.first_param_slot = Some(slot);
+                    }
+                }
+                other => {
+                    let slot = g.new_slot(&format!("<arg {i}>"))?;
+                    destructure.push((slot, other.clone()));
+                }
+            }
+        }
+        g.nparams = params.len() as u16;
+        for (name, parent_slot) in &caps {
+            let slot = g.new_slot(name)?;
+            g.scopes[0].push((
+                name.clone(),
+                slot,
+                self.lookup(name).and_then(|b| b.2.clone()),
+            ));
+            g.captures.push(*parent_slot);
+        }
+        for (slot, pat) in destructure {
+            g.emit(Op::LoadLocal, 0, slot as u32, span)?;
+            g.depth += 1;
+            let p = g.pattern(&pat)?;
+            g.pats.push(p);
+            let pix = (g.pats.len() - 1) as u32;
+            g.emit(Op::Match, 0, pix, span)?;
+            let ok = g.jump(Op::ShortCircuit, 1, span);
+            g.depth -= 1;
+            g.fail("closure parameter pattern did not match", span)?;
+            let at = g.here();
+            g.patch(ok, at)?;
+            g.emit(Op::Pop, 0, 0, span)?;
+        }
+        g.expr(body)?;
+        g.emit(Op::Return, 0, 0, body.span)?;
+        let proto = g.finish()?;
+        self.protos.push(Rc::new(proto));
+        let ix = (self.protos.len() - 1) as u32;
+        self.emit(Op::MakeClosure, 0, ix, span)?;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn format(&mut self, mac: &str, fmt: &FormatIr, span: Span) -> R<()> {
+        for a in &fmt.args {
+            self.expr(a)?;
+        }
+        for (_, a) in &fmt.named {
+            self.expr(a)?;
+        }
+        let mut names = Vec::new();
+        for piece in &fmt.pieces {
+            if let FmtPiece::Arg(arg) = piece {
+                if let FmtRef::Name(n) = &arg.arg {
+                    let r = if let Some(i) = fmt.named.iter().position(|(k, _)| k == n) {
+                        NameRef::Named(i)
+                    } else if let Some(slot) = self.local(n) {
+                        NameRef::Local(slot)
+                    } else {
+                        NameRef::Global(Rc::from(vec![n.clone()]))
+                    };
+                    names.push(r);
+                }
+            }
+        }
+        self.formats.push(FormatDesc {
+            mac: Rc::from(mac),
+            pieces: fmt.pieces.clone(),
+            npos: fmt.args.len(),
+            nnamed: fmt.named.len(),
+            names,
+        });
+        let ix = (self.formats.len() - 1) as u32;
+        self.emit(Op::Format, 0, ix, span)?;
+        self.depth += 1 - (fmt.args.len() + fmt.named.len()) as i32;
+        Ok(())
+    }
+}
+
+/// `base.member` as an expression, to read a field before a compound assignment.
+fn target_field_read(base: &ExprIr, member: &str, span: Span) -> Box<ExprIr> {
+    Box::new(ExprIr {
+        kind: ExprKind::Field {
+            base: Box::new(base.clone()),
+            member: member.to_string(),
+        },
+        span,
+    })
+}
+
+fn lit_value(l: &LitIr) -> HotVal {
+    match l {
+        LitIr::Int(i) => HotVal::Int(*i),
+        LitIr::Float(f) => HotVal::Float(*f),
+        LitIr::Str(s) => HotVal::str(s),
+        LitIr::Bool(b) => HotVal::Bool(*b),
+        LitIr::Char(c) => HotVal::Char(*c),
+    }
+}
+
+/// The operator numbered `a` in a `Binary` instruction.
+pub(crate) const BINOPS: &[BinOp] = &[
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::Div,
+    BinOp::Rem,
+    BinOp::And,
+    BinOp::Or,
+    BinOp::Eq,
+    BinOp::Ne,
+    BinOp::Lt,
+    BinOp::Le,
+    BinOp::Gt,
+    BinOp::Ge,
+    BinOp::BitAnd,
+    BinOp::BitOr,
+    BinOp::BitXor,
+    BinOp::Shl,
+    BinOp::Shr,
+];
+
+fn binop_ix(op: BinOp) -> u8 {
+    BINOPS.iter().position(|o| *o == op).unwrap_or(0) as u8
+}
+
+fn mut_ref_target(arg: &ExprIr) -> Option<&str> {
+    match &arg.kind {
+        ExprKind::Ref(inner) => unwrap_deref_var(inner),
+        _ => unwrap_deref_var(arg),
+    }
+}
+
+fn unwrap_deref_var(expr: &ExprIr) -> Option<&str> {
+    let mut cur = expr;
+    while let ExprKind::Unary {
+        op: UnOp::Deref,
+        expr,
+    } = &cur.kind
+    {
+        cur = expr;
+    }
+    cur.as_var()
+}

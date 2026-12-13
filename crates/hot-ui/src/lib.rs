@@ -34,17 +34,17 @@ pub mod eval;
 mod fmtspec;
 #[cfg(feature = "vm")]
 pub mod intern;
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub mod ir;
 #[cfg(feature = "vm")]
 pub mod limits;
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub mod lower;
 #[cfg(feature = "dev")]
 pub mod registry;
 #[cfg(feature = "vm")]
 pub(crate) mod rt;
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub mod scope;
 #[cfg(feature = "vm")]
 pub mod types;
@@ -56,7 +56,9 @@ pub mod watcher;
 pub use callback::{ErasedCallback, HotCallback};
 pub use hot_ui_macros::*;
 pub use slots::HotSlots;
-pub use value::{EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal, StructVal};
+pub use value::{
+    EnumFields, HotAction, HotVal, HotValue, LocalStateHandle, OpaqueVal, StructShape, StructVal,
+};
 
 #[cfg(feature = "vm")]
 pub use backend::{Ctx, HostTable, HotClosure, HotWidget, RtVal, UiBackend, WidgetPlugin};
@@ -75,7 +77,7 @@ pub use registry::{
     all_diagnostics, latest_diagnostic, resolve_source_path, status, wake_channel, HotFnMeta,
     HotRegistry, HotStatus, HotWakeEvent, WakeHandler, WakeNext, WakeReceiver, WakeSender,
 };
-#[cfg(feature = "dev")]
+#[cfg(feature = "vm")]
 pub use scope::FileScope;
 #[cfg(feature = "dev")]
 pub use watcher::{start_watching, watch_extra_file, WatchConfig};

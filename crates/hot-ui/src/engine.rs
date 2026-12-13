@@ -1,5 +1,356 @@
-//! The engine.
-/// x
-pub struct HotEngine;
-/// x
-pub struct ModuleId;
+//! [`HotEngine`]: the compiler and VM embedded in a host, running modules given as source text.
+//!
+//! An engine holds named modules. Each module is Rust source: free functions, `const`s, structs
+//! and enums (with `#[derive(Default)]` and `#[default]`), inherent `impl` blocks and trait
+//! `impl` blocks used as plain method bundles (`impl RenderOnce for Card { fn render(self, ..) }`).
+//! Nothing needs a compiled counterpart. Modules call each other by path (`theme::accent()`) or
+//! through `use` (`use theme::accent;`).
+//!
+//! [`HotEngine::upsert_module`] replaces a module atomically: when the new source does not parse
+//! (or breaks the sandbox) the previous version stays live and the errors are returned. Changed
+//! type declarations get new type ids; values built from the old version can be carried over with
+//! [`HotEngine::migrate_value`].
+//!
+//! Running borrows the engine immutably: [`HotEngine::call`] runs a function and returns its
+//! value, [`HotEngine::render`] also turns it into the backend's element. Closures a run hands to
+//! the backend (event handlers) keep the module version they were created in, and run later
+//! through [`crate::Ctx::call_closure`].
+//!
+//! ```
+//! use hot_ui::{EvalLimits, HotEngine, HotVal};
+//! # use hot_ui::{Ctx, HostTable, HotDiagnostic, LocalStateHandle, RtVal, UiBackend};
+//! # #[derive(Clone)] struct NoUi(std::rc::Rc<HostTable<NoUi>>);
+//! # impl UiBackend for NoUi {
+//! #     type Window = (); type Cx = (); type Node = (); type Element = String; type State = ();
+//! #     fn host(&self) -> &HostTable<Self> { &self.0 }
+//! #     fn call_fn(&self, _: &[String], _: Vec<RtVal<Self>>, _: &mut Ctx<'_, Self>) -> Result<Option<RtVal<Self>>, String> { Ok(None) }
+//! #     fn node_method(&self, _: (), m: &str, _: Vec<RtVal<Self>>, _: &mut Ctx<'_, Self>) -> Result<RtVal<Self>, String> { Err(format!("unknown method {m}")) }
+//! #     fn into_element(&self, v: RtVal<Self>, _: &mut Ctx<'_, Self>) -> Result<String, String> { Ok(format!("{:?}", v.as_hot())) }
+//! #     fn empty_element(&self, _: &mut Ctx<'_, Self>) -> String { String::new() }
+//! #     fn use_keyed_state(&self, _: &LocalStateHandle, _: HotVal, _: &mut Ctx<'_, Self>) {}
+//! #     fn read_state(&self, _: &(), _: &mut Ctx<'_, Self>) -> HotVal { HotVal::Unit }
+//! #     fn write_state(&self, _: &(), _: HotVal, _: bool, _: &mut Ctx<'_, Self>) {}
+//! #     fn error_element(&self, d: &HotDiagnostic, _: &mut Ctx<'_, Self>) -> String { d.one_line() }
+//! #     fn value_method(&self, _: &HotVal, _: &str, _: Vec<RtVal<Self>>, _: &mut Ctx<'_, Self>) -> Result<Option<RtVal<Self>>, String> { Ok(None) }
+//! #     fn known_methods(&self) -> Vec<&'static str> { Vec::new() }
+//! # }
+//! # let backend = NoUi(std::rc::Rc::new(HostTable::new()));
+//! let mut engine = HotEngine::new(EvalLimits::DEFAULT);
+//! engine
+//!     .upsert_module("math", "pub fn total(xs: Vec<i64>) -> i64 { xs.iter().sum() }")
+//!     .unwrap();
+//! let v = engine
+//!     .call(&backend, "math", "total", vec![RtVal::Data(HotVal::list(vec![HotVal::Int(2), HotVal::Int(3)]))], None, None, &mut ())
+//!     .unwrap();
+//! assert_eq!(v.as_hot(), Some(&HotVal::Int(5)));
+//! ```
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
+use crate::backend::{Ctx, RtVal, UiBackend};
+use crate::compiler::{sandbox_violations, CompileConfig, CompileDiag};
+use crate::diag::HotDiagnostic;
+use crate::limits::EvalLimits;
+use crate::slots::HotSlots;
+use crate::types::TypeRegistry;
+use crate::value::HotVal;
+use crate::vm::{EngineShared, Origin, VmModule};
+
+/// The id of a module of a [`HotEngine`] (stable across upserts of the same name).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModuleId(pub u32);
+
+/// An embedded compiler and VM with its modules. See the [module docs](self).
+pub struct HotEngine {
+    config: CompileConfig,
+    shared: Rc<EngineShared>,
+    ids: FxHashMap<Rc<str>, ModuleId>,
+}
+
+impl HotEngine {
+    /// An engine without modules, running under `limits`.
+    pub fn new(limits: EvalLimits) -> Self {
+        Self::with_config(limits, CompileConfig::default())
+    }
+
+    /// An engine compiling with `config` (for example [`CompileConfig::sandboxed`]).
+    pub fn with_config(limits: EvalLimits, config: CompileConfig) -> Self {
+        HotEngine {
+            config,
+            shared: Rc::new(EngineShared {
+                modules: Default::default(),
+                limits: std::cell::Cell::new(limits),
+                types: Default::default(),
+                errors: Default::default(),
+            }),
+            ids: FxHashMap::default(),
+        }
+    }
+
+    /// The limits runs use.
+    pub fn limits(&self) -> EvalLimits {
+        self.shared.limits.get()
+    }
+
+    /// Changes the limits for runs that start afterwards (closures created earlier included).
+    pub fn set_limits(&mut self, limits: EvalLimits) {
+        self.shared.limits.set(limits);
+    }
+
+    /// The compile configuration.
+    pub fn config(&self) -> CompileConfig {
+        self.config
+    }
+
+    /// Adds or replaces module `name` with `source`. On error the previous version (if any)
+    /// stays live and every error found is returned.
+    pub fn upsert_module(
+        &mut self,
+        name: &str,
+        source: &str,
+    ) -> Result<ModuleId, Vec<CompileDiag>> {
+        let file = syn::parse_file(source).map_err(|e| {
+            let start = e.span().start();
+            vec![CompileDiag {
+                module: name.to_string(),
+                line: start.line as u32,
+                column: start.column as u32 + 1,
+                message: format!("syntax error: {e}"),
+                hint: None,
+            }]
+        })?;
+        if self.config.sandboxed {
+            let errs = sandbox_violations(name, &file);
+            if !errs.is_empty() {
+                return Err(errs);
+            }
+        }
+        let path = PathBuf::from(format!("{name}.rs"));
+        let scope = crate::lower::lower_module_scope(&path, &file);
+        let mut uses = FxHashMap::default();
+        let mut declared = Vec::new();
+        collect_items(&file.items, &mut uses, &mut declared);
+        {
+            let mut types = self.shared.types.borrow_mut();
+            for old in types.names_in(name) {
+                if !declared
+                    .iter()
+                    .any(|i| item_name(i).as_deref() == Some(&*old))
+                {
+                    types.remove(name, &old);
+                }
+            }
+            for item in &declared {
+                types.declare(name, item);
+            }
+        }
+        let has_types = !declared.is_empty();
+        let rc_name: Rc<str> = Rc::from(name);
+        let module = Rc::new(VmModule::new(
+            rc_name.clone(),
+            Arc::new(scope),
+            Origin::Engine(self.shared.clone()),
+            uses,
+            has_types,
+        ));
+        self.shared
+            .modules
+            .borrow_mut()
+            .insert(rc_name.clone(), module);
+        let next = ModuleId(self.ids.len() as u32);
+        Ok(*self.ids.entry(rc_name).or_insert(next))
+    }
+
+    /// The id of module `name`.
+    pub fn module_id(&self, name: &str) -> Option<ModuleId> {
+        self.ids.get(name).copied()
+    }
+
+    /// The names of the modules.
+    pub fn module_names(&self) -> Vec<String> {
+        self.shared
+            .modules
+            .borrow()
+            .keys()
+            .map(|k| k.to_string())
+            .collect()
+    }
+
+    /// The declared types of every module.
+    pub fn with_types<T>(&self, f: impl FnOnce(&TypeRegistry) -> T) -> T {
+        f(&self.shared.types.borrow())
+    }
+
+    /// Carries a value built from an older version of a declared struct over to the newest
+    /// version, field by field by name (see [`TypeRegistry::migrate_value`]).
+    pub fn migrate_value(&self, value: &HotVal) -> HotVal {
+        self.shared.types.borrow().migrate_value(value)
+    }
+
+    /// The errors of closures that failed in callbacks since the last call, oldest first.
+    pub fn take_callback_errors(&self) -> Vec<HotDiagnostic> {
+        std::mem::take(&mut *self.shared.errors.borrow_mut())
+    }
+
+    /// A readable listing of the bytecode of function `fn_name` (`name` or `Type::name`) of
+    /// `module`.
+    pub fn disassemble(&self, module: &str, fn_name: &str) -> Result<String, HotDiagnostic> {
+        let m = self.module(module)?;
+        m.disassemble(fn_name)
+            .unwrap_or_else(|| Err(self.missing(module, fn_name)))
+    }
+
+    fn module(&self, name: &str) -> Result<Rc<VmModule>, HotDiagnostic> {
+        self.shared
+            .modules
+            .borrow()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| HotDiagnostic {
+                file: PathBuf::from(format!("{name}.rs")),
+                line: 1,
+                col: 1,
+                message: format!("no module `{name}`"),
+                hint: None,
+            })
+    }
+
+    fn missing(&self, module: &str, fn_name: &str) -> HotDiagnostic {
+        HotDiagnostic {
+            file: PathBuf::from(format!("{module}.rs")),
+            line: 1,
+            col: 1,
+            message: format!("no function `{fn_name}` in module `{module}`"),
+            hint: None,
+        }
+    }
+
+    /// Runs function `fn_name` (`name` or `Type::name`) of `module` with `args` as one render
+    /// pass and returns its value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call<B: UiBackend>(
+        &self,
+        backend: &B,
+        module: &str,
+        fn_name: &str,
+        args: Vec<RtVal<B>>,
+        slots: Option<&mut HotSlots<B::Element>>,
+        window: Option<&mut B::Window>,
+        cx: &mut B::Cx,
+    ) -> Result<RtVal<B>, HotDiagnostic> {
+        let m = self.module(module)?;
+        let segs: Vec<String> = fn_name.split("::").map(str::to_string).collect();
+        let ir = match m.scope.resolve_fn(&segs) {
+            Some(Ok(ir)) => ir.clone(),
+            Some(Err(why)) => {
+                return Err(HotDiagnostic {
+                    file: m.file.to_path_buf(),
+                    line: why.span.line,
+                    col: why.span.col,
+                    message: format!("`{fn_name}` cannot run: {}", why.reason),
+                    hint: None,
+                })
+            }
+            None => return Err(self.missing(module, fn_name)),
+        };
+        crate::vm::run_fn(backend, &m, &ir, args, slots, window, cx)
+    }
+
+    /// Like [`HotEngine::call`], then turns the value into the backend's element.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render<B: UiBackend>(
+        &self,
+        backend: &B,
+        module: &str,
+        fn_name: &str,
+        args: Vec<RtVal<B>>,
+        slots: Option<&mut HotSlots<B::Element>>,
+        mut window: Option<&mut B::Window>,
+        cx: &mut B::Cx,
+    ) -> Result<B::Element, HotDiagnostic> {
+        let v = self.call(
+            backend,
+            module,
+            fn_name,
+            args,
+            slots,
+            window.as_deref_mut(),
+            cx,
+        )?;
+        let mut ctx = Ctx {
+            window,
+            cx,
+            backend,
+        };
+        backend
+            .into_element(v, &mut ctx)
+            .map_err(|msg| HotDiagnostic {
+                file: PathBuf::from(format!("{module}.rs")),
+                line: 1,
+                col: 1,
+                message: msg,
+                hint: None,
+            })
+    }
+}
+
+fn item_name(item: &syn::Item) -> Option<String> {
+    match item {
+        syn::Item::Struct(s) => Some(s.ident.to_string()),
+        syn::Item::Enum(e) => Some(e.ident.to_string()),
+        _ => None,
+    }
+}
+
+fn collect_items(
+    items: &[syn::Item],
+    uses: &mut FxHashMap<String, Vec<String>>,
+    declared: &mut Vec<syn::Item>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Use(u) => collect_use(&u.tree, &mut Vec::new(), uses),
+            syn::Item::Struct(_) | syn::Item::Enum(_) => declared.push(item.clone()),
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_items(inner, uses, declared);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_use(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    out: &mut FxHashMap<String, Vec<String>>,
+) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.clone();
+            full.push(n.ident.to_string());
+            out.insert(n.ident.to_string(), full);
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.clone();
+            full.push(r.ident.to_string());
+            out.insert(r.rename.to_string(), full);
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                collect_use(t, prefix, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}

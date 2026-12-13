@@ -30,17 +30,22 @@ pub struct EvalLimits {
     /// Bytes in one string built by `format!`, `.repeat(..)`, `.push_str(..)`, `+` and the
     /// like, checked before the string is allocated. Default: 262,144.
     pub max_string_bytes: usize,
+    /// Approximate bytes of lists, strings, structs and closures one run of the bytecode VM may
+    /// allocate in all, counted as they are built. Default: 64 MiB. The tree-walking interpreter
+    /// does not count it.
+    pub max_heap_bytes: usize,
 }
 
 impl EvalLimits {
     /// The defaults: 100,000 render operations, 250,000 callback operations, call depth 64,
-    /// 16,384 items per collection and 262,144 bytes per string.
+    /// 16,384 items per collection, 262,144 bytes per string and 64 MiB of heap per run.
     pub const DEFAULT: EvalLimits = EvalLimits {
         max_render_ops: 100_000,
         max_callback_ops: 250_000,
         max_call_depth: 64,
         max_collection_len: 16_384,
         max_string_bytes: 262_144,
+        max_heap_bytes: 64 * 1024 * 1024,
     };
 }
 
@@ -99,6 +104,15 @@ pub enum HotEvalError {
         /// The limit.
         max: usize,
     },
+    /// A run of the bytecode VM allocated more than [`EvalLimits::max_heap_bytes`] in all.
+    HeapLimitExceeded {
+        /// The expression whose allocation went over.
+        span: Span,
+        /// The approximate bytes the run would have allocated (saturated at `u128::MAX`).
+        requested: u128,
+        /// The limit.
+        max: usize,
+    },
 }
 
 impl HotEvalError {
@@ -108,7 +122,8 @@ impl HotEvalError {
             HotEvalError::FuelExhausted { span, .. }
             | HotEvalError::CallDepthExceeded { span, .. }
             | HotEvalError::CollectionLimitExceeded { span, .. }
-            | HotEvalError::StringLimitExceeded { span, .. } => *span,
+            | HotEvalError::StringLimitExceeded { span, .. }
+            | HotEvalError::HeapLimitExceeded { span, .. } => *span,
         }
     }
 
@@ -126,6 +141,7 @@ impl HotEvalError {
             HotEvalError::CallDepthExceeded { .. } => "max_call_depth",
             HotEvalError::CollectionLimitExceeded { .. } => "max_collection_len",
             HotEvalError::StringLimitExceeded { .. } => "max_string_bytes",
+            HotEvalError::HeapLimitExceeded { .. } => "max_heap_bytes",
         }
     }
 
@@ -176,6 +192,10 @@ impl fmt::Display for HotEvalError {
             HotEvalError::StringLimitExceeded { requested, max, .. } => write!(
                 f,
                 "limit exceeded: string length ({requested} bytes requested, at most {max})"
+            ),
+            HotEvalError::HeapLimitExceeded { requested, max, .. } => write!(
+                f,
+                "limit exceeded: heap ({requested} bytes allocated in this run, at most {max})"
             ),
         }
     }

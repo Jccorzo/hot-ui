@@ -10,12 +10,81 @@ use std::sync::Arc;
 
 /// Backing payload of [`HotVal::Struct`], shared behind an [`Rc`] so reading a struct or its
 /// fields avoids deep-cloning nested lists and sub-structs.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// A struct built from a type the engine knows also carries that type's [`StructShape`], so a
+/// field read can go straight to its slot; a struct without one is read by field name.
+#[derive(Clone, Debug)]
 pub struct StructVal {
     /// The type's name, without its path.
     pub name: Rc<str>,
     /// Fields in declaration order.
     pub fields: Vec<(Rc<str>, HotVal)>,
+    shape: Option<Rc<StructShape>>,
+}
+
+impl PartialEq for StructVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.fields == other.fields
+    }
+}
+
+impl StructVal {
+    /// A struct value read by field name.
+    pub fn new(name: impl Into<Rc<str>>, fields: Vec<(Rc<str>, HotVal)>) -> Self {
+        StructVal {
+            name: name.into(),
+            fields,
+            shape: None,
+        }
+    }
+
+    /// A struct value of a declared type: `fields` must be in the order of `shape`.
+    pub fn with_shape(shape: Rc<StructShape>, fields: Vec<HotVal>) -> Self {
+        let fields = shape.names.iter().cloned().zip(fields).collect();
+        StructVal {
+            name: shape.type_name.clone(),
+            fields,
+            shape: Some(shape),
+        }
+    }
+
+    /// The shape of the declared type this value was built from, if any.
+    pub fn shape(&self) -> Option<&Rc<StructShape>> {
+        self.shape.as_ref()
+    }
+
+    /// The field at `index` when this value has `shape` and that slot holds the field `name`
+    /// expects: the guarded fast path of an indexed field read. `None` sends the reader to the
+    /// by-name lookup, so a stale index never reads a wrong slot.
+    pub fn field_at(&self, shape: &Rc<StructShape>, index: usize) -> Option<&HotVal> {
+        let mine = self.shape.as_ref()?;
+        if !Rc::ptr_eq(mine, shape) {
+            return None;
+        }
+        let (name, val) = self.fields.get(index)?;
+        let expected = shape.names.get(index)?;
+        (Rc::ptr_eq(name, expected) || name == expected).then_some(val)
+    }
+}
+
+/// The layout of a struct type declared in interpreted code: its type id and its field names in
+/// slot order. Two values share a shape exactly when they were built from the same version of
+/// the same declaration.
+#[derive(Debug)]
+pub struct StructShape {
+    /// The id of the declaration version (see `hot_ui::types::TypeId`).
+    pub type_id: u32,
+    /// The type's name, without its path.
+    pub type_name: Rc<str>,
+    /// Field names in slot order.
+    pub names: Box<[Rc<str>]>,
+}
+
+impl StructShape {
+    /// The slot of field `name`.
+    pub fn index_of(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| &**n == name)
+    }
 }
 
 /// A value of an interpreted view: plain data, or a host value carried through opaquely.
@@ -89,10 +158,7 @@ impl HotVal {
 
     /// An `Rc`-backed struct value.
     pub fn new_struct(name: impl Into<Rc<str>>, fields: Vec<(Rc<str>, HotVal)>) -> Self {
-        HotVal::Struct(Rc::new(StructVal {
-            name: name.into(),
-            fields,
-        }))
+        HotVal::Struct(Rc::new(StructVal::new(name, fields)))
     }
 
     /// `Some(v)`.

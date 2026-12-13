@@ -180,6 +180,162 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     }
 }
 
+/// `Some`, `Ok`, `String::new`, `f32::from` and the other std constructors; gives the
+/// arguments back when `segs` is not one of them.
+pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    segs: &[String],
+    args: Vec<RtVal<B>>,
+    span: Span,
+) -> EResult<Result<RtVal<B>, Vec<RtVal<B>>>, B> {
+    let last = segs.last().map(String::as_str).unwrap_or("");
+    // Built-in constructors & std helpers.
+    if (segs.len() == 1 && last == "Some")
+        || (segs.len() == 2 && segs[0] == "Option" && last == "Some")
+    {
+        let v = args
+            .into_iter()
+            .next()
+            .ok_or_else(|| Flow::Err(rt.diag(span, "`Some` expects 1 argument", None)))?;
+        return Ok(Ok(pack_opt(Some(v))));
+    }
+    if (segs.len() == 1 && (last == "Ok" || last == "Err"))
+        || (segs.len() == 2 && segs[0] == "Result" && (last == "Ok" || last == "Err"))
+    {
+        let v = args
+            .into_iter()
+            .next()
+            .ok_or_else(|| Flow::Err(rt.diag(span, format!("`{last}` expects 1 argument"), None)))?
+            .into_hot()
+            .map_err(|o| {
+                Flow::Err(rt.diag(
+                    span,
+                    format!("`{last}` expects plain data, got {}", o.kind_name()),
+                    None,
+                ))
+            })?;
+        return Ok(Ok(RtVal::Data(HotVal::Enum {
+            ty: Rc::from("Result"),
+            variant: Rc::from(last),
+            fields: EnumFields::Tuple(vec![v]),
+        })));
+    }
+    if segs.len() == 2 && segs[0] == "String" && last == "new" {
+        return Ok(Ok(RtVal::Data(HotVal::str(""))));
+    }
+    if segs.len() == 2 && segs[0] == "String" && last == "from" {
+        let s = args
+            .first()
+            .and_then(RtVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        return Ok(Ok(RtVal::Data(HotVal::str(s))));
+    }
+    if segs.len() == 2 && segs[0] == "Vec" && last == "new" {
+        return Ok(Ok(RtVal::Data(HotVal::list(Vec::new()))));
+    }
+    if segs.len() == 2 && segs[0] == "Default" && last == "default" {
+        return Ok(Ok(RtVal::Data(HotVal::Unit)));
+    }
+    if segs.len() == 2 && last == "from" {
+        match segs[0].as_str() {
+            "f32" | "f64" => {
+                let v = args
+                    .first()
+                    .and_then(RtVal::as_hot)
+                    .ok_or_else(|| Flow::Err(rt.diag(span, "`f32::from` expects a value", None)))?;
+                let f = match v {
+                    HotVal::Bool(b) => f64::from(u8::from(*b)),
+                    other => other.as_float().ok_or_else(|| {
+                        Flow::Err(rt.diag(
+                            span,
+                            format!("cannot convert {} to float", other.type_name()),
+                            None,
+                        ))
+                    })?,
+                };
+                return Ok(Ok(RtVal::Data(HotVal::Float(f))));
+            }
+            "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
+                let v = args.first().and_then(RtVal::as_hot).ok_or_else(|| {
+                    Flow::Err(rt.diag(span, format!("`{}::from` expects a value", segs[0]), None))
+                })?;
+                let i = match v {
+                    HotVal::Int(n) => *n,
+                    HotVal::Bool(b) => i64::from(*b),
+                    HotVal::Char(c) => i64::from(*c as u32),
+                    other => {
+                        return rt.err(
+                            span,
+                            format!("cannot convert {} to {}", other.type_name(), segs[0]),
+                        );
+                    }
+                };
+                return Ok(Ok(RtVal::Data(HotVal::Int(i))));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Err(args))
+}
+
+#[inline(never)]
+pub(crate) fn ctor_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    segs: &[String],
+    args: Vec<RtVal<B>>,
+    span: Span,
+) -> EResult<RtVal<B>, B> {
+    let last = segs.last().map(String::as_str).unwrap_or("");
+    if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        let ty = if segs.len() >= 2 {
+            segs[segs.len() - 2].as_str()
+        } else {
+            ""
+        };
+        let mut hot_args = Vec::with_capacity(args.len());
+        for a in args {
+            hot_args.push(a.into_hot().map_err(|o| {
+                Flow::Err(rt.diag(
+                    span,
+                    format!("enum variant `{last}` expects data, got {}", o.kind_name()),
+                    None,
+                ))
+            })?);
+        }
+        return Ok(RtVal::Data(HotVal::Enum {
+            ty: Rc::from(ty),
+            variant: Rc::from(last),
+            fields: EnumFields::Tuple(hot_args),
+        }));
+    }
+    let backend = rt.backend();
+    let mut ctx = rt.ctx();
+    match backend.call_fn(segs, args, &mut ctx) {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            let joined = segs.join("::");
+            let hint = fn_hint(rt, &joined);
+            rt.err_hint(span, format!("unknown function `{joined}`"), hint)
+        }
+        Err(m) => rt.err(span, m),
+    }
+}
+
+pub(crate) fn fn_hint<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &R,
+    typo: &str,
+) -> Option<String> {
+    let backend_fns = rt.backend().known_fns();
+    let host_fns = rt.backend().host().function_names();
+    let candidates = backend_fns
+        .iter()
+        .copied()
+        .chain(host_fns.iter().map(String::as_str));
+    closest_match(typo, candidates).map(|s| format!("Did you mean `{s}(...)`?"))
+}
+
 /// Calls a closure from outside a run (an event handler, a `.hover` style closure) on the engine
 /// that created it.
 pub(crate) fn call_closure_any<B: UiBackend>(
@@ -1623,7 +1779,10 @@ pub(crate) fn apply_binop<B: UiBackend>(
         BinOp::Gt => HotVal::Bool(l > r),
         BinOp::Ge => HotVal::Bool(l >= r),
         BinOp::Add => match (l, r) {
-            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(a.wrapping_add(*b)),
+            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(
+                a.checked_add(*b)
+                    .ok_or_else(|| "attempt to add with overflow".to_string())?,
+            ),
             (HotVal::Str(a), HotVal::Str(b)) => HotVal::str(format!("{a}{b}")),
             _ => match (l.as_float(), r.as_float()) {
                 (Some(a), Some(b)) => HotVal::Float(a + b),
@@ -1637,7 +1796,10 @@ pub(crate) fn apply_binop<B: UiBackend>(
             },
         },
         BinOp::Sub => match (l, r) {
-            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(a.wrapping_sub(*b)),
+            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(
+                a.checked_sub(*b)
+                    .ok_or_else(|| "attempt to subtract with overflow".to_string())?,
+            ),
             _ => match (l.as_float(), r.as_float()) {
                 (Some(a), Some(b)) => HotVal::Float(a - b),
                 _ => {
@@ -1650,7 +1812,10 @@ pub(crate) fn apply_binop<B: UiBackend>(
             },
         },
         BinOp::Mul => match (l, r) {
-            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(a.wrapping_mul(*b)),
+            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(
+                a.checked_mul(*b)
+                    .ok_or_else(|| "attempt to multiply with overflow".to_string())?,
+            ),
             _ => match (l.as_float(), r.as_float()) {
                 (Some(a), Some(b)) => HotVal::Float(a * b),
                 _ => {
@@ -1667,7 +1832,10 @@ pub(crate) fn apply_binop<B: UiBackend>(
                 if *b == 0 {
                     return Err("division by zero".into());
                 }
-                HotVal::Int(a / b)
+                HotVal::Int(
+                    a.checked_div(*b)
+                        .ok_or_else(|| "attempt to divide with overflow".to_string())?,
+                )
             }
             _ => match (l.as_float(), r.as_float()) {
                 (Some(a), Some(b)) => HotVal::Float(a / b),
@@ -1685,7 +1853,9 @@ pub(crate) fn apply_binop<B: UiBackend>(
                 if *b == 0 {
                     return Err("remainder by zero".into());
                 }
-                HotVal::Int(a % b)
+                HotVal::Int(a.checked_rem(*b).ok_or_else(|| {
+                    "attempt to calculate the remainder with overflow".to_string()
+                })?)
             }
             _ => match (l.as_float(), r.as_float()) {
                 (Some(a), Some(b)) => HotVal::Float(a % b),
@@ -1708,11 +1878,21 @@ pub(crate) fn apply_binop<B: UiBackend>(
             _ => return Err("invalid `^` operands".into()),
         },
         BinOp::Shl => match (l, r) {
-            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(a.wrapping_shl(*b as u32)),
+            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(
+                u32::try_from(*b)
+                    .ok()
+                    .and_then(|s| a.checked_shl(s))
+                    .ok_or_else(|| "attempt to shift left with overflow".to_string())?,
+            ),
             _ => return Err("invalid `<<` operands".into()),
         },
         BinOp::Shr => match (l, r) {
-            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(a.wrapping_shr(*b as u32)),
+            (HotVal::Int(a), HotVal::Int(b)) => HotVal::Int(
+                u32::try_from(*b)
+                    .ok()
+                    .and_then(|s| a.checked_shr(s))
+                    .ok_or_else(|| "attempt to shift right with overflow".to_string())?,
+            ),
             _ => return Err("invalid `>>` operands".into()),
         },
         BinOp::And | BinOp::Or => unreachable!("short-circuited"),
@@ -1779,5 +1959,26 @@ pub(crate) fn format_rt_val<B: UiBackend>(val: &RtVal<B>, spec: &FmtArg) -> Stri
             )
         }
         _ => format!("{}{raw}", pad_ch.to_string().repeat(pad_n)),
+    }
+}
+
+/// `!` (`neg` false) or unary `-` (`neg` true) on a value. Negating `i64::MIN` is an overflow
+/// error, as in Rust's debug builds.
+pub(crate) fn apply_unary<B: UiBackend>(neg: bool, v: &RtVal<B>) -> Result<RtVal<B>, String> {
+    if neg {
+        match v.as_hot() {
+            Some(HotVal::Int(i)) => i
+                .checked_neg()
+                .map(|n| RtVal::Data(HotVal::Int(n)))
+                .ok_or_else(|| "attempt to negate with overflow".to_string()),
+            Some(HotVal::Float(f)) => Ok(RtVal::Data(HotVal::Float(-f))),
+            _ => Err(format!("cannot negate {}", v.kind_name())),
+        }
+    } else {
+        match v.as_hot() {
+            Some(HotVal::Bool(b)) => Ok(RtVal::Data(HotVal::Bool(!b))),
+            Some(HotVal::Int(i)) => Ok(RtVal::Data(HotVal::Int(!i))),
+            _ => Err(format!("cannot apply `!` to {}", v.kind_name())),
+        }
     }
 }

@@ -1,20 +1,2378 @@
-//! The bytecode VM.
-use crate::backend::{HotClosure, RtVal, UiBackend};
-/// x
-pub(crate) struct VmClosure<B: UiBackend> {
-    _p: std::marker::PhantomData<B>,
+//! The bytecode VM: a stack machine with explicit call frames.
+//!
+//! A run executes compiled prototypes ([`crate::compiler`]) over one value stack. Locals live in
+//! the stack slots of their frame; a call to an interpreted function or closure pushes a frame
+//! instead of recursing natively. Builtin methods that take a closure (`.map(|x| ..)`) and
+//! backend callbacks re-enter the VM for that closure, inside the same call-depth budget.
+//!
+//! Fuel is counted at every interpreted call and at every loop back-edge; call depth, collection
+//! length, string length and an approximate heap budget come from [`EvalLimits`]. Division by
+//! zero, integer overflow, a bad index or cast, `unwrap` on `None`, and reading a value that was
+//! moved away are diagnostics with the line and column of the instruction, never panics.
+//!
+//! Values are [`RtVal`]s, the same values the tree-walking interpreter and every backend use.
+//! Elements under construction can only move: reading one moves it out of its slot, and reading
+//! the slot again is a "use of moved value" diagnostic.
+
+pub mod op;
+
+use std::any::{Any, TypeId as AnyTypeId};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
+
+use crate::backend::{ClosureImpl, Ctx, HotClosure, RtVal, UiBackend};
+use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
+use crate::compiler::{FormatDesc, NameRef, Pat, Proto};
+use crate::diag::{HotDiagnostic, Span};
+use crate::fmtspec::{FmtPiece, FmtRef};
+use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
+use crate::limits::{EvalLimits, FuelKind, HotEvalError};
+use crate::rt::{self, EResult, Flow, Runtime};
+use crate::scope::{FileScope, NotLowerable, ScopeConst};
+use crate::slots::HotSlots;
+use crate::types::TypeRegistry;
+use crate::value::{EnumFields, HotVal, StructVal};
+use op::{a_of, bx_of, op_of, Op};
+
+/// How much native stack nested runs (closures called by builtin methods) may use.
+const STACK_BUDGET_BYTES: usize = 1024 * 1024;
+
+#[inline(never)]
+fn stack_position() -> usize {
+    let probe = 0u8;
+    std::hint::black_box(&probe) as *const u8 as usize
 }
-impl<B: UiBackend> VmClosure<B> {
-    pub(crate) fn arity(&self) -> usize {
-        0
+
+/// Where a module came from: the `#[hot_ui]` registry or an embedded engine.
+pub(crate) enum Origin {
+    /// A file of the development registry.
+    #[cfg(feature = "dev")]
+    Registry,
+    /// A module of a [`crate::HotEngine`].
+    Engine(Rc<EngineShared>),
+}
+
+/// What the modules of one engine share.
+pub(crate) struct EngineShared {
+    pub modules: RefCell<FxHashMap<Rc<str>, Rc<VmModule>>>,
+    pub limits: std::cell::Cell<EvalLimits>,
+    pub types: RefCell<TypeRegistry>,
+    pub errors: RefCell<Vec<HotDiagnostic>>,
+}
+
+/// One version of one module (a file of the registry or an engine module), with its functions
+/// compiled on first call.
+pub(crate) struct VmModule {
+    pub name: Rc<str>,
+    pub scope: Arc<FileScope>,
+    pub file: Arc<Path>,
+    pub origin: Origin,
+    /// `use` aliases: local name -> `[module, item]`.
+    pub uses: FxHashMap<String, Vec<String>>,
+    pub has_types: bool,
+    fns: RefCell<FxHashMap<usize, Result<Rc<Proto>, HotDiagnostic>>>,
+    consts: RefCell<FxHashMap<String, Result<Rc<Proto>, HotDiagnostic>>>,
+}
+
+impl VmModule {
+    pub(crate) fn new(
+        name: Rc<str>,
+        scope: Arc<FileScope>,
+        origin: Origin,
+        uses: FxHashMap<String, Vec<String>>,
+        has_types: bool,
+    ) -> Self {
+        let file: Arc<Path> = Arc::from(scope.path());
+        VmModule {
+            name,
+            scope,
+            file,
+            origin,
+            uses,
+            has_types,
+            fns: RefCell::new(FxHashMap::default()),
+            consts: RefCell::new(FxHashMap::default()),
+        }
+    }
+
+    fn with_ctx<T>(&self, f: impl FnOnce(&ModuleCtx<'_>) -> T) -> T {
+        match &self.origin {
+            Origin::Engine(shared) if self.has_types => {
+                let types = shared.types.borrow();
+                f(&ModuleCtx {
+                    scope: &self.scope,
+                    file: &self.file,
+                    types: Some((&types, &self.name)),
+                })
+            }
+            _ => f(&ModuleCtx {
+                scope: &self.scope,
+                file: &self.file,
+                types: None,
+            }),
+        }
+    }
+
+    /// The compiled form of `ir`, a function of this module.
+    pub(crate) fn proto(&self, ir: &Arc<HotFnIr>) -> Result<Rc<Proto>, HotDiagnostic> {
+        let key = Arc::as_ptr(ir) as usize;
+        if let Some(p) = self.fns.borrow().get(&key) {
+            return p.clone();
+        }
+        let compiled = self.with_ctx(|ctx| compile_fn(ctx, ir)).map(Rc::new);
+        self.fns.borrow_mut().insert(key, compiled.clone());
+        compiled
+    }
+
+    fn const_proto(&self, key: &str, expr: &ExprIr) -> Result<Rc<Proto>, HotDiagnostic> {
+        if let Some(p) = self.consts.borrow().get(key) {
+            return p.clone();
+        }
+        let compiled = self
+            .with_ctx(|ctx| compile_const(ctx, key, expr))
+            .map(Rc::new);
+        self.consts
+            .borrow_mut()
+            .insert(key.to_string(), compiled.clone());
+        compiled
+    }
+
+    /// The disassembly of function `name`.
+    pub(crate) fn disassemble(&self, name: &str) -> Option<Result<String, HotDiagnostic>> {
+        let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+        match self.scope.resolve_fn(&segs)? {
+            Ok(ir) => Some(self.proto(ir).map(|p| p.disassemble())),
+            Err(n) => Some(Err(HotDiagnostic {
+                file: self.file.to_path_buf(),
+                line: n.span.line,
+                col: n.span.col,
+                message: n.reason.clone(),
+                hint: None,
+            })),
+        }
+    }
+
+    fn limits(&self) -> EvalLimits {
+        match &self.origin {
+            #[cfg(feature = "dev")]
+            Origin::Registry => crate::registry::HotRegistry::global().limits(),
+            Origin::Engine(s) => s.limits.get(),
+        }
+    }
+
+    fn record_error(&self, d: &HotDiagnostic) {
+        match &self.origin {
+            #[cfg(feature = "dev")]
+            Origin::Registry => {
+                crate::registry::HotRegistry::global().record_runtime_error(d.clone())
+            }
+            Origin::Engine(s) => s.errors.borrow_mut().push(d.clone()),
+        }
     }
 }
+
+/// A closure of the VM: its compiled body, the module version it was created in, and its
+/// captured values.
+pub(crate) struct VmClosure<B: UiBackend> {
+    proto: Rc<Proto>,
+    module: Rc<VmModule>,
+    captured: RefCell<Vec<RtVal<B>>>,
+}
+
+impl<B: UiBackend> VmClosure<B> {
+    pub(crate) fn arity(&self) -> usize {
+        self.proto.nparams as usize
+    }
+}
+
+struct Frame {
+    proto: Rc<Proto>,
+    module: Rc<VmModule>,
+    base: usize,
+    pc: usize,
+    iter_base: usize,
+    /// `(caller slot, callee slot)` pairs written back on return (`&mut` parameters).
+    writeback: Vec<(u16, u16)>,
+    /// Returning from this frame ends the current (possibly nested) run.
+    boundary: bool,
+    /// This frame was counted against the call depth.
+    counted: bool,
+}
+
+enum Iter<B: UiBackend> {
+    List(std::vec::IntoIter<RtVal<B>>),
+    Range(i128, i128),
+}
+
+/// The reusable buffers of a run.
+struct Scratch<B: UiBackend> {
+    stack: Vec<RtVal<B>>,
+    frames: Vec<Frame>,
+    iters: Vec<Iter<B>>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<FxHashMap<AnyTypeId, Box<dyn Any>>> = RefCell::new(FxHashMap::default());
+}
+
+fn take_scratch<B: UiBackend>() -> Scratch<B> {
+    SCRATCH
+        .with(|s| s.borrow_mut().remove(&AnyTypeId::of::<B>()))
+        .and_then(|b| b.downcast::<Scratch<B>>().ok())
+        .map(|b| *b)
+        .unwrap_or_else(|| Scratch {
+            stack: Vec::with_capacity(256),
+            frames: Vec::with_capacity(16),
+            iters: Vec::new(),
+        })
+}
+
+fn put_scratch<B: UiBackend>(mut s: Scratch<B>) {
+    s.stack.clear();
+    s.frames.clear();
+    s.iters.clear();
+    SCRATCH.with(|c| {
+        c.borrow_mut().insert(AnyTypeId::of::<B>(), Box::new(s));
+    });
+}
+
+/// One run of the VM: a render pass or a callback.
+pub(crate) struct Vm<'a, B: UiBackend> {
+    backend: &'a B,
+    window: Option<&'a mut B::Window>,
+    cx: &'a mut B::Cx,
+    slots: Option<&'a mut HotSlots<B::Element>>,
+    stack: Vec<RtVal<B>>,
+    frames: Vec<Frame>,
+    iters: Vec<Iter<B>>,
+    limits: EvalLimits,
+    fuel: u32,
+    kind: FuelKind,
+    depth: usize,
+    notified: bool,
+    heap: u128,
+    stack_base: usize,
+    tracked: Option<RtVal<B>>,
+    file: Arc<Path>,
+}
+
+impl<'a, B: UiBackend> Vm<'a, B> {
+    fn new(
+        backend: &'a B,
+        limits: EvalLimits,
+        kind: FuelKind,
+        file: Arc<Path>,
+        slots: Option<&'a mut HotSlots<B::Element>>,
+        window: Option<&'a mut B::Window>,
+        cx: &'a mut B::Cx,
+    ) -> Self {
+        let s = take_scratch::<B>();
+        Vm {
+            backend,
+            window,
+            cx,
+            slots,
+            stack: s.stack,
+            frames: s.frames,
+            iters: s.iters,
+            limits,
+            fuel: match kind {
+                FuelKind::Render => limits.max_render_ops,
+                FuelKind::Callback => limits.max_callback_ops,
+            },
+            kind,
+            depth: 0,
+            notified: false,
+            heap: 0,
+            stack_base: stack_position(),
+            tracked: None,
+            file,
+        }
+    }
+
+    fn finish(mut self) {
+        let stack = std::mem::take(&mut self.stack);
+        let frames = std::mem::take(&mut self.frames);
+        let iters = std::mem::take(&mut self.iters);
+        put_scratch(Scratch {
+            stack,
+            frames,
+            iters,
+        });
+    }
+
+    fn cur_file(&self) -> Arc<Path> {
+        self.frames
+            .last()
+            .map(|f| f.module.file.clone())
+            .unwrap_or_else(|| self.file.clone())
+    }
+
+    fn mk_diag(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> HotDiagnostic {
+        HotDiagnostic {
+            file: self.cur_file().to_path_buf(),
+            line: span.line,
+            col: span.col,
+            message: msg.into(),
+            hint,
+        }
+    }
+
+    fn fail<T>(&self, span: Span, msg: impl Into<String>) -> EResult<T, B> {
+        Err(Flow::Err(self.mk_diag(span, msg, None)))
+    }
+
+    fn limit(&self, e: HotEvalError) -> Flow<B> {
+        Flow::Err(e.to_diagnostic(&self.cur_file()))
+    }
+
+    #[inline]
+    fn tick(&mut self, span: Span) -> EResult<(), B> {
+        if self.fuel == 0 {
+            let budget = match self.kind {
+                FuelKind::Render => self.limits.max_render_ops,
+                FuelKind::Callback => self.limits.max_callback_ops,
+            };
+            return Err(self.limit(HotEvalError::FuelExhausted {
+                span,
+                kind: self.kind,
+                budget,
+            }));
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+
+    fn enter_call(&mut self, span: Span) -> EResult<(), B> {
+        self.tick(span)?;
+        let max = self.limits.max_call_depth;
+        if self.depth >= usize::from(max) {
+            return Err(self.limit(HotEvalError::CallDepthExceeded { span, max }));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn alloc(&mut self, bytes: usize, span: Span) -> EResult<(), B> {
+        self.heap += bytes as u128;
+        let max = self.limits.max_heap_bytes;
+        if self.heap > max as u128 {
+            return Err(self.limit(HotEvalError::HeapLimitExceeded {
+                span,
+                requested: self.heap,
+                max,
+            }));
+        }
+        Ok(())
+    }
+
+    fn vm_check_len(&self, len: u128, span: Span) -> EResult<(), B> {
+        let max = self.limits.max_collection_len;
+        if len > max as u128 {
+            return Err(self.limit(HotEvalError::CollectionLimitExceeded {
+                span,
+                requested: len,
+                max,
+            }));
+        }
+        Ok(())
+    }
+
+    fn vm_check_str(&self, len: u128, span: Span) -> EResult<(), B> {
+        let max = self.limits.max_string_bytes;
+        if len > max as u128 {
+            return Err(self.limit(HotEvalError::StringLimitExceeded {
+                span,
+                requested: len,
+                max,
+            }));
+        }
+        Ok(())
+    }
+
+    // ---- frames ----
+
+    /// Pushes a frame for an interpreted function whose arguments are on top of the stack.
+    fn push_fn_frame(
+        &mut self,
+        module: Rc<VmModule>,
+        proto: Rc<Proto>,
+        argc: usize,
+        arg_locals: &[Option<u16>],
+        span: Span,
+        boundary: bool,
+    ) -> EResult<(), B> {
+        if argc != proto.nparams as usize {
+            return Err(Flow::Err(self.mk_diag(
+                span,
+                format!(
+                    "hot function signature changed: compiled caller passed {} args, source now has {}",
+                    argc, proto.nparams
+                ),
+                Some("Recompile once after changing a #[hot_ui] function's parameters.".into()),
+            )));
+        }
+        self.enter_call(span)?;
+        let base = self.stack.len() - argc;
+        self.stack
+            .resize_with(base + proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+        let writeback = proto
+            .param_mut_ref
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m)
+            .filter_map(|(i, _)| arg_locals.get(i).copied().flatten().map(|c| (c, i as u16)))
+            .collect();
+        self.frames.push(Frame {
+            proto,
+            module,
+            base,
+            pc: 0,
+            iter_base: self.iters.len(),
+            writeback,
+            boundary,
+            counted: true,
+        });
+        Ok(())
+    }
+
+    /// Pushes a frame for a closure whose arguments are on top of the stack.
+    fn push_closure_frame(
+        &mut self,
+        closure: &HotClosure<B>,
+        argc: usize,
+        span: Span,
+        boundary: bool,
+    ) -> EResult<(), B> {
+        let ClosureImpl::Vm(c) = &closure.inner else {
+            return self.fail(span, "this closure was made by another engine");
+        };
+        if c.proto.nparams as usize != argc {
+            return self.fail(
+                span,
+                format!(
+                    "closure expects {} argument(s), got {}",
+                    c.proto.nparams, argc
+                ),
+            );
+        }
+        self.enter_call(span)?;
+        let base = self.stack.len() - argc;
+        {
+            let mut caps = c.captured.borrow_mut();
+            for v in caps.iter_mut() {
+                let val = match v.try_clone() {
+                    Some(cl) => cl,
+                    None => std::mem::replace(v, RtVal::Moved),
+                };
+                self.stack.push(val);
+            }
+        }
+        self.stack
+            .resize_with(base + c.proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+        self.frames.push(Frame {
+            proto: c.proto.clone(),
+            module: c.module.clone(),
+            base,
+            pc: 0,
+            iter_base: self.iters.len(),
+            writeback: Vec::new(),
+            boundary,
+            counted: true,
+        });
+        Ok(())
+    }
+
+    /// Runs a closure to completion from native code (a builtin method or a backend callback).
+    fn run_closure_nested(
+        &mut self,
+        closure: &HotClosure<B>,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<(RtVal<B>, Option<RtVal<B>>), B> {
+        if stack_position().abs_diff(self.stack_base) > STACK_BUDGET_BYTES {
+            let max = self.limits.max_call_depth;
+            return Err(self.limit(HotEvalError::CallDepthExceeded { span, max }));
+        }
+        let argc = args.len();
+        let mark = self.stack.len();
+        self.stack.extend(args);
+        if let Err(e) = self.push_closure_frame(closure, argc, span, true) {
+            self.stack.truncate(mark);
+            return Err(e);
+        }
+        let v = self.run()?;
+        Ok((v, self.tracked.take()))
+    }
+
+    // ---- the interpreter loop ----
+
+    fn run(&mut self) -> EResult<RtVal<B>, B> {
+        'frames: loop {
+            let fi = self.frames.len() - 1;
+            let proto = self.frames[fi].proto.clone();
+            let module = self.frames[fi].module.clone();
+            let base = self.frames[fi].base;
+            let mut pc = self.frames[fi].pc;
+            let code = &proto.code[..];
+            let mut ext: u32 = 0;
+            loop {
+                let w = code[pc];
+                pc += 1;
+                let a = a_of(w);
+                let bx = (bx_of(w) | ext) as usize;
+                ext = 0;
+                let Some(op) = Op::from_u8(op_of(w)) else {
+                    return self.fail(proto.span_at(pc - 1), "invalid instruction");
+                };
+                match op {
+                    Op::Nop => {}
+                    Op::Ext => ext = (bx_of(w)) << 16,
+                    Op::Const => self.stack.push(RtVal::Data(proto.consts[bx].clone())),
+                    Op::Unit => self.stack.push(RtVal::Data(HotVal::Unit)),
+                    Op::LoadLocal => {
+                        let slot = &mut self.stack[base + bx];
+                        let v = match slot.try_clone() {
+                            Some(v) => v,
+                            None if matches!(slot, RtVal::Moved) => {
+                                let name = proto.slot_names[bx].clone();
+                                return self.fail(
+                                    proto.span_at(pc - 1),
+                                    format!("use of moved value `{name}`"),
+                                );
+                            }
+                            None => std::mem::replace(slot, RtVal::Moved),
+                        };
+                        self.stack.push(v);
+                    }
+                    Op::StoreLocal => {
+                        let v = self.pop();
+                        self.stack[base + bx] = v;
+                    }
+                    Op::Pop => {
+                        self.stack.pop();
+                    }
+                    Op::Squash => {
+                        let top = self.pop();
+                        let len = self.stack.len();
+                        self.stack.truncate(len - bx);
+                        self.stack.push(top);
+                    }
+                    Op::Jump => pc = bx,
+                    Op::JumpIfFalse => {
+                        let c = self.pop();
+                        let b = match c.as_bool() {
+                            Some(b) => b,
+                            None if a == 1 => false,
+                            None => {
+                                return self.fail(
+                                    proto.span_at(pc - 1),
+                                    format!("`if` expects bool, got {}", c.kind_name()),
+                                )
+                            }
+                        };
+                        if !b {
+                            pc = bx;
+                        }
+                    }
+                    Op::ShortCircuit | Op::ExpectBool => {
+                        let sym = if a == 1 { "||" } else { "&&" };
+                        let top = self.stack.last().expect("operand");
+                        let Some(b) = top.as_bool() else {
+                            let kind = top.kind_name();
+                            return self.fail(
+                                proto.span_at(pc - 1),
+                                format!("`{sym}` expects bool, got {kind}"),
+                            );
+                        };
+                        if op == Op::ExpectBool {
+                            *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
+                        } else if b == (a == 1) {
+                            *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
+                            pc = bx;
+                        } else {
+                            self.stack.pop();
+                        }
+                    }
+                    Op::CheckFuel => self.tick(proto.span_at(pc - 1))?,
+                    Op::Binary => {
+                        let span = proto.span_at(pc - 1);
+                        let (l, r) = if bx == 1 {
+                            let l = self.pop();
+                            let r = self.pop();
+                            (l, r)
+                        } else {
+                            let r = self.pop();
+                            let l = self.pop();
+                            (l, r)
+                        };
+                        let bop = BINOPS[a as usize];
+                        if let (
+                            crate::diag::BinOp::Add,
+                            Some(HotVal::Str(x)),
+                            Some(HotVal::Str(y)),
+                        ) = (bop, l.as_hot(), r.as_hot())
+                        {
+                            let n = x.len() as u128 + y.len() as u128;
+                            self.vm_check_str(n, span)?;
+                            self.alloc(n as usize, span)?;
+                        }
+                        let v = rt::apply_binop(self.backend, bop, l, r)
+                            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                        self.stack.push(v);
+                    }
+                    Op::Not | Op::Neg => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.pop();
+                        let out = rt::apply_unary(op == Op::Neg, &v)
+                            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                        self.stack.push(out);
+                    }
+                    Op::ExpectInt => {
+                        let ok = self
+                            .stack
+                            .last()
+                            .and_then(RtVal::as_hot)
+                            .and_then(HotVal::as_int)
+                            .is_some();
+                        if !ok {
+                            let msg = match a {
+                                0 => "range start must be an integer",
+                                1 => "range end must be an integer",
+                                2 => "slice start must be an integer",
+                                3 => "slice end must be an integer",
+                                4 => "repeat count must be an integer",
+                                _ => "index must be an integer",
+                            };
+                            return self.fail(proto.span_at(pc - 1), msg);
+                        }
+                    }
+                    Op::Path => {
+                        let span = proto.span_at(pc - 1);
+                        let segs = proto.paths[bx].clone();
+                        match self.path_value(&module, &segs, span)? {
+                            PathOut::Value(v) => self.stack.push(v),
+                            PathOut::Frame(m, p) => {
+                                self.frames[fi].pc = pc;
+                                self.push_fn_frame(m, p, 0, &[], span, false)?;
+                                continue 'frames;
+                            }
+                        }
+                    }
+                    Op::Call => {
+                        let span = proto.span_at(pc - 1);
+                        let desc = &proto.calls[bx];
+                        let argc = a as usize;
+                        let args = self.stack.split_off(self.stack.len() - argc);
+                        let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
+                            Ok(v) => {
+                                self.stack.push(v);
+                                continue;
+                            }
+                            Err(args) => args,
+                        };
+                        match self.resolve_call(&module, base, desc, args, span)? {
+                            CallOut::Value(v) => self.stack.push(v),
+                            CallOut::Fn(m, p, args) => {
+                                self.frames[fi].pc = pc;
+                                let n = args.len();
+                                self.stack.extend(args);
+                                self.push_fn_frame(m, p, n, &desc.arg_locals, span, false)?;
+                                continue 'frames;
+                            }
+                            CallOut::Closure(c, args) => {
+                                self.frames[fi].pc = pc;
+                                let n = args.len();
+                                self.stack.extend(args);
+                                self.push_closure_frame(&c, n, span, false)?;
+                                continue 'frames;
+                            }
+                        }
+                    }
+                    Op::CallValue => {
+                        let span = proto.span_at(pc - 1);
+                        let callee = self.pop();
+                        let RtVal::Closure(c) = callee else {
+                            return self.fail(span, format!("cannot call {}", callee.kind_name()));
+                        };
+                        self.frames[fi].pc = pc;
+                        self.push_closure_frame(&c, a as usize, span, false)?;
+                        continue 'frames;
+                    }
+                    Op::CallMethod => {
+                        let span = proto.span_at(pc - 1);
+                        let desc = &proto.methods[bx];
+                        let argc = a as usize;
+                        let args = self.stack.split_off(self.stack.len() - argc);
+                        if let Some(slot) = desc.mut_local {
+                            let v =
+                                self.mut_method(base + slot as usize, &desc.name, args, span)?;
+                            self.stack.push(v);
+                            continue;
+                        }
+                        let recv = self.pop();
+                        if let Some((m, p)) = self.user_method(&module, &recv, &desc.name) {
+                            self.frames[fi].pc = pc;
+                            let n = args.len() + 1;
+                            self.stack.push(recv);
+                            self.stack.extend(args);
+                            self.push_fn_frame(m, p, n, &[], span, false)?;
+                            continue 'frames;
+                        }
+                        let v =
+                            self.method(recv, &desc.name, args, desc.turbofish.as_deref(), span)?;
+                        self.stack.push(v);
+                    }
+                    Op::GetField => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.pop();
+                        let out = self.get_field(&proto, bx, v, span)?;
+                        self.stack.push(out);
+                    }
+                    Op::GetIndex => {
+                        let span = proto.span_at(pc - 1);
+                        let b = self.pop();
+                        let ix = self.pop();
+                        let out = self.get_index(b, ix, span)?;
+                        self.stack.push(out);
+                    }
+                    Op::Slice => {
+                        let span = proto.span_at(pc - 1);
+                        let b = self.pop();
+                        let to = if a & 2 != 0 {
+                            Some(self.pop_int())
+                        } else {
+                            None
+                        };
+                        let from = if a & 1 != 0 {
+                            Some(self.pop_int())
+                        } else {
+                            None
+                        };
+                        let out = self.slice(b, from, to, a & 4 != 0, span)?;
+                        self.stack.push(out);
+                    }
+                    Op::MakeTuple | Op::MakeList => {
+                        let span = proto.span_at(pc - 1);
+                        if op == Op::MakeList {
+                            self.vm_check_len(bx as u128, span)?;
+                        }
+                        self.alloc(bx * 16 + 16, span)?;
+                        let items = self.stack.split_off(self.stack.len() - bx);
+                        self.stack.push(if op == Op::MakeTuple {
+                            rt::pack_tuple(items)
+                        } else {
+                            rt::pack_list(items)
+                        });
+                    }
+                    Op::MakeRepeat => {
+                        let span = proto.span_at(pc - 1);
+                        let n = self.pop_int().max(0);
+                        let val = self.pop();
+                        self.vm_check_len(n as u128, span)?;
+                        self.alloc(n as usize * 16, span)?;
+                        let mut out = Vec::with_capacity(n as usize);
+                        for _ in 0..n {
+                            let Some(c) = val.try_clone() else {
+                                return self.fail(span, "cannot repeat non-cloneable value");
+                            };
+                            out.push(c);
+                        }
+                        self.stack.push(rt::pack_list(out));
+                    }
+                    Op::MakeStruct => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.make_struct(&proto, bx, span)?;
+                        self.stack.push(v);
+                    }
+                    Op::MakeRange => {
+                        let span = proto.span_at(pc - 1);
+                        let end = i128::from(self.pop_int()) + i128::from(a & 4 != 0);
+                        let start = if a & 1 != 0 {
+                            i128::from(self.pop_int())
+                        } else {
+                            0
+                        };
+                        let count = (end - start).max(0);
+                        self.vm_check_len(count as u128, span)?;
+                        self.alloc(count as usize * 16, span)?;
+                        let out: Vec<HotVal> =
+                            (start..end).map(|i| HotVal::Int(i as i64)).collect();
+                        self.stack.push(RtVal::Data(HotVal::list(out)));
+                    }
+                    Op::Cast => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.pop();
+                        let out = rt::cast_val(v, &proto.strs[bx])
+                            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                        self.stack.push(out);
+                    }
+                    Op::Format => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.format(&module, base, &proto.formats[bx], span)?;
+                        self.stack.push(v);
+                    }
+                    Op::Dbg => {
+                        let span = proto.span_at(pc - 1);
+                        let text = match self.stack.last() {
+                            Some(RtVal::Data(h)) => format!("{h:?}"),
+                            Some(other) => format!("<{}>", other.kind_name()),
+                            None => String::new(),
+                        };
+                        let file = self.cur_file();
+                        eprintln!(
+                            "[{}:{}:{}] = {text}",
+                            file.file_name().and_then(|n| n.to_str()).unwrap_or("hot"),
+                            span.line,
+                            span.col
+                        );
+                    }
+                    Op::Try => {
+                        let span = proto.span_at(pc - 1);
+                        let v = self.pop();
+                        match try_value(v) {
+                            Ok(Ok(inner)) => self.stack.push(inner),
+                            Ok(Err(ret)) => {
+                                self.stack.push(ret);
+                                if let Some(v) = self.do_return()? {
+                                    return Ok(v);
+                                }
+                                continue 'frames;
+                            }
+                            Err(kind) => {
+                                return self.fail(
+                                    span,
+                                    format!("`?` expects Option or Result, got {kind}"),
+                                )
+                            }
+                        }
+                    }
+                    Op::MakeClosure => {
+                        let span = proto.span_at(pc - 1);
+                        let child = proto.protos[bx].clone();
+                        let mut caps = Vec::with_capacity(child.captures.len());
+                        for &s in &child.captures {
+                            let slot = &mut self.stack[base + s as usize];
+                            caps.push(match slot.try_clone() {
+                                Some(v) => v,
+                                None => std::mem::replace(slot, RtVal::Moved),
+                            });
+                        }
+                        self.alloc(64 + caps.len() * 16, span)?;
+                        self.stack.push(RtVal::Closure(Rc::new(HotClosure {
+                            inner: ClosureImpl::Vm(VmClosure {
+                                proto: child,
+                                module: module.clone(),
+                                captured: RefCell::new(caps),
+                            }),
+                        })));
+                    }
+                    Op::Match => {
+                        let v = self.pop();
+                        let ok = self.bind_pat(&module, base, &proto.pats[bx], v)?;
+                        self.stack.push(RtVal::Data(HotVal::Bool(ok)));
+                    }
+                    Op::MatchProbe => {
+                        let pat = &proto.pats[bx];
+                        let top = self.stack.last_mut().expect("scrutinee");
+                        let ok = match top.try_clone() {
+                            Some(probe) => self.bind_pat(&module, base, pat, probe)?,
+                            None if pat_matches_ref(pat, top) => {
+                                let v = std::mem::replace(top, RtVal::Moved);
+                                self.bind_pat(&module, base, pat, v)?
+                            }
+                            None => false,
+                        };
+                        self.stack.push(RtVal::Data(HotVal::Bool(ok)));
+                    }
+                    Op::IterStart => {
+                        let span = proto.span_at(pc - 1);
+                        if a == 0 {
+                            let v = self.pop();
+                            let Some(items) = rt::into_rt_vec(v) else {
+                                return self.fail(span, "`for` expects a list or range");
+                            };
+                            self.iters.push(Iter::List(items.into_iter()));
+                        } else {
+                            let end = i128::from(self.pop_int()) + i128::from(a == 2);
+                            let start = i128::from(self.pop_int());
+                            self.iters.push(Iter::Range(start, end));
+                        }
+                    }
+                    Op::IterNext => {
+                        let span = proto.span_at(pc - 1);
+                        let next = match self.iters.last_mut() {
+                            Some(Iter::List(it)) => it.next(),
+                            Some(Iter::Range(i, end)) => {
+                                if *i < *end {
+                                    let v = *i;
+                                    *i += 1;
+                                    Some(RtVal::Data(HotVal::Int(v as i64)))
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        };
+                        match next {
+                            Some(v) => {
+                                self.tick(span)?;
+                                self.stack.push(v);
+                            }
+                            None => pc = bx,
+                        }
+                    }
+                    Op::IterEnd => {
+                        self.iters.pop();
+                    }
+                    Op::StoreField => {
+                        let span = proto.span_at(pc - 1);
+                        let fd = &proto.fields[bx];
+                        let slot = fd.local.expect("field store names a local") as usize;
+                        let v = self.pop();
+                        let hv = v.into_hot().map_err(|o| {
+                            Flow::Err(self.mk_diag(
+                                span,
+                                format!("field assignment expects data, got {}", o.kind_name()),
+                                None,
+                            ))
+                        })?;
+                        let stored = match &mut self.stack[base + slot] {
+                            RtVal::Data(t) => match t.field_mut(&fd.name) {
+                                Some(f) => {
+                                    *f = hv;
+                                    true
+                                }
+                                None => false,
+                            },
+                            _ => false,
+                        };
+                        if !stored {
+                            let var = proto.slot_names[slot].clone();
+                            return self.fail(
+                                span,
+                                format!("cannot assign field `.{}` on `{var}`", fd.name),
+                            );
+                        }
+                    }
+                    Op::Return => {
+                        if let Some(v) = self.do_return()? {
+                            return Ok(v);
+                        }
+                        continue 'frames;
+                    }
+                    Op::Fail => {
+                        let msg = proto.strs[bx].to_string();
+                        return self.fail(proto.span_at(pc - 1), msg);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns from the top frame with the value on top of the stack. `Some` when the frame
+    /// ended the current run.
+    fn do_return(&mut self) -> EResult<Option<RtVal<B>>, B> {
+        let v = self.pop();
+        let frame = self.frames.pop().expect("frame");
+        if frame.counted {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        if frame.boundary {
+            self.tracked = frame
+                .proto
+                .first_param_slot
+                .map(|s| std::mem::replace(&mut self.stack[frame.base + s as usize], RtVal::Moved));
+        }
+        if !frame.writeback.is_empty() {
+            if let Some(caller) = self.frames.last() {
+                let cbase = caller.base;
+                for (c, s) in &frame.writeback {
+                    let val =
+                        std::mem::replace(&mut self.stack[frame.base + *s as usize], RtVal::Moved);
+                    self.stack[cbase + *c as usize] = val;
+                }
+            }
+        }
+        self.stack.truncate(frame.base);
+        self.iters.truncate(frame.iter_base);
+        if frame.boundary {
+            return Ok(Some(v));
+        }
+        self.stack.push(v);
+        Ok(None)
+    }
+
+    #[inline]
+    fn pop(&mut self) -> RtVal<B> {
+        self.stack.pop().expect("operand on the stack")
+    }
+
+    fn pop_int(&mut self) -> i64 {
+        self.pop()
+            .as_hot()
+            .and_then(HotVal::as_int)
+            .unwrap_or_default()
+    }
+
+    // ---- paths and calls ----
+
+    fn scope_const(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<Option<PathOut<B>>, B> {
+        let Some((key, item)) = module.scope.resolve_const(segs) else {
+            return Ok(None);
+        };
+        match item {
+            ScopeConst::Ready(ExprIr {
+                kind: ExprKind::Lit(lit),
+                ..
+            }) => Ok(Some(PathOut::Value(RtVal::Data(lit_value(lit))))),
+            ScopeConst::Ready(expr) => {
+                let p = module.const_proto(&key, expr).map_err(Flow::Err)?;
+                Ok(Some(PathOut::Frame(module.clone(), p)))
+            }
+            ScopeConst::NotLowerable(n) => self.fail(
+                span,
+                format!(
+                    "`const {key}` cannot be used in a hot view: {} (line {}, column {})",
+                    n.reason, n.span.line, n.span.col
+                ),
+            ),
+        }
+    }
+
+    fn path_value(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<PathOut<B>, B> {
+        if (segs.len() == 1 && segs[0] == "None")
+            || (segs.len() == 2 && segs[0] == "Option" && segs[1] == "None")
+        {
+            return Ok(PathOut::Value(RtVal::Data(HotVal::none())));
+        }
+        if let Some(out) = self.scope_const(module, segs, span)? {
+            return Ok(out);
+        }
+        if let Some(v) = self.backend.host().const_value(segs) {
+            return Ok(PathOut::Value(RtVal::Data(v)));
+        }
+        if let Some(v) = self.backend.path_value(segs) {
+            return Ok(PathOut::Value(v));
+        }
+        if let Some((m, rest)) = self.other_module(module, segs) {
+            if let Some(out) = self.scope_const(&m, &rest, span)? {
+                return Ok(out);
+            }
+        }
+        let upper = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
+            return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
+                &segs[segs.len() - 2],
+                &segs[segs.len() - 1],
+            ))));
+        }
+        if segs.len() == 1 && upper(&segs[0]) {
+            return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
+                "", &segs[0],
+            ))));
+        }
+        self.fail(
+            span,
+            format!("unknown variable or path `{}`", segs.join("::")),
+        )
+    }
+
+    /// For an engine module: the module a path or `use` alias points into, and the rest of the
+    /// path inside it.
+    fn other_module(
+        &self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+    ) -> Option<(Rc<VmModule>, Vec<String>)> {
+        let Origin::Engine(shared) = &module.origin else {
+            return None;
+        };
+        let mut full: Vec<String> = match module.uses.get(&segs[0]) {
+            Some(target) => target
+                .iter()
+                .cloned()
+                .chain(segs[1..].iter().cloned())
+                .collect(),
+            None => segs.to_vec(),
+        };
+        while matches!(
+            full.first().map(String::as_str),
+            Some("crate" | "super" | "self")
+        ) {
+            full.remove(0);
+        }
+        if full.len() < 2 {
+            return None;
+        }
+        let m = shared.modules.borrow().get(full[0].as_str()).cloned()?;
+        Some((m, full[1..].to_vec()))
+    }
+
+    fn resolve_call(
+        &mut self,
+        module: &Rc<VmModule>,
+        base: usize,
+        desc: &crate::compiler::CallDesc,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<CallOut<B>, B> {
+        let segs = &desc.path[..];
+        if let Some(f) = self.backend.host().exact_function(segs) {
+            let mut ctx = self.ctx_now();
+            return f(args, &mut ctx)
+                .map(CallOut::Value)
+                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+        }
+        if let Some(slot) = desc.local {
+            if let RtVal::Closure(c) = &self.stack[base + slot as usize] {
+                return Ok(CallOut::Closure(c.clone(), args));
+            }
+        }
+        let is_core_ctor = matches!(
+            segs,
+            [one] if matches!(
+                one.as_str(),
+                "div" | "v_flex" | "h_flex" | "px" | "rems" | "relative" | "rgb" | "rgba"
+                    | "hsla" | "size" | "point"
+            )
+        );
+        if !is_core_ctor {
+            match module.scope.resolve_fn(segs) {
+                Some(Ok(ir)) => {
+                    let p = module.proto(ir).map_err(Flow::Err)?;
+                    return Ok(CallOut::Fn(module.clone(), p, args));
+                }
+                Some(Err(why)) => return Err(self.not_lowerable(segs, why, span)),
+                None => {}
+            }
+        }
+        if let Some(f) = self.backend.host().function(segs) {
+            let mut ctx = self.ctx_now();
+            return f(args, &mut ctx)
+                .map(CallOut::Value)
+                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+        }
+        if !is_core_ctor {
+            if let Some((m, rest)) = self.other_module(module, segs) {
+                match m.scope.resolve_fn(&rest) {
+                    Some(Ok(ir)) => {
+                        let p = m.proto(ir).map_err(Flow::Err)?;
+                        return Ok(CallOut::Fn(m.clone(), p, args));
+                    }
+                    Some(Err(why)) => return Err(self.not_lowerable(segs, why, span)),
+                    None => {}
+                }
+            }
+            #[cfg(feature = "dev")]
+            if matches!(module.origin, Origin::Registry) {
+                if let Some((scope, ir)) =
+                    crate::registry::HotRegistry::global().sibling_scoped(&module.file, segs)
+                {
+                    let m = registry_module(&scope);
+                    let p = m.proto(&ir).map_err(Flow::Err)?;
+                    return Ok(CallOut::Fn(m, p, args));
+                }
+            }
+            if let (Origin::Engine(shared), [ty, f]) = (&module.origin, segs) {
+                if f == "default" && args.is_empty() && module.has_types {
+                    let types = shared.types.borrow();
+                    if let Some(v) = types
+                        .lookup(&module.name, ty)
+                        .and_then(|id| types.default_value(id))
+                    {
+                        return Ok(CallOut::Value(RtVal::Data(v)));
+                    }
+                }
+            }
+        }
+        rt::ctor_call(self, segs, args, span).map(CallOut::Value)
+    }
+
+    fn not_lowerable(&self, segs: &[String], why: &NotLowerable, span: Span) -> Flow<B> {
+        Flow::Err(
+            self.mk_diag(
+                span,
+                format!(
+                    "`{}` cannot run in a hot view: {} (line {}, column {})",
+                    segs.join("::"),
+                    why.reason,
+                    why.span.line,
+                    why.span.col
+                ),
+                Some(
+                    "unannotated helpers are interpreted when they use the supported subset; move \
+                 this call into compiled code or simplify the helper"
+                        .into(),
+                ),
+            ),
+        )
+    }
+
+    /// A method a module declares for the receiver's type (`impl Card { fn title(&self) }`).
+    fn user_method(
+        &self,
+        module: &Rc<VmModule>,
+        recv: &RtVal<B>,
+        method: &str,
+    ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
+        if !matches!(module.origin, Origin::Engine(_)) {
+            return None;
+        }
+        let ty = match recv.as_hot()? {
+            HotVal::Struct(s) => s.name.to_string(),
+            HotVal::Enum { ty, .. } if !ty.is_empty() => ty.to_string(),
+            _ => return None,
+        };
+        let segs = [ty, method.to_string()];
+        let ir = module.scope.resolve_fn(&segs)?.ok()?;
+        if ir.params.first().map(|p| p.name.as_str()) != Some("self") {
+            return None;
+        }
+        Some((module.clone(), module.proto(ir).ok()?))
+    }
+
+    fn ctx_now(&mut self) -> Ctx<'_, B> {
+        Ctx {
+            window: self.window.as_deref_mut(),
+            cx: self.cx,
+            backend: self.backend,
+        }
+    }
+
+    // ---- values ----
+
+    fn get_field(
+        &mut self,
+        proto: &Proto,
+        ix: usize,
+        v: RtVal<B>,
+        span: Span,
+    ) -> EResult<RtVal<B>, B> {
+        let fd = &proto.fields[ix];
+        let member = &*fd.name;
+        match v {
+            RtVal::Data(HotVal::Struct(s)) => {
+                if let Some((shape, i)) = &fd.known {
+                    if let Some(f) = s.field_at(shape, *i) {
+                        return Ok(RtVal::Data(f.clone()));
+                    }
+                }
+                if let Some((shape, i)) = &*fd.ic.borrow() {
+                    if let Some(f) = s.field_at(shape, *i) {
+                        return Ok(RtVal::Data(f.clone()));
+                    }
+                }
+                match s.fields.iter().position(|(n, _)| &**n == member) {
+                    Some(i) => {
+                        if let Some(shape) = s.shape() {
+                            *fd.ic.borrow_mut() = Some((shape.clone(), i));
+                        }
+                        Ok(RtVal::Data(s.fields[i].1.clone()))
+                    }
+                    None => self.fail(span, format!("unknown field `.{member}` on struct")),
+                }
+            }
+            RtVal::Data(HotVal::Opaque(o)) => match self.backend.opaque_field(&o, member) {
+                Some(f) => Ok(RtVal::Data(f)),
+                None => self.fail(
+                    span,
+                    format!("unknown field `.{member}` on `{}`", o.short_type_name()),
+                ),
+            },
+            RtVal::Data(h) => match h.field(member) {
+                Some(f) => Ok(RtVal::Data(f.clone())),
+                None => self.fail(
+                    span,
+                    format!("unknown field `.{member}` on {}", h.type_name()),
+                ),
+            },
+            RtVal::Tuple(mut items) => {
+                let Ok(i) = member.parse::<usize>() else {
+                    return self.fail(span, format!("invalid tuple index `.{member}`"));
+                };
+                if i < items.len() {
+                    Ok(items.swap_remove(i))
+                } else {
+                    self.fail(span, format!("tuple index `.{i}` out of bounds"))
+                }
+            }
+            other => self.fail(
+                span,
+                format!("cannot read field `.{member}` on {}", other.kind_name()),
+            ),
+        }
+    }
+
+    fn get_index(&mut self, b: RtVal<B>, ix: RtVal<B>, span: Span) -> EResult<RtVal<B>, B> {
+        let ix = ix.as_hot().and_then(HotVal::as_int).unwrap_or_default() as usize;
+        match b {
+            RtVal::Data(HotVal::List(items)) => match items.get(ix) {
+                Some(v) => Ok(RtVal::Data(v.clone())),
+                None => self.fail(
+                    span,
+                    format!("index {ix} out of bounds (len {})", items.len()),
+                ),
+            },
+            RtVal::List(mut items) => {
+                if ix < items.len() {
+                    Ok(items.remove(ix))
+                } else {
+                    self.fail(
+                        span,
+                        format!("index {ix} out of bounds (len {})", items.len()),
+                    )
+                }
+            }
+            other => self.fail(span, format!("cannot index into {}", other.kind_name())),
+        }
+    }
+
+    fn slice(
+        &mut self,
+        b: RtVal<B>,
+        from: Option<i64>,
+        to: Option<i64>,
+        inclusive: bool,
+        span: Span,
+    ) -> EResult<RtVal<B>, B> {
+        let start_opt = from.map(|v| v.max(0) as usize);
+        let end_opt = to.map(|v| v.max(0) as usize);
+        let bounds = |len: usize| -> Result<(usize, usize), String> {
+            let start = start_opt.unwrap_or(0);
+            let end = match end_opt {
+                Some(e) if inclusive => e.saturating_add(1),
+                Some(e) => e,
+                None => len,
+            };
+            if start <= end && end <= len {
+                Ok((start, end))
+            } else {
+                Err(format!(
+                    "slice range {start}..{end} out of bounds (len {len})"
+                ))
+            }
+        };
+        match b {
+            RtVal::Data(HotVal::List(items)) => {
+                let (lo, hi) =
+                    bounds(items.len()).map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                Ok(RtVal::Data(HotVal::list(items[lo..hi].to_vec())))
+            }
+            RtVal::List(items) => {
+                let (lo, hi) =
+                    bounds(items.len()).map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                let mut out = Vec::with_capacity(hi - lo);
+                for item in &items[lo..hi] {
+                    let Some(c) = item.try_clone() else {
+                        return self.fail(span, "cannot slice list of non-cloneable elements");
+                    };
+                    out.push(c);
+                }
+                Ok(rt::pack_list(out))
+            }
+            RtVal::Data(HotVal::Str(s)) => {
+                let (lo, hi) =
+                    bounds(s.len()).map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                match s.get(lo..hi) {
+                    Some(sub) => Ok(RtVal::Data(HotVal::str(sub))),
+                    None => self.fail(
+                        span,
+                        format!("string slice {lo}..{hi} is not on char boundary"),
+                    ),
+                }
+            }
+            other => self.fail(span, format!("cannot slice {}", other.kind_name())),
+        }
+    }
+
+    fn make_struct(&mut self, proto: &Proto, ix: usize, span: Span) -> EResult<RtVal<B>, B> {
+        let desc = &proto.structs[ix];
+        let rest = if desc.has_rest {
+            Some(self.pop())
+        } else {
+            None
+        };
+        let vals = self.stack.split_off(self.stack.len() - desc.fields.len());
+        self.alloc(32 + desc.fields.len() * 32, span)?;
+        let mut map: Vec<(Rc<str>, HotVal)> = Vec::with_capacity(vals.len());
+        for ((name, fspan), v) in desc.fields.iter().zip(vals) {
+            let h = v.into_hot().map_err(|o| {
+                Flow::Err(self.mk_diag(
+                    *fspan,
+                    format!(
+                        "struct field `{name}` expects plain data, got {}",
+                        o.kind_name()
+                    ),
+                    None,
+                ))
+            })?;
+            map.push((name.clone(), h));
+        }
+        let rest_struct = match rest.as_ref().and_then(RtVal::as_hot) {
+            Some(HotVal::Struct(rs)) => Some(rs.clone()),
+            _ => None,
+        };
+        if let Some(shape) = &desc.shape {
+            let default = match &desc.type_default {
+                Some(HotVal::Struct(d)) => Some(d.clone()),
+                _ => None,
+            };
+            let mut out = Vec::with_capacity(shape.names.len());
+            for n in shape.names.iter() {
+                let v = map
+                    .iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| {
+                        rest_struct.as_ref().and_then(|r| {
+                            r.fields
+                                .iter()
+                                .find(|(k, _)| k == n)
+                                .map(|(_, v)| v.clone())
+                        })
+                    })
+                    .or_else(|| {
+                        if rest.is_some() {
+                            default.as_ref().and_then(|d| {
+                                d.fields
+                                    .iter()
+                                    .find(|(k, _)| k == n)
+                                    .map(|(_, v)| v.clone())
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                match v {
+                    Some(v) => out.push(v),
+                    None => {
+                        return self.fail(
+                            span,
+                            format!("missing field `{n}` in `{}`", shape.type_name),
+                        )
+                    }
+                }
+            }
+            for (k, _) in &map {
+                if shape.index_of(k).is_none() {
+                    return self.fail(span, format!("`{}` has no field `{k}`", shape.type_name));
+                }
+            }
+            return Ok(RtVal::Data(HotVal::Struct(Rc::new(StructVal::with_shape(
+                shape.clone(),
+                out,
+            )))));
+        }
+        if let Some(rs) = rest_struct {
+            for (k, v) in &rs.fields {
+                if !map.iter().any(|(ek, _)| ek == k) {
+                    map.push((k.clone(), v.clone()));
+                }
+            }
+        }
+        let path = &desc.path;
+        if path.len() >= 2 {
+            Ok(RtVal::Data(HotVal::Enum {
+                ty: Rc::from(path[path.len() - 2].as_str()),
+                variant: Rc::from(path[path.len() - 1].as_str()),
+                fields: EnumFields::Named(map),
+            }))
+        } else {
+            let name = path.last().map(String::as_str).unwrap_or("");
+            Ok(RtVal::Data(HotVal::new_struct(name, map)))
+        }
+    }
+
+    fn global_value(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+    ) -> EResult<Option<RtVal<B>>, B> {
+        match self.scope_const(module, segs, Span::default())? {
+            Some(PathOut::Value(v)) => Ok(Some(v)),
+            Some(PathOut::Frame(m, p)) => Ok(Some(self.run_fn_nested(m, p, Span::default())?)),
+            None => Ok(self.backend.host().const_value(segs).map(RtVal::Data)),
+        }
+    }
+
+    fn run_fn_nested(&mut self, m: Rc<VmModule>, p: Rc<Proto>, span: Span) -> EResult<RtVal<B>, B> {
+        self.push_fn_frame(m, p, 0, &[], span, true)?;
+        self.run()
+    }
+
+    fn format(
+        &mut self,
+        module: &Rc<VmModule>,
+        base: usize,
+        fd: &FormatDesc,
+        span: Span,
+    ) -> EResult<RtVal<B>, B> {
+        let named = self.stack.split_off(self.stack.len() - fd.nnamed);
+        let pos = self.stack.split_off(self.stack.len() - fd.npos);
+        let mut out = String::new();
+        let mut next_pos = 0usize;
+        let mut name_ix = 0usize;
+        for piece in &fd.pieces {
+            match piece {
+                FmtPiece::Text(t) => {
+                    self.vm_check_str(out.len() as u128 + t.len() as u128, span)?;
+                    out.push_str(t);
+                }
+                FmtPiece::Arg(arg) => {
+                    let val = match &arg.arg {
+                        FmtRef::Next => {
+                            let i = next_pos;
+                            next_pos += 1;
+                            pos.get(i).and_then(RtVal::try_clone)
+                        }
+                        FmtRef::Index(i) => pos.get(*i).and_then(RtVal::try_clone),
+                        FmtRef::Name(_) => {
+                            let r = &fd.names[name_ix];
+                            name_ix += 1;
+                            match r {
+                                NameRef::Named(i) => named.get(*i).and_then(RtVal::try_clone),
+                                NameRef::Local(s) => self.stack[base + *s as usize].try_clone(),
+                                NameRef::Global(segs) => self.global_value(module, segs)?,
+                            }
+                        }
+                    };
+                    let Some(val) = val else {
+                        return self.fail(span, format!("missing format argument {:?}", arg.arg));
+                    };
+                    if let Some(width) = arg.width {
+                        self.vm_check_str(out.len() as u128 + width as u128, span)?;
+                    }
+                    let piece = rt::format_rt_val(&val, arg);
+                    self.vm_check_str(out.len() as u128 + piece.len() as u128, span)?;
+                    out.push_str(&piece);
+                }
+            }
+        }
+        self.alloc(out.len(), span)?;
+        match &*fd.mac {
+            "format" => Ok(RtVal::Data(HotVal::str(out))),
+            "println" => {
+                println!("{out}");
+                Ok(RtVal::Data(HotVal::Unit))
+            }
+            "eprintln" => {
+                eprintln!("{out}");
+                Ok(RtVal::Data(HotVal::Unit))
+            }
+            "print" => {
+                print!("{out}");
+                Ok(RtVal::Data(HotVal::Unit))
+            }
+            "eprint" => {
+                eprint!("{out}");
+                Ok(RtVal::Data(HotVal::Unit))
+            }
+            mac @ ("panic" | "unreachable" | "todo") => self.fail(span, format!("{mac}!: {out}")),
+            mac => self.fail(span, format!("unsupported format macro `{mac}!`")),
+        }
+    }
+
+    fn method(
+        &mut self,
+        recv: RtVal<B>,
+        method: &str,
+        mut args: Vec<RtVal<B>>,
+        turbofish: Option<&str>,
+        span: Span,
+    ) -> EResult<RtVal<B>, B> {
+        match (&recv, method) {
+            (RtVal::Node(_), "when") => {
+                if args.len() != 2 {
+                    return self.fail(span, "`.when(cond, |el| ...)` expects 2 arguments");
+                }
+                let cl = args.pop().unwrap();
+                let Some(cond) = args[0].as_bool() else {
+                    return self.fail(span, "`.when` condition must be bool");
+                };
+                return if cond {
+                    self.call_rt_closure(cl, vec![recv], span)
+                } else {
+                    Ok(recv)
+                };
+            }
+            (RtVal::Node(_), "when_some") => {
+                if args.len() != 2 {
+                    return self.fail(span, "`.when_some(opt, |el, v| ...)` expects 2 arguments");
+                }
+                let cl = args.pop().unwrap();
+                let Some(opt) = rt::into_rt_opt(args.pop().unwrap()) else {
+                    return self.fail(span, "`.when_some` expects Option");
+                };
+                return match opt {
+                    Some(v) => self.call_rt_closure(cl, vec![recv, v], span),
+                    None => Ok(recv),
+                };
+            }
+            (RtVal::Node(_), "when_none") => {
+                if args.len() != 2 {
+                    return self.fail(span, "`.when_none(opt, |el| ...)` expects 2 arguments");
+                }
+                let cl = args.pop().unwrap();
+                let Some(opt) = rt::into_rt_opt(args.pop().unwrap()) else {
+                    return self.fail(span, "`.when_none` expects Option");
+                };
+                return if opt.is_none() {
+                    self.call_rt_closure(cl, vec![recv], span)
+                } else {
+                    Ok(recv)
+                };
+            }
+            (RtVal::Node(_), "map") => {
+                if args.len() != 1 {
+                    return self.fail(span, "`.map(|el| ...)` expects 1 argument");
+                }
+                let cl = args.pop().unwrap();
+                return self.call_rt_closure(cl, vec![recv], span);
+            }
+            (RtVal::Data(HotVal::Bool(b)), "then") => {
+                if args.len() != 1 {
+                    return self.fail(span, "`.then(|| ...)` expects 1 argument");
+                }
+                let b = *b;
+                let cl = args.pop().unwrap();
+                return if b {
+                    let v = self.call_rt_closure(cl, Vec::new(), span)?;
+                    Ok(rt::pack_opt(Some(v)))
+                } else {
+                    Ok(RtVal::Data(HotVal::none()))
+                };
+            }
+            _ => {}
+        }
+        match recv {
+            RtVal::Node(node) => {
+                let backend = self.backend;
+                let mut ctx = self.ctx_now();
+                match backend.node_method(node, method, args, &mut ctx) {
+                    Ok(v) => Ok(v),
+                    Err(msg) => {
+                        let hint = if msg.starts_with("unknown method") {
+                            self.method_hint(method)
+                        } else {
+                            None
+                        };
+                        Err(Flow::Err(self.mk_diag(span, msg, hint)))
+                    }
+                }
+            }
+            RtVal::Element(_) if method == "into_any_element" || method == "into" => Ok(recv),
+            RtVal::Element(_) => Err(Flow::Err(self.mk_diag(
+                span,
+                format!("unknown method `.{method}()` on finished Element"),
+                self.method_hint(method),
+            ))),
+            RtVal::Slots => rt::eval_slots_method(self, method, args, span),
+            RtVal::Callback(cb) => match method {
+                "emit" => {
+                    let Some(action) = args.into_iter().next() else {
+                        return self.fail(span, "`.emit(action, window, cx)` expects action");
+                    };
+                    let action = action.into_hot().map_err(|o| {
+                        Flow::Err(self.mk_diag(
+                            span,
+                            format!("action must be data, got {}", o.kind_name()),
+                            None,
+                        ))
+                    })?;
+                    let Some(window) = self.window.as_deref_mut() else {
+                        return self.fail(
+                            span,
+                            "cannot call `on_action.emit(...)` without a `&mut Window`",
+                        );
+                    };
+                    let res = cb.emit(&action, window, self.cx);
+                    res.map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                    Ok(RtVal::Data(HotVal::Unit))
+                }
+                "clone" => Ok(RtVal::Callback(cb)),
+                _ => self.fail(span, format!("unknown method `.{method}()` on HotCallback")),
+            },
+            RtVal::Window => rt::eval_window_method(self, method, args, span),
+            RtVal::Cx => rt::eval_cx_method(self, method, args, span),
+            RtVal::State(state) => rt::eval_state_method(self, state, method, args, span),
+            RtVal::Opt(opt) => rt::eval_opt_method(self, opt.map(|b| *b), method, args, span),
+            RtVal::List(items) => rt::eval_list_method(self, items, method, args, turbofish, span),
+            RtVal::Data(val) => rt::eval_data_method(self, val, method, args, turbofish, span),
+            RtVal::Tuple(items) => match method {
+                "clone" => Ok(RtVal::Tuple(items)),
+                _ => self.fail(span, format!("unknown method `.{method}()` on tuple")),
+            },
+            RtVal::Closure(_) => {
+                self.fail(span, format!("unknown method `.{method}()` on closure"))
+            }
+            RtVal::Moved => self.fail(span, format!("cannot call `.{method}()` on moved value")),
+        }
+    }
+
+    /// A mutating method (`push`, `pop`, `extend`, `push_str`, `retain`, `sort_by_key`) on a
+    /// local, updated in place.
+    fn mut_method(
+        &mut self,
+        at: usize,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<RtVal<B>, B> {
+        let grow = |vm: &Self, items: usize, bytes: usize| -> EResult<(), B> {
+            match &vm.stack[at] {
+                RtVal::Data(HotVal::List(v)) => {
+                    vm.vm_check_len(v.len() as u128 + items as u128, span)
+                }
+                RtVal::List(v) => vm.vm_check_len(v.len() as u128 + items as u128, span),
+                RtVal::Data(HotVal::Str(s)) => {
+                    vm.vm_check_str(s.len() as u128 + bytes as u128, span)
+                }
+                _ => Ok(()),
+            }
+        };
+        let unit = RtVal::Data(HotVal::Unit);
+        match method {
+            "push" => {
+                let Some(item) = args.into_iter().next() else {
+                    return self.fail(span, "`.push()` expects 1 argument");
+                };
+                let added = match item.as_hot() {
+                    Some(HotVal::Char(c)) => c.len_utf8(),
+                    Some(HotVal::Str(a)) => a.len(),
+                    _ => 0,
+                };
+                grow(self, 1, added)?;
+                self.alloc(16 + added, span)?;
+                let slot = &mut self.stack[at];
+                let bad = match slot {
+                    RtVal::Data(HotVal::List(v)) => {
+                        match item.into_hot() {
+                            Ok(h) => Rc::make_mut(v).push(h),
+                            Err(r) => {
+                                let mut mixed: Vec<RtVal<B>> =
+                                    v.iter().cloned().map(RtVal::Data).collect();
+                                mixed.push(r);
+                                *slot = RtVal::List(mixed);
+                            }
+                        }
+                        None
+                    }
+                    RtVal::List(v) => {
+                        v.push(item);
+                        None
+                    }
+                    RtVal::Data(HotVal::Str(s)) => {
+                        let mut next = s.to_string();
+                        match item.as_hot() {
+                            Some(HotVal::Char(c)) => next.push(*c),
+                            Some(HotVal::Str(a)) => next.push_str(a),
+                            _ => return self.fail(span, "`.push()` on string expects char"),
+                        }
+                        *s = Rc::from(next);
+                        None
+                    }
+                    other => Some(other.kind_name()),
+                };
+                match bad {
+                    Some(kind) => self.fail(
+                        span,
+                        format!("`.push()` expects a list or string, got {kind}"),
+                    ),
+                    None => Ok(unit),
+                }
+            }
+            "push_str" => {
+                let Some(suffix) = args.first().and_then(RtVal::as_str).map(str::to_string) else {
+                    return self.fail(span, "`.push_str()` expects &str");
+                };
+                grow(self, 0, suffix.len())?;
+                self.alloc(suffix.len(), span)?;
+                match &mut self.stack[at] {
+                    RtVal::Data(HotVal::Str(s)) => {
+                        let mut next = String::with_capacity(s.len() + suffix.len());
+                        next.push_str(s);
+                        next.push_str(&suffix);
+                        *s = Rc::from(next);
+                        Ok(unit)
+                    }
+                    other => {
+                        let kind = other.kind_name();
+                        self.fail(span, format!("`.push_str()` expects a string, got {kind}"))
+                    }
+                }
+            }
+            "extend" => {
+                let Some(extra) = args.into_iter().next().and_then(rt::into_rt_vec) else {
+                    return self.fail(span, "`.extend()` expects an iterable");
+                };
+                grow(self, extra.len(), 0)?;
+                self.alloc(extra.len() * 16, span)?;
+                let slot = &mut self.stack[at];
+                let bad = match slot {
+                    RtVal::Data(HotVal::List(v)) => {
+                        if extra.iter().all(RtVal::is_data) {
+                            let m = Rc::make_mut(v);
+                            m.extend(extra.into_iter().filter_map(|x| x.into_hot().ok()));
+                        } else {
+                            let mut mixed: Vec<RtVal<B>> =
+                                v.iter().cloned().map(RtVal::Data).collect();
+                            mixed.extend(extra);
+                            *slot = RtVal::List(mixed);
+                        }
+                        None
+                    }
+                    RtVal::List(v) => {
+                        v.extend(extra);
+                        None
+                    }
+                    other => Some(other.kind_name()),
+                };
+                match bad {
+                    Some(kind) => {
+                        self.fail(span, format!("`.extend()` expects a list, got {kind}"))
+                    }
+                    None => Ok(unit),
+                }
+            }
+            "pop" => {
+                let res = match &mut self.stack[at] {
+                    RtVal::Data(HotVal::List(v)) => Ok(Rc::make_mut(v).pop().map(RtVal::Data)),
+                    RtVal::List(v) => Ok(v.pop()),
+                    RtVal::Data(HotVal::Str(s)) => {
+                        let mut owned = s.to_string();
+                        let popped = owned.pop().map(|c| RtVal::Data(HotVal::Char(c)));
+                        *s = Rc::from(owned);
+                        Ok(popped)
+                    }
+                    other => Err(other.kind_name()),
+                };
+                match res {
+                    Ok(p) => Ok(rt::pack_opt(p)),
+                    Err(kind) => self.fail(
+                        span,
+                        format!("`.pop()` expects a list or string, got {kind}"),
+                    ),
+                }
+            }
+            "retain" | "sort_by_key" => {
+                let Some(cl) = args.into_iter().next() else {
+                    return self.fail(span, format!("`.{method}()` expects closure"));
+                };
+                let cur = match self.stack[at].try_clone() {
+                    Some(v) => v,
+                    None => std::mem::replace(&mut self.stack[at], RtVal::Moved),
+                };
+                let Some(items) = rt::into_rt_vec(cur) else {
+                    return self.fail(span, format!("`.{method}()` expects a list"));
+                };
+                let mut keyed: Vec<(HotVal, RtVal<B>)> = Vec::with_capacity(items.len());
+                let mut kept = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(probe) = item.try_clone() else {
+                        return self.fail(span, format!("`.{method}()` items must be cloneable"));
+                    };
+                    let Some(c) = cl.try_clone() else {
+                        return self.fail(
+                            span,
+                            format!("`.{method}()` closure must be callable repeatedly"),
+                        );
+                    };
+                    let r = self.call_rt_closure(c, vec![probe], span)?;
+                    if method == "retain" {
+                        if r.as_bool().unwrap_or(false) {
+                            kept.push(item);
+                        }
+                    } else {
+                        let key = r.into_hot().map_err(|o| {
+                            Flow::Err(self.mk_diag(
+                                span,
+                                format!("`.sort_by_key()` key must be data, got {}", o.kind_name()),
+                                None,
+                            ))
+                        })?;
+                        keyed.push((key, item));
+                    }
+                }
+                if method == "sort_by_key" {
+                    keyed.sort_by(|(a, _), (b, _)| {
+                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    kept = keyed.into_iter().map(|(_, it)| it).collect();
+                }
+                self.stack[at] = rt::pack_list(kept);
+                Ok(unit)
+            }
+            _ => self.fail(span, format!("unknown method `.{method}()`")),
+        }
+    }
+
+    // ---- patterns ----
+
+    fn const_pattern_value(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+    ) -> EResult<Option<HotVal>, B> {
+        let v = match self.scope_const(module, segs, Span::default()) {
+            Ok(Some(PathOut::Value(v))) => Some(v),
+            Ok(Some(PathOut::Frame(m, p))) => self.run_fn_nested(m, p, Span::default()).ok(),
+            _ => None,
+        };
+        Ok(v.and_then(|v| v.into_hot().ok()))
+    }
+
+    fn bind_pat(
+        &mut self,
+        module: &Rc<VmModule>,
+        base: usize,
+        pat: &Pat,
+        val: RtVal<B>,
+    ) -> EResult<bool, B> {
+        Ok(match pat {
+            Pat::Wild | Pat::Rest => true,
+            Pat::Const(segs) => {
+                let cv = self.const_pattern_value(module, segs)?;
+                cv.is_some_and(|cv| val.as_hot().is_some_and(|b| &cv == b))
+            }
+            Pat::Bind(slot, sub) => {
+                if let Some(sub) = sub {
+                    let Some(probe) = val.try_clone() else {
+                        return Ok(false);
+                    };
+                    if !self.bind_pat(module, base, sub, probe)? {
+                        return Ok(false);
+                    }
+                }
+                self.stack[base + *slot as usize] = val;
+                true
+            }
+            Pat::Lit(l) => val.as_hot().is_some_and(|h| h == l),
+            Pat::Or(cases) => {
+                for c in cases {
+                    let Some(probe) = val.try_clone() else {
+                        return Ok(false);
+                    };
+                    if self.bind_pat(module, base, c, probe)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Pat::Range(lo, hi, inclusive) => {
+                let Some(h) = val.as_hot() else {
+                    return Ok(false);
+                };
+                let lo_ok = lo.as_ref().is_none_or(|l| h >= l);
+                let hi_ok = hi
+                    .as_ref()
+                    .is_none_or(|u| if *inclusive { h <= u } else { h < u });
+                lo_ok && hi_ok
+            }
+            Pat::Tuple(ps) => match rt::into_rt_tuple(val) {
+                Some(items) => self.bind_seq(module, base, ps, items)?,
+                None => false,
+            },
+            Pat::Slice(ps) => match rt::into_rt_vec(val) {
+                Some(items) => self.bind_seq(module, base, ps, items)?,
+                None => false,
+            },
+            Pat::Path(segs) => {
+                let last = segs.last().map(String::as_str).unwrap_or("");
+                if last == "None" && (segs.len() == 1 || segs[segs.len() - 2] == "Option") {
+                    return Ok(matches!(
+                        val,
+                        RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None))
+                    ));
+                }
+                if let Some(HotVal::Enum {
+                    ty,
+                    variant,
+                    fields: EnumFields::Unit,
+                }) = val.as_hot()
+                {
+                    let ty_ok = segs.len() < 2 || ty.is_empty() || **ty == *segs[segs.len() - 2];
+                    return Ok(ty_ok && &**variant == last);
+                }
+                if let Some(cv) = self.const_pattern_value(module, segs)? {
+                    return Ok(val.as_hot().is_some_and(|b| &cv == b));
+                }
+                if let Some(cv) = self.backend.host().const_value(segs) {
+                    return Ok(val.as_hot().is_some_and(|b| &cv == b));
+                }
+                if let Some(pv) = self.backend.path_value(segs) {
+                    return Ok(matches!((pv.as_hot(), val.as_hot()), (Some(a), Some(b)) if a == b));
+                }
+                false
+            }
+            Pat::TupleStruct(path, elems) => {
+                let last = path.last().map(String::as_str).unwrap_or("");
+                if last == "Some" {
+                    return Ok(match rt::into_rt_opt(val) {
+                        Some(Some(inner)) if elems.len() == 1 => {
+                            self.bind_pat(module, base, &elems[0], inner)?
+                        }
+                        _ => false,
+                    });
+                }
+                if let RtVal::Data(HotVal::Enum {
+                    ty,
+                    variant,
+                    fields: EnumFields::Tuple(items),
+                }) = val
+                {
+                    let ty_ok = path.len() < 2 || ty.is_empty() || *ty == *path[path.len() - 2];
+                    if ty_ok && &*variant == last {
+                        let items = items.into_iter().map(RtVal::Data).collect();
+                        return self.bind_seq(module, base, elems, items);
+                    }
+                }
+                false
+            }
+            Pat::Struct(path, fields) => {
+                let last = path.last().map(String::as_str).unwrap_or("");
+                let found: Option<Vec<(Rc<str>, HotVal)>> = match val {
+                    RtVal::Data(HotVal::Struct(st)) => {
+                        if !st.name.is_empty() && &*st.name != last {
+                            return Ok(false);
+                        }
+                        Some(st.fields.clone())
+                    }
+                    RtVal::Data(HotVal::Enum {
+                        ty,
+                        variant,
+                        fields: EnumFields::Named(sf),
+                    }) => {
+                        let ty_ok = path.len() < 2 || ty.is_empty() || *ty == *path[path.len() - 2];
+                        if !ty_ok || &*variant != last {
+                            return Ok(false);
+                        }
+                        Some(sf)
+                    }
+                    _ => None,
+                };
+                let Some(sf) = found else {
+                    return Ok(false);
+                };
+                for (fname, fpat) in fields {
+                    let Some((_, fv)) = sf.iter().find(|(k, _)| k == fname) else {
+                        return Ok(false);
+                    };
+                    if !self.bind_pat(module, base, fpat, RtVal::Data(fv.clone()))? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+        })
+    }
+
+    fn bind_seq(
+        &mut self,
+        module: &Rc<VmModule>,
+        base: usize,
+        pats: &[Pat],
+        items: Vec<RtVal<B>>,
+    ) -> EResult<bool, B> {
+        let rest = pats.iter().position(|p| matches!(p, Pat::Rest));
+        match rest {
+            None => {
+                if pats.len() != items.len() {
+                    return Ok(false);
+                }
+                for (p, it) in pats.iter().zip(items) {
+                    if !self.bind_pat(module, base, p, it)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Some(pos) => {
+                let (prefix, suffix) = (&pats[..pos], &pats[pos + 1..]);
+                if items.len() < prefix.len() + suffix.len() {
+                    return Ok(false);
+                }
+                let mut it = items.into_iter();
+                for p in prefix {
+                    let v = it.next().expect("length checked");
+                    if !self.bind_pat(module, base, p, v)? {
+                        return Ok(false);
+                    }
+                }
+                let skip = it.len() - suffix.len();
+                for _ in 0..skip {
+                    it.next();
+                }
+                for p in suffix {
+                    let v = it.next().expect("length checked");
+                    if !self.bind_pat(module, base, p, v)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
+enum PathOut<B: UiBackend> {
+    Value(RtVal<B>),
+    Frame(Rc<VmModule>, Rc<Proto>),
+}
+
+enum CallOut<B: UiBackend> {
+    Value(RtVal<B>),
+    Fn(Rc<VmModule>, Rc<Proto>, Vec<RtVal<B>>),
+    Closure(Rc<HotClosure<B>>, Vec<RtVal<B>>),
+}
+
+impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
+    fn backend(&self) -> &'a B {
+        self.backend
+    }
+
+    fn ctx(&mut self) -> Ctx<'_, B> {
+        self.ctx_now()
+    }
+
+    fn slots(&mut self) -> Option<&mut HotSlots<B::Element>> {
+        self.slots.as_deref_mut()
+    }
+
+    fn notified(&mut self) -> &mut bool {
+        &mut self.notified
+    }
+
+    fn diag(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> HotDiagnostic {
+        self.mk_diag(span, msg, hint)
+    }
+
+    fn check_len(&self, len: u128, span: Span) -> EResult<(), B> {
+        self.vm_check_len(len, span)
+    }
+
+    fn check_str(&self, len: u128, span: Span) -> EResult<(), B> {
+        self.vm_check_str(len, span)
+    }
+
+    fn invoke_closure_tracking_first(
+        &mut self,
+        closure: &HotClosure<B>,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<(RtVal<B>, Option<RtVal<B>>), B> {
+        self.run_closure_nested(closure, args, span)
+    }
+}
+
+fn lit_value(l: &LitIr) -> HotVal {
+    match l {
+        LitIr::Int(i) => HotVal::Int(*i),
+        LitIr::Float(f) => HotVal::Float(*f),
+        LitIr::Str(s) => HotVal::str(s),
+        LitIr::Bool(b) => HotVal::Bool(*b),
+        LitIr::Char(c) => HotVal::Char(*c),
+    }
+}
+
+/// `?`: `Ok(Ok(inner))` continues, `Ok(Err(value))` returns `value`, `Err(kind)` is a type error.
+fn try_value<B: UiBackend>(v: RtVal<B>) -> Result<Result<RtVal<B>, RtVal<B>>, &'static str> {
+    match v {
+        RtVal::Opt(Some(v)) => Ok(Ok(*v)),
+        RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)) => Ok(Err(RtVal::Data(HotVal::none()))),
+        RtVal::Data(HotVal::Opt(Some(v))) => Ok(Ok(RtVal::Data(*v))),
+        RtVal::Data(HotVal::Enum {
+            variant,
+            fields: EnumFields::Tuple(mut items),
+            ..
+        }) if &*variant == "Ok" && items.len() == 1 => Ok(Ok(RtVal::Data(items.remove(0)))),
+        RtVal::Data(HotVal::Enum {
+            ty,
+            variant,
+            fields,
+        }) if &*variant == "Err" => Ok(Err(RtVal::Data(HotVal::Enum {
+            ty,
+            variant,
+            fields,
+        }))),
+        other => Err(other.kind_name()),
+    }
+}
+
+fn pat_matches_ref<B: UiBackend>(pat: &Pat, val: &RtVal<B>) -> bool {
+    match pat {
+        Pat::Wild | Pat::Rest | Pat::Bind(_, None) => true,
+        Pat::TupleStruct(path, _) if path.last().map(String::as_str) == Some("Some") => {
+            matches!(val, RtVal::Opt(Some(_)) | RtVal::Data(HotVal::Opt(Some(_))))
+        }
+        Pat::Path(segs)
+            if segs.last().map(String::as_str) == Some("None")
+                && (segs.len() == 1 || segs[segs.len() - 2] == "Option") =>
+        {
+            matches!(val, RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)))
+        }
+        _ => false,
+    }
+}
+
+fn flow_to_diag<B: UiBackend>(
+    flow: Flow<B>,
+    file: &Path,
+    span: Span,
+) -> Result<RtVal<B>, HotDiagnostic> {
+    let d = |m: &str| HotDiagnostic {
+        file: file.to_path_buf(),
+        line: span.line,
+        col: span.col,
+        message: m.to_string(),
+        hint: None,
+    };
+    match flow {
+        Flow::Err(d) => Err(d),
+        Flow::Return(v) => Ok(v),
+        Flow::Break(_) => Err(d("`break` outside of a loop")),
+        Flow::Continue => Err(d("`continue` outside of a loop")),
+    }
+}
+
+/// Runs function `ir` of `module` as one render pass and returns its value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_fn<B: UiBackend>(
+    backend: &B,
+    module: &Rc<VmModule>,
+    ir: &Arc<HotFnIr>,
+    args: Vec<RtVal<B>>,
+    slots: Option<&mut HotSlots<B::Element>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, HotDiagnostic> {
+    let proto = module.proto(ir)?;
+    let mut vm = Vm::new(
+        backend,
+        module.limits(),
+        FuelKind::Render,
+        module.file.clone(),
+        slots,
+        window,
+        cx,
+    );
+    let argc = args.len();
+    if argc != proto.nparams as usize {
+        let d = vm.mk_diag(
+            ir.span,
+            format!(
+                "hot function signature changed: compiled caller passed {} args, source now has {}",
+                argc, proto.nparams
+            ),
+            Some("Recompile once after changing a #[hot_ui] function's parameters.".into()),
+        );
+        vm.finish();
+        return Err(d);
+    }
+    vm.stack.extend(args);
+    let base = 0;
+    vm.stack
+        .resize_with(base + proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+    vm.frames.push(Frame {
+        proto,
+        module: module.clone(),
+        base,
+        pc: 0,
+        iter_base: 0,
+        writeback: Vec::new(),
+        boundary: true,
+        counted: false,
+    });
+    let res = vm.run();
+    let file = module.file.clone();
+    vm.finish();
+    match res {
+        Ok(v) => Ok(v),
+        Err(flow) => flow_to_diag(flow, &file, ir.span),
+    }
+}
+
+/// Calls a VM closure from outside a run (an event handler) as one callback run. A failure is
+/// recorded where the closure's module reports errors and returned as one line.
 pub(crate) fn call_closure<B: UiBackend>(
-    _backend: &B,
-    _closure: &HotClosure<B>,
-    _args: Vec<RtVal<B>>,
-    _window: Option<&mut B::Window>,
-    _cx: &mut B::Cx,
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    Err("todo".into())
+    let ClosureImpl::Vm(c) = &closure.inner else {
+        return Err("this closure was made by another engine".into());
+    };
+    let module = c.module.clone();
+    let span = c.proto.span;
+    let mut vm = Vm::new(
+        backend,
+        module.limits(),
+        FuelKind::Callback,
+        module.file.clone(),
+        None,
+        window,
+        cx,
+    );
+    let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
+    vm.finish();
+    match res {
+        Ok(v) => Ok(v),
+        Err(flow) => match flow_to_diag(flow, &module.file, span) {
+            Ok(v) => Ok(v),
+            Err(d) => {
+                module.record_error(&d);
+                Err(d.one_line())
+            }
+        },
+    }
+}
+
+#[cfg(feature = "dev")]
+type RegistryEntry = (std::sync::Weak<FileScope>, Rc<VmModule>);
+
+#[cfg(feature = "dev")]
+thread_local! {
+    static REGISTRY_MODULES: RefCell<FxHashMap<usize, RegistryEntry>> =
+        RefCell::new(FxHashMap::default());
+}
+
+/// The compiled module of one version of a registry file (kept while that version is alive).
+#[cfg(feature = "dev")]
+pub(crate) fn registry_module(scope: &Arc<FileScope>) -> Rc<VmModule> {
+    let key = Arc::as_ptr(scope) as usize;
+    REGISTRY_MODULES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some((weak, m)) = map.get(&key) {
+            if weak.upgrade().is_some_and(|s| Arc::ptr_eq(&s, scope)) {
+                return m.clone();
+            }
+        }
+        map.retain(|_, (w, _)| w.strong_count() > 0);
+        let name: Rc<str> = Rc::from(scope.path().display().to_string());
+        let m = Rc::new(VmModule::new(
+            name,
+            scope.clone(),
+            Origin::Registry,
+            FxHashMap::default(),
+            false,
+        ));
+        map.insert(key, (Arc::downgrade(scope), m.clone()));
+        m
+    })
 }

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::backend::{ClosureImpl, Ctx, HostFn, HotClosure, RtVal, UiBackend};
-use crate::diag::{closest_match, HotDiagnostic};
+use crate::diag::HotDiagnostic;
 use crate::ir::*;
 use crate::limits::{EvalLimits, FuelKind, HotEvalError};
 use crate::registry::HotRegistry;
@@ -1172,111 +1172,6 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
         }
     }
 
-    /// `Some`, `Ok`, `String::new`, `f32::from` and the other std constructors; gives the
-    /// arguments back when `segs` is not one of them.
-    fn eval_builtin_call(
-        &mut self,
-        segs: &[String],
-        args: Vec<RtVal<B>>,
-        span: Span,
-    ) -> EResult<Result<RtVal<B>, Vec<RtVal<B>>>, B> {
-        let last = segs.last().map(String::as_str).unwrap_or("");
-        // Built-in constructors & std helpers.
-        if (segs.len() == 1 && last == "Some")
-            || (segs.len() == 2 && segs[0] == "Option" && last == "Some")
-        {
-            let v = args
-                .into_iter()
-                .next()
-                .ok_or_else(|| Flow::Err(self.diag(span, "`Some` expects 1 argument", None)))?;
-            return Ok(Ok(pack_opt(Some(v))));
-        }
-        if (segs.len() == 1 && (last == "Ok" || last == "Err"))
-            || (segs.len() == 2 && segs[0] == "Result" && (last == "Ok" || last == "Err"))
-        {
-            let v = args
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    Flow::Err(self.diag(span, format!("`{last}` expects 1 argument"), None))
-                })?
-                .into_hot()
-                .map_err(|o| {
-                    Flow::Err(self.diag(
-                        span,
-                        format!("`{last}` expects plain data, got {}", o.kind_name()),
-                        None,
-                    ))
-                })?;
-            return Ok(Ok(RtVal::Data(HotVal::Enum {
-                ty: Rc::from("Result"),
-                variant: Rc::from(last),
-                fields: EnumFields::Tuple(vec![v]),
-            })));
-        }
-        if segs.len() == 2 && segs[0] == "String" && last == "new" {
-            return Ok(Ok(RtVal::Data(HotVal::str(""))));
-        }
-        if segs.len() == 2 && segs[0] == "String" && last == "from" {
-            let s = args
-                .first()
-                .and_then(RtVal::as_str)
-                .unwrap_or("")
-                .to_string();
-            return Ok(Ok(RtVal::Data(HotVal::str(s))));
-        }
-        if segs.len() == 2 && segs[0] == "Vec" && last == "new" {
-            return Ok(Ok(RtVal::Data(HotVal::list(Vec::new()))));
-        }
-        if segs.len() == 2 && segs[0] == "Default" && last == "default" {
-            return Ok(Ok(RtVal::Data(HotVal::Unit)));
-        }
-        if segs.len() == 2 && last == "from" {
-            match segs[0].as_str() {
-                "f32" | "f64" => {
-                    let v = args.first().and_then(RtVal::as_hot).ok_or_else(|| {
-                        Flow::Err(self.diag(span, "`f32::from` expects a value", None))
-                    })?;
-                    let f = match v {
-                        HotVal::Bool(b) => f64::from(u8::from(*b)),
-                        other => other.as_float().ok_or_else(|| {
-                            Flow::Err(self.diag(
-                                span,
-                                format!("cannot convert {} to float", other.type_name()),
-                                None,
-                            ))
-                        })?,
-                    };
-                    return Ok(Ok(RtVal::Data(HotVal::Float(f))));
-                }
-                "usize" | "isize" | "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" => {
-                    let v = args.first().and_then(RtVal::as_hot).ok_or_else(|| {
-                        Flow::Err(self.diag(
-                            span,
-                            format!("`{}::from` expects a value", segs[0]),
-                            None,
-                        ))
-                    })?;
-                    let i = match v {
-                        HotVal::Int(n) => *n,
-                        HotVal::Bool(b) => i64::from(*b),
-                        HotVal::Char(c) => i64::from(*c as u32),
-                        other => {
-                            return self.err(
-                                span,
-                                format!("cannot convert {} to {}", other.type_name(), segs[0]),
-                            );
-                        }
-                    };
-                    return Ok(Ok(RtVal::Data(HotVal::Int(i))));
-                }
-                _ => {}
-            }
-        }
-
-        Ok(Err(args))
-    }
-
     fn eval_path_call(
         &mut self,
         segs: &[String],
@@ -1284,7 +1179,7 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
         arg_exprs: &[ExprIr],
         span: Span,
     ) -> EResult<RtVal<B>, B> {
-        let args = match self.eval_builtin_call(segs, args, span)? {
+        let args = match crate::rt::eval_builtin_call(self, segs, args, span)? {
             Ok(v) => return Ok(v),
             Err(args) => args,
         };
@@ -1349,7 +1244,7 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
 
         // 4. Enum tuple-variant constructor (`Action::Select(3)`, `MyVariant(x)`), else
         // 5. backend built-in constructors (div, v_flex, h_flex, px, Button::new, etc.).
-        self.ctor_call(segs, args, span)
+        crate::rt::ctor_call(self, segs, args, span)
     }
 
     #[inline(never)]
@@ -1387,52 +1282,6 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
                 ),
             ),
         )
-    }
-
-    #[inline(never)]
-    fn ctor_call(
-        &mut self,
-        segs: &[String],
-        args: Vec<RtVal<B>>,
-        span: Span,
-    ) -> EResult<RtVal<B>, B> {
-        let last = segs.last().map(String::as_str).unwrap_or("");
-        if last.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-            let ty = if segs.len() >= 2 {
-                segs[segs.len() - 2].as_str()
-            } else {
-                ""
-            };
-            let mut hot_args = Vec::with_capacity(args.len());
-            for a in args {
-                hot_args.push(a.into_hot().map_err(|o| {
-                    Flow::Err(self.diag(
-                        span,
-                        format!("enum variant `{last}` expects data, got {}", o.kind_name()),
-                        None,
-                    ))
-                })?);
-            }
-            return Ok(RtVal::Data(HotVal::Enum {
-                ty: Rc::from(ty),
-                variant: Rc::from(last),
-                fields: EnumFields::Tuple(hot_args),
-            }));
-        }
-        let mut ctx = Ctx {
-            window: self.window.as_deref_mut(),
-            cx: self.cx,
-            backend: self.backend,
-        };
-        match self.backend.call_fn(segs, args, &mut ctx) {
-            Ok(Some(v)) => Ok(v),
-            Ok(None) => {
-                let joined = segs.join("::");
-                let hint = self.fn_hint(&joined);
-                self.err_hint(span, format!("unknown function `{joined}`"), hint)
-            }
-            Err(m) => self.err(span, m),
-        }
     }
 
     /// Borrows a plain-data `HotVal` through a variable / field chain without cloning intermediates.
@@ -1670,16 +1519,8 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
         let v = self.eval_expr(inner)?;
         match op {
             UnOp::Deref => Ok(v),
-            UnOp::Not => match v.as_hot() {
-                Some(HotVal::Bool(b)) => Ok(RtVal::Data(HotVal::Bool(!b))),
-                Some(HotVal::Int(i)) => Ok(RtVal::Data(HotVal::Int(!i))),
-                _ => self.err(span, format!("cannot apply `!` to {}", v.kind_name())),
-            },
-            UnOp::Neg => match v.as_hot() {
-                Some(HotVal::Int(i)) => Ok(RtVal::Data(HotVal::Int(-i))),
-                Some(HotVal::Float(f)) => Ok(RtVal::Data(HotVal::Float(-f))),
-                _ => self.err(span, format!("cannot negate {}", v.kind_name())),
-            },
+            UnOp::Not | UnOp::Neg => crate::rt::apply_unary(op == UnOp::Neg, &v)
+                .map_err(|m| Flow::Err(self.diag(span, m, None))),
         }
     }
 
@@ -2675,16 +2516,6 @@ impl<'a, B: UiBackend> Evaluator<'a, B> {
             }
         }
         res
-    }
-
-    fn fn_hint(&self, typo: &str) -> Option<String> {
-        let backend_fns = self.backend.known_fns();
-        let host_fns = self.backend.host().function_names();
-        let candidates = backend_fns
-            .iter()
-            .copied()
-            .chain(host_fns.iter().map(String::as_str));
-        closest_match(typo, candidates).map(|s| format!("Did you mean `{s}(...)`?"))
     }
 }
 

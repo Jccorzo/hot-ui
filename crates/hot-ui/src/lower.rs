@@ -6,8 +6,8 @@ use std::path::Path;
 use proc_macro2::Span as PmSpan;
 use syn::spanned::Spanned;
 
+use crate::diag::HotDiagnostic;
 use crate::ir::*;
-use crate::registry::HotDiagnostic;
 use crate::scope::{FileScope, NotLowerable, ScopeBuilder, ScopeFn};
 
 /// Every `#[hot_ui]` function in `source` (free functions, also inside inline modules).
@@ -122,10 +122,32 @@ fn not_lowerable(d: HotDiagnostic) -> NotLowerable {
     }
 }
 
+/// Builds the [`FileScope`] of a module given to an embedded engine: every free function (a
+/// `#[hot_ui]` attribute changes nothing), the methods of inherent and trait `impl` blocks
+/// (`self` is the first parameter) and every `const`. A function that does not lower is
+/// recorded as not lowerable and reported only when called.
+pub(crate) fn lower_module_scope(path: &Path, file: &syn::File) -> FileScope {
+    let mut builder = ScopeBuilder::default();
+    let mut errors = Vec::new();
+    collect_items_mode(path, &file.items, true, true, &mut builder, &mut errors);
+    builder.build(path)
+}
+
 fn collect_items(
     path: &Path,
     items: &[syn::Item],
     collect_helpers: bool,
+    out: &mut ScopeBuilder,
+    errors: &mut Vec<HotDiagnostic>,
+) {
+    collect_items_mode(path, items, collect_helpers, false, out, errors)
+}
+
+fn collect_items_mode(
+    path: &Path,
+    items: &[syn::Item],
+    collect_helpers: bool,
+    engine: bool,
     out: &mut ScopeBuilder,
     errors: &mut Vec<HotDiagnostic>,
 ) {
@@ -135,7 +157,7 @@ fn collect_items(
     };
     for item in items {
         match item {
-            syn::Item::Fn(f) if has_hot_attr(&f.attrs) => {
+            syn::Item::Fn(f) if !engine && has_hot_attr(&f.attrs) => {
                 match lower_fn(path, None, &f.sig, &f.block) {
                     Ok(ir) => out.entries.push(ir),
                     Err(e) => {
@@ -150,7 +172,7 @@ fn collect_items(
                 // support; that is recorded and only reported if a view calls it.
                 out.helpers.push((
                     f.sig.ident.to_string(),
-                    lower_helper(path, None, &f.sig, &f.block),
+                    lower_helper(path, None, &f.sig, &f.block, engine),
                 ));
             }
             syn::Item::Const(c) if collect_helpers && !has_cfg_test_attr(&c.attrs) => {
@@ -161,13 +183,15 @@ fn collect_items(
                 ));
             }
             syn::Item::Impl(imp)
-                if collect_helpers && imp.trait_.is_none() && !has_cfg_test_attr(&imp.attrs) =>
+                if collect_helpers
+                    && (engine || imp.trait_.is_none())
+                    && !has_cfg_test_attr(&imp.attrs) =>
             {
-                collect_impl(path, imp, out);
+                collect_impl(path, imp, out, engine);
             }
             syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_items(path, inner, collect_helpers, out, errors);
+                    collect_items_mode(path, inner, collect_helpers, engine, out, errors);
                 }
             }
             _ => {}
@@ -177,7 +201,7 @@ fn collect_items(
 
 /// The associated functions and consts of an inherent `impl` block, with `Self` read as the
 /// block's type.
-fn collect_impl(path: &Path, imp: &syn::ItemImpl, out: &mut ScopeBuilder) {
+fn collect_impl(path: &Path, imp: &syn::ItemImpl, out: &mut ScopeBuilder, engine: bool) {
     let (ty, _) = type_shape(&imp.self_ty);
     if ty.is_empty() {
         return;
@@ -190,13 +214,14 @@ fn collect_impl(path: &Path, imp: &syn::ItemImpl, out: &mut ScopeBuilder) {
         match item {
             syn::ImplItem::Fn(f) if !has_cfg_test_attr(&f.attrs) => {
                 let lowered = match f.sig.receiver() {
+                    Some(_) if engine => lower_helper(path, Some(&ty), &f.sig, &f.block, true),
                     Some(r) => ScopeFn::NotLowerable(NotLowerable {
                         reason: "it takes `self`; a hot view can call associated functions \
                                  without `self` (`Type::name(..)`)"
                             .into(),
                         span: span_of(r.span()),
                     }),
-                    None => lower_helper(path, Some(&ty), &f.sig, &f.block),
+                    None => lower_helper(path, Some(&ty), &f.sig, &f.block, engine),
                 };
                 out.assoc
                     .push(((ty.clone(), f.sig.ident.to_string()), lowered));
@@ -218,6 +243,7 @@ fn lower_helper(
     self_ty: Option<&str>,
     sig: &syn::Signature,
     block: &syn::Block,
+    allow_self: bool,
 ) -> ScopeFn {
     let unsupported = |span: PmSpan, reason: &str| {
         ScopeFn::NotLowerable(NotLowerable {
@@ -231,7 +257,7 @@ fn lower_helper(
     if let Some(u) = &sig.unsafety {
         return unsupported(u.span(), "`unsafe fn` is not supported in a hot view");
     }
-    match lower_fn(path, self_ty, sig, block) {
+    match lower_fn_mode(path, self_ty, sig, block, allow_self) {
         Ok(ir) => ScopeFn::Ready(std::sync::Arc::new(ir)),
         Err(e) => ScopeFn::NotLowerable(not_lowerable(e)),
     }
@@ -892,6 +918,16 @@ fn lower_fn(
     sig: &syn::Signature,
     block: &syn::Block,
 ) -> LResult<HotFnIr> {
+    lower_fn_mode(path, self_ty, sig, block, false)
+}
+
+fn lower_fn_mode(
+    path: &Path,
+    self_ty: Option<&str>,
+    sig: &syn::Signature,
+    block: &syn::Block,
+    allow_self: bool,
+) -> LResult<HotFnIr> {
     let l = Lower { path, self_ty };
     let mut params = Vec::new();
     // Parameters written as patterns (`(w, h): (i64, i64)`, `&Card { title, .. }: &Card`) take
@@ -899,6 +935,13 @@ fn lower_fn(
     let mut destructure = Vec::new();
     for (ix, input) in sig.inputs.iter().enumerate() {
         match input {
+            syn::FnArg::Receiver(r) if allow_self => {
+                params.push(ParamIr {
+                    name: "self".to_string(),
+                    kind: ParamKind::Value,
+                    by_mut_ref: r.reference.is_some() && r.mutability.is_some(),
+                });
+            }
             syn::FnArg::Receiver(r) => {
                 return l.err(
                     r.span(),

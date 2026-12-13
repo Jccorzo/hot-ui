@@ -1,0 +1,197 @@
+//! The instruction set: 32-bit words in three formats.
+//!
+//! ```text
+//! ABC   [op:8][a:8][b:8][c:8]
+//! ABx   [op:8][a:8][bx:16]
+//! AsBx  [op:8][a:8][sbx:16]   (bx - 32767)
+//! ```
+//!
+//! An operand wider than 16 bits is carried by an [`Op::Ext`] word in front of the instruction:
+//! its `bx` becomes the high 16 bits of the next instruction's `bx`. Operands that cannot be
+//! widened that way (an 8-bit argument count) are refused by the compiler with a diagnostic;
+//! nothing is ever truncated.
+
+use std::fmt::Write as _;
+
+macro_rules! ops {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {
+        /// One opcode.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum Op {
+            $($(#[$doc])* $name),*
+        }
+
+        impl Op {
+            /// Every opcode, by number.
+            pub const ALL: &'static [Op] = &[$(Op::$name),*];
+
+            /// The opcode's name as the disassembler prints it.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Op::$name => stringify!($name)),*
+                }
+            }
+        }
+    };
+}
+
+ops! {
+    /// Does nothing.
+    Nop,
+    /// `bx` is the high 16 bits of the next instruction's `bx`.
+    Ext,
+    /// Push constant `bx`.
+    Const,
+    /// Push `()`.
+    Unit,
+    /// Push local slot `bx` (a clone, or the value itself when it can only move).
+    LoadLocal,
+    /// Pop into local slot `bx`.
+    StoreLocal,
+    /// Drop the top value.
+    Pop,
+    /// Keep the top value and drop the `bx` values under it.
+    Squash,
+    /// Jump to `bx`.
+    Jump,
+    /// Pop a condition; jump to `bx` when false. `a` = 1: a non-bool counts as false.
+    JumpIfFalse,
+    /// `&&` (`a` = 0) / `||` (`a` = 1): when the top bool decides, jump to `bx` keeping it,
+    /// otherwise pop it.
+    ShortCircuit,
+    /// The top value must be a bool (right side of `&&` (`a` = 0) / `||` (`a` = 1)).
+    ExpectBool,
+    /// Count one operation (function entry and loop back-edges).
+    CheckFuel,
+    /// Binary operator `a` (`b` = 1: the operands are on the stack right side first).
+    Binary,
+    /// `!`.
+    Not,
+    /// Unary `-`.
+    Neg,
+    /// The top value must be an integer; `a` names what it is for (range start, index, ..).
+    ExpectInt,
+    /// Push the value of path `bx` (consts, host consts, backend paths, unit variants).
+    Path,
+    /// Call the function named by call descriptor `bx` with `a` arguments.
+    Call,
+    /// Call the closure under `a` arguments.
+    CallValue,
+    /// Call method descriptor `bx` on the receiver under `a` arguments.
+    CallMethod,
+    /// Read field descriptor `bx` (with its inline cache) of the top value.
+    GetField,
+    /// Index: pops index, then base.
+    GetIndex,
+    /// Slice with range flags `a` (1 start, 2 end, 4 inclusive).
+    Slice,
+    /// Build a tuple of the top `bx` values.
+    MakeTuple,
+    /// Build a list of the top `bx` values.
+    MakeList,
+    /// `[value; count]`.
+    MakeRepeat,
+    /// Build the struct of struct descriptor `bx`.
+    MakeStruct,
+    /// Build a range list with flags `a` (1 start, 2 end, 4 inclusive).
+    MakeRange,
+    /// `as` cast to the type named by string `bx`.
+    Cast,
+    /// Format with format descriptor `bx`.
+    Format,
+    /// `dbg!`.
+    Dbg,
+    /// `?`: unwrap `Some`/`Ok`, or return `None`/`Err` from the function.
+    Try,
+    /// Make a closure of child prototype `bx`, capturing from the current frame.
+    MakeClosure,
+    /// Pop a value and match pattern `bx`, binding its slots; push whether it matched.
+    Match,
+    /// Match pattern `bx` against the top value, leaving it in place (a `match` arm).
+    MatchProbe,
+    /// Begin a `for` loop over the popped list (`a` = 0) or the popped integer range
+    /// (`a` = 1 exclusive, 2 inclusive).
+    IterStart,
+    /// Push the next item of the innermost loop and count an operation, or jump to `bx`.
+    IterNext,
+    /// End the innermost `for` loop.
+    IterEnd,
+    /// Pop a value into field descriptor `bx` of a local struct.
+    StoreField,
+    /// Return the top value from the function.
+    Return,
+    /// Fail with message string `bx`.
+    Fail,
+}
+
+impl Op {
+    /// The opcode numbered `n`.
+    pub fn from_u8(n: u8) -> Option<Op> {
+        Op::ALL.get(n as usize).copied()
+    }
+}
+
+/// Encodes an ABx instruction.
+#[inline]
+pub fn abx(op: Op, a: u8, bx: u16) -> u32 {
+    (op as u32) | ((a as u32) << 8) | ((bx as u32) << 16)
+}
+
+/// The opcode byte of a word.
+#[inline(always)]
+pub fn op_of(w: u32) -> u8 {
+    w as u8
+}
+
+/// The `a` operand of a word.
+#[inline(always)]
+pub fn a_of(w: u32) -> u8 {
+    (w >> 8) as u8
+}
+
+/// The `b` operand of an ABC word.
+#[inline(always)]
+pub fn b_of(w: u32) -> u8 {
+    (w >> 16) as u8
+}
+
+/// The `bx` operand of a word.
+#[inline(always)]
+pub fn bx_of(w: u32) -> u32 {
+    w >> 16
+}
+
+/// Disassembles `code` one instruction per line: `pc  line:col  OP  a  bx`, with the extension
+/// words folded into the operand they widen.
+pub fn disassemble(code: &[u32], line_at: &dyn Fn(usize) -> (u32, u32)) -> String {
+    let mut out = String::new();
+    let mut ext: u32 = 0;
+    for (pc, &w) in code.iter().enumerate() {
+        let op = Op::from_u8(op_of(w));
+        match op {
+            Some(Op::Ext) => {
+                ext = bx_of(w) << 16;
+                continue;
+            }
+            Some(op) => {
+                let (line, col) = line_at(pc);
+                let bx = bx_of(w) | ext;
+                ext = 0;
+                let _ = writeln!(
+                    out,
+                    "{pc:04} {:>4}:{:<3} {:<12} a={:<3} bx={}",
+                    line,
+                    col,
+                    op.name(),
+                    a_of(w),
+                    bx
+                );
+            }
+            None => {
+                let _ = writeln!(out, "{pc:04} ?? {w:#010x}");
+            }
+        }
+    }
+    out
+}
