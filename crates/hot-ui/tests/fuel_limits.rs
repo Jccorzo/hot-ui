@@ -247,10 +247,7 @@ fn vec_repeat_is_checked_before_it_is_built() {
 #[test]
 fn growing_a_collection_past_the_limit_is_refused() {
     let _g = fresh();
-    HotRegistry::global().set_limits(EvalLimits {
-        max_collection_len: 100,
-        ..EvalLimits::DEFAULT
-    });
+    HotRegistry::global().set_limits(EvalLimits::DEFAULT.with_max_collection_len(100));
     let src = view_source(
         r#"
             let pairs: Vec<i64> = (0..50).flat_map(|i| vec![i, i]).collect();
@@ -315,10 +312,7 @@ fn oversized_strings_are_refused() {
 #[test]
 fn building_a_string_in_a_loop_stops_at_the_limit() {
     let _g = fresh();
-    HotRegistry::global().set_limits(EvalLimits {
-        max_string_bytes: 500,
-        ..EvalLimits::DEFAULT
-    });
+    HotRegistry::global().set_limits(EvalLimits::DEFAULT.with_max_string_bytes(500));
     let src = view_source(
         r#"
             let mut text = String::new();
@@ -367,10 +361,7 @@ fn custom_limits_from_the_watch_config_are_honoured() {
     reload(&loop_view).unwrap();
     assert_eq!(render(), "div(4950)");
 
-    let _config = WatchConfig::default().limits(EvalLimits {
-        max_render_ops: 50,
-        ..EvalLimits::DEFAULT
-    });
+    let _config = WatchConfig::default().limits(EvalLimits::DEFAULT.with_max_render_ops(50));
     assert_eq!(HotRegistry::global().limits().max_render_ops, 50);
     // The version that fails is the only one that ever rendered, so the compiled view shows.
     assert_eq!(render(), "div#compiled(Ledger)");
@@ -396,10 +387,7 @@ fn custom_limits_from_the_watch_config_are_honoured() {
     "#;
     reload(deep).unwrap();
     assert_eq!(render(), "div(6)");
-    HotRegistry::global().set_limits(EvalLimits {
-        max_call_depth: 4,
-        ..EvalLimits::DEFAULT
-    });
+    HotRegistry::global().set_limits(EvalLimits::DEFAULT.with_max_call_depth(4));
     // The previous version of the view still renders within these limits, so it is shown.
     assert_eq!(render(), "div(4950)");
     let diag = last_diag();

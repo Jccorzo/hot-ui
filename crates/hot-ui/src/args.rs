@@ -206,6 +206,7 @@ impl<'a, B: UiBackend> Args<'a, B> {
 }
 
 /// What [`UiBackend::node_call`] did with a builder method.
+#[non_exhaustive]
 pub enum NodeCall<B: UiBackend> {
     /// The method changed the element where it stands; the call's value is the element.
     Applied,

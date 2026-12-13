@@ -15,6 +15,7 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod coro;
+#[doc(hidden)]
 pub mod op;
 pub(crate) mod slot;
 pub mod stats;

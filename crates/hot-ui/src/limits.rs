@@ -14,8 +14,14 @@ use crate::diag::{HotDiagnostic, Span};
 ///
 /// A *render pass* is one call of a `#[hot_ui]` function from compiled code, including the
 /// sibling views and helpers it calls. A *callback run* is one invocation of an interpreted event
-/// handler (`.on_click(..)`), including the closures it calls.
+/// handler (`.on_click(..)`), including the closures it calls; each step of a spawned task is a
+/// callback run of its own.
+///
+/// Start from [`EvalLimits::DEFAULT`] and change what you need, with the `with_*` methods or by
+/// assigning fields: `EvalLimits::DEFAULT.with_max_render_ops(50_000)`. More limits may be added,
+/// so the struct cannot be written as a literal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EvalLimits {
     /// Operations (expression evaluations, loop iterations, calls) in one render pass.
     /// Default: 100,000.
@@ -46,6 +52,42 @@ impl EvalLimits {
         max_string_bytes: 262_144,
         max_heap_bytes: 64 * 1024 * 1024,
     };
+
+    /// These limits with [`EvalLimits::max_render_ops`] set to `n`.
+    pub const fn with_max_render_ops(mut self, n: u32) -> Self {
+        self.max_render_ops = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_callback_ops`] set to `n`.
+    pub const fn with_max_callback_ops(mut self, n: u32) -> Self {
+        self.max_callback_ops = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_call_depth`] set to `n`.
+    pub const fn with_max_call_depth(mut self, n: u16) -> Self {
+        self.max_call_depth = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_collection_len`] set to `n`.
+    pub const fn with_max_collection_len(mut self, n: usize) -> Self {
+        self.max_collection_len = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_string_bytes`] set to `n`.
+    pub const fn with_max_string_bytes(mut self, n: usize) -> Self {
+        self.max_string_bytes = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_heap_bytes`] set to `n`.
+    pub const fn with_max_heap_bytes(mut self, n: usize) -> Self {
+        self.max_heap_bytes = n;
+        self
+    }
 }
 
 impl Default for EvalLimits {
@@ -56,6 +98,7 @@ impl Default for EvalLimits {
 
 /// Which budget a run draws its operations from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FuelKind {
     /// A render pass ([`EvalLimits::max_render_ops`]).
     Render,

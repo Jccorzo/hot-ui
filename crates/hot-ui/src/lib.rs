@@ -33,8 +33,6 @@ pub mod engine;
 #[cfg(feature = "vm")]
 mod fmtspec;
 #[cfg(feature = "vm")]
-pub mod intern;
-#[cfg(feature = "vm")]
 pub mod ir;
 #[cfg(feature = "vm")]
 mod items;

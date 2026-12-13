@@ -32,6 +32,7 @@ pub use sandbox::sandbox_violations;
 
 /// How source is compiled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompileConfig {
     /// Refuse code that reaches outside the interpreter (see the module docs).
     pub sandboxed: bool,
@@ -46,6 +47,7 @@ impl CompileConfig {
 
 /// A compile error with its place in the source.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompileDiag {
     /// The module (or file) the error is in.
     pub module: String,

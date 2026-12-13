@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 /// What the VM did on this thread since the counters were last taken.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VmStats {
     /// Element methods applied in place (no copy of the element).
     pub in_place: u64,

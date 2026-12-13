@@ -53,10 +53,7 @@ impl WatchConfig {
     /// # #[cfg(feature = "dev")] {
     /// use hot_ui::{EvalLimits, WatchConfig};
     ///
-    /// let config = WatchConfig::default().limits(EvalLimits {
-    ///     max_render_ops: 400_000,
-    ///     ..EvalLimits::DEFAULT
-    /// });
+    /// let config = WatchConfig::default().limits(EvalLimits::DEFAULT.with_max_render_ops(400_000));
     /// # let _ = config;
     /// assert_eq!(hot_ui::HotRegistry::global().limits().max_render_ops, 400_000);
     /// # hot_ui::HotRegistry::global().set_limits(EvalLimits::DEFAULT);

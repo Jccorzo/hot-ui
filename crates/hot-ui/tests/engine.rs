@@ -367,10 +367,7 @@ fn operands_past_sixteen_bits_use_an_extension_word() {
     body.push_str("t }");
     e.upsert_module("m", &body).unwrap();
     let expect: i64 = (0..70_000i64).map(|i| i * 2 + 1_000_001).sum();
-    let limits = EvalLimits {
-        max_render_ops: u32::MAX,
-        ..EvalLimits::DEFAULT
-    };
+    let limits = EvalLimits::DEFAULT.with_max_render_ops(u32::MAX);
     e.set_limits(limits);
     assert_eq!(call(&e, "m", "big", vec![]).unwrap(), HotVal::Int(expect));
     let listing = e.disassemble("m", "big").unwrap();
@@ -463,10 +460,7 @@ fn the_heap_limit_is_its_own_error() {
     e.upsert_module("m", "pub fn f() -> usize { let mut keep = Vec::new(); for i in 0..100 { keep.push(vec![i; 1000]); } keep.len() }")
         .unwrap();
     assert_eq!(show(&e, "m", "f"), "100");
-    e.set_limits(EvalLimits {
-        max_heap_bytes: 100_000,
-        ..EvalLimits::DEFAULT
-    });
+    e.set_limits(EvalLimits::DEFAULT.with_max_heap_bytes(100_000));
     let d = fails(&e, "m", "f");
     assert!(d.message.contains("limit exceeded: heap"), "{d}");
     assert!(d.message.contains("at most 100000"), "{d}");

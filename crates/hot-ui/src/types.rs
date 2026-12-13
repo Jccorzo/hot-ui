@@ -24,6 +24,7 @@ pub struct TypeId(pub u32);
 
 /// The declared type of a field, as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TypeHint {
     /// `()`.
     Unit,
@@ -298,6 +299,7 @@ pub struct VariantDef {
 
 /// What a type is.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TypeKind {
     /// A struct, with the shape its values carry.
     Struct {
