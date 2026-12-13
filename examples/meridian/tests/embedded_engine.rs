@@ -267,3 +267,40 @@ fn a_window_task_from_source_runs_after_its_timer_and_not_after_its_window_close
     harness.read_with(cx, |h, _| assert!(h.errors.is_empty(), "{:?}", h.errors));
     assert!(engine.borrow_mut().take_callback_errors().is_empty());
 }
+
+/// Guest code asking GPUI's background executor for a timer.
+const TIMER: &str = "
+use std::time::Duration;
+pub fn arm(cx: &mut App) -> i64 {
+    let _timer = cx.background_executor().timer(Duration::from_millis(1));
+    1
+}";
+
+fn arm(cx: &mut TestAppContext, engine: &HotEngine) -> Result<Option<String>, String> {
+    cx.update(|cx| {
+        engine
+            .call(&vm_backend(), "timer", "arm", vec![RtVal::Cx], None, None, cx)
+            .map(|v| v.as_hot().map(|h| h.display()))
+            .map_err(|d| d.one_line())
+    })
+}
+
+#[gpui_kit::test]
+fn the_embedder_decides_whether_guest_code_reaches_the_executor(cx: &mut TestAppContext) {
+    cx.update(init);
+    // Without a filter (as in 0.2.0) the context methods the bridge answers are reached.
+    let mut open = HotEngine::with_config(EvalLimits::DEFAULT, hot_ui::CompileConfig::sandboxed());
+    open.upsert_module("timer", TIMER).expect("compiles");
+    assert_eq!(arm(cx, &open), Ok(Some("1".to_owned())));
+
+    // With one, a refused method is a diagnostic at the call.
+    let mut closed =
+        HotEngine::with_config(EvalLimits::DEFAULT, hot_ui::CompileConfig::sandboxed());
+    closed.set_context_filter(|_, method| method != "background_executor");
+    closed.upsert_module("timer", TIMER).expect("compiles");
+    let err = arm(cx, &closed).expect_err("refused");
+    assert!(
+        err.starts_with("timer.rs:4:18:") && err.contains("`cx.background_executor()` is not allowed"),
+        "{err}"
+    );
+}

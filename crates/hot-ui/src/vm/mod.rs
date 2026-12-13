@@ -36,7 +36,7 @@ use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::diag::{HotDiagnostic, Span};
-use crate::engine::OutputStream;
+use crate::engine::{ContextKind, OutputStream};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
 use crate::limits::{EvalLimits, FuelKind, HotEvalError};
@@ -79,6 +79,8 @@ pub(crate) struct EngineShared {
     pub sandboxed: std::cell::Cell<bool>,
     /// Where `println!` and its kin write, when the embedder gave a place.
     pub output: RefCell<Option<crate::engine::OutputSink>>,
+    /// Which methods of `window` and `cx` guest code may call (all when unset).
+    pub context_filter: RefCell<Option<crate::engine::ContextFilter>>,
 }
 
 impl EngineShared {
@@ -95,6 +97,7 @@ impl EngineShared {
             link_epoch: std::cell::Cell::new(0),
             sandboxed: std::cell::Cell::new(false),
             output: RefCell::new(None),
+            context_filter: RefCell::new(None),
         }
     }
 
@@ -404,6 +407,26 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             frames,
             iters,
         });
+    }
+
+    /// Whether the engine running the current frame lets guest code call `method` of the window
+    /// (`window`) or app context.
+    fn context_allows(&self, window: bool, method: &str) -> bool {
+        let Some(shared) = self.frames.last().and_then(|f| f.module.engine()) else {
+            return true;
+        };
+        let filter = shared.context_filter.borrow().clone();
+        match filter {
+            Some(allow) => {
+                let kind = if window {
+                    ContextKind::Window
+                } else {
+                    ContextKind::App
+                };
+                allow(kind, method)
+            }
+            None => true,
+        }
     }
 
     fn cur_file(&self) -> Arc<Path> {
@@ -2516,6 +2539,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         turbofish: Option<&str>,
         span: Span,
     ) -> EResult<RtVal<B>> {
+        if let RtVal::Cx | RtVal::Window = &recv {
+            let window = matches!(recv, RtVal::Window);
+            if !self.context_allows(window, method) {
+                let who = if window { "window" } else { "cx" };
+                return self.fail(
+                    span,
+                    format!("`{who}.{method}()` is not allowed: this engine does not let guest code reach it"),
+                );
+            }
+        }
         match (&recv, method) {
             (RtVal::Cx, "spawn") => return self.spawn_task(args, false, span),
             (RtVal::Window, "spawn") => return self.spawn_task(args, true, span),

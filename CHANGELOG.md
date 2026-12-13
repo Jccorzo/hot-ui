@@ -27,6 +27,7 @@
 - `LitIr::UInt`, a literal above `i64::MAX` (`LitIr` is `#[non_exhaustive]`).
 - `HotEngine::remove_module`.
 - `HotEngine::set_output` and `OutputStream`: route guest output to the embedder.
+- `HotEngine::set_context_filter` and `ContextKind`: decide which `window` and `cx` methods guest code may call (for example refuse `cx.background_executor()` in a sandboxed engine, so guest code cannot start host timers). Without a filter every method is allowed, as in 0.2.0.
 - `TypeRegistry::lookup` and `TypeRegistry::alias` take a path (`"models::Order"`) as well as a name.
 
 ### Changed

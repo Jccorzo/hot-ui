@@ -83,6 +83,20 @@ pub enum OutputStream {
 /// Where guest output goes: see [`HotEngine::set_output`].
 pub(crate) type OutputSink = Rc<dyn Fn(OutputStream, &str)>;
 
+/// The context a method is called on: `window.method(..)` or `cx.method(..)` (see
+/// [`HotEngine::set_context_filter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContextKind {
+    /// The window (`window.spawn(..)`, `window.use_keyed_state(..)`, ..).
+    Window,
+    /// The app context (`cx.notify()`, `cx.spawn(..)`, `cx.background_executor()`, ..).
+    App,
+}
+
+/// Which context methods guest code may call: see [`HotEngine::set_context_filter`].
+pub(crate) type ContextFilter = Rc<dyn Fn(ContextKind, &str) -> bool>;
+
 /// An embedded compiler and VM with its modules. See the [module docs](self).
 pub struct HotEngine {
     config: CompileConfig,
@@ -130,6 +144,15 @@ impl HotEngine {
     /// upserting modules that print, which the sandbox refuses otherwise.
     pub fn set_output(&mut self, sink: impl Fn(OutputStream, &str) + 'static) {
         *self.shared.output.borrow_mut() = Some(Rc::new(sink));
+    }
+
+    /// Decides which methods of the window and app contexts guest code may call:
+    /// `allow(ContextKind::App, "background_executor")` returning `false` makes
+    /// `cx.background_executor()` a diagnostic at the call. Every method called on `window` or
+    /// `cx` is asked, the ones the engine runs itself (`spawn`, `update`, `notify`) and the ones
+    /// the backend answers alike. Without a filter, every method is allowed, as before.
+    pub fn set_context_filter(&mut self, allow: impl Fn(ContextKind, &str) -> bool + 'static) {
+        *self.shared.context_filter.borrow_mut() = Some(Rc::new(allow));
     }
 
     /// The limits runs use.

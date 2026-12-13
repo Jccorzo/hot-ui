@@ -79,7 +79,7 @@ pub use diag::{closest_match, levenshtein, BinOp, HotDiagnostic, Span};
 #[cfg(feature = "dev")]
 pub use dispatch::{register_backend_runner, register_pure_runner, run_with_backend, HotArg};
 #[cfg(feature = "vm")]
-pub use engine::{HotEngine, ModuleId, OutputStream};
+pub use engine::{ContextKind, HotEngine, ModuleId, OutputStream};
 #[cfg(feature = "vm")]
 pub use limits::{EvalLimits, FuelKind, HotEvalError};
 #[cfg(feature = "dev")]
