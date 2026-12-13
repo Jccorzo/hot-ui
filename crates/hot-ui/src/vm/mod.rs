@@ -1772,33 +1772,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 Err(m) => self.fail(span, m),
             };
         }
-        if let Some(v) = self.backend.host().const_value(segs) {
+        // As for calls: what the engine names first, then the host by registered path, then by
+        // last segment for a path nothing in the engine names.
+        let (import, failed) = match self.linked_const(module, segs, span)? {
+            ConstOut::Found(out) => return Ok(out),
+            ConstOut::Failed(why) => (None, Some(why)),
+            ConstOut::Unknown(import) => (import, None),
+        };
+        if let Some(v) = self.backend.host().exact_const(segs) {
             return Ok(PathOut::Value(RtVal::Data(v)));
         }
-        if let Some(v) = self.backend.path_value(segs) {
-            return Ok(PathOut::Value(v));
+        if let Some(why) = failed {
+            return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
         }
-        let import = match self.linked_const(module, segs, span)? {
-            ConstOut::Found(out) => return Ok(out),
-            ConstOut::Failed(why) => {
-                return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")))
+        if import.is_none() {
+            if let Some(v) = self.backend.host().const_value(segs) {
+                return Ok(PathOut::Value(RtVal::Data(v)));
             }
-            ConstOut::Unknown(import) => import,
-        };
+            if let Some(v) = self.backend.path_value(segs) {
+                return Ok(PathOut::Value(v));
+            }
+        }
         if let Some(out) = self.scope_const_by_suffix(module, segs, span)? {
             return Ok(out);
         }
         let upper = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
-        if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
-            return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                &segs[segs.len() - 2],
-                &segs[segs.len() - 1],
-            ))));
-        }
-        if segs.len() == 1 && upper(&segs[0]) {
-            return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                "", &segs[0],
-            ))));
+        // A capitalized name read as a unit variant of a type the engine does not know, unless
+        // a `use` says where it comes from.
+        if import.is_none() {
+            if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
+                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
+                    &segs[segs.len() - 2],
+                    &segs[segs.len() - 1],
+                ))));
+            }
+            if segs.len() == 1 && upper(&segs[0]) {
+                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
+                    "", &segs[0],
+                ))));
+            }
         }
         Err(Flow::Err(self.mk_diag(
             span,
@@ -1816,42 +1828,41 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         span: Span,
     ) -> EResult<CallOut<B>> {
         let segs = &desc.path[..];
-        if let Some(f) = self.backend.host().exact_function(segs) {
-            let mut ctx = self.ctx_now();
-            return f(args, &mut ctx)
-                .map(CallOut::Value)
-                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
-        }
+        // Names resolve as in Rust: a local closure, an item of the module, what its imports
+        // and the module tree name; the host answers only a path nothing in the engine names,
+        // by its registered path, then by its last segment (see `HostTable::register_fn`).
         if let Some(slot) = desc.local {
             if let Some(RtVal::Closure(c)) = self.stack[base + slot as usize].other() {
                 return Ok(CallOut::Closure(c.clone(), args));
             }
         }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
-        if !is_core_ctor {
+        let epoch = module.engine().map_or(0, |s| s.link_epoch.get()) + 1;
+        let mut import = None;
+        let mut failed = None;
+        if !is_core_ctor && desc.engine_absent.get() != epoch {
+            // A function the engine cannot run may be answered by the host under its exact
+            // path (a compiled helper registered for the interpreter).
+            let host_exact = |vm: &Self| vm.backend.host().exact_function(segs).is_some();
             match module.scope.resolve_fn_local(segs) {
                 Some(Ok(ir)) => {
                     let p = module.proto(ir).map_err(Flow::Err)?;
                     return Ok(CallOut::Fn(module.clone(), p, args));
                 }
-                Some(Err(why)) => return Err(self.not_lowerable(segs, why, span)),
-                None => {}
+                Some(Err(why)) if !host_exact(self) => {
+                    return Err(self.not_lowerable(segs, why, span))
+                }
+                _ => {}
             }
-        }
-        if let Some(f) = self.backend.host().function(segs) {
-            let mut ctx = self.ctx_now();
-            return f(args, &mut ctx)
-                .map(CallOut::Value)
-                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
-        }
-        let mut import = None;
-        if !is_core_ctor {
             match link::call(module, segs) {
                 link::CallLink::Fn(m, Ok(ir)) => {
                     let p = m.proto(&ir).map_err(Flow::Err)?;
                     return Ok(CallOut::Fn(m, p, args));
                 }
-                link::CallLink::Fn(_, Err(why)) => return Err(self.not_lowerable(segs, &why, span)),
+                link::CallLink::Fn(_, Err(why)) if !host_exact(self) => {
+                    return Err(self.not_lowerable(segs, &why, span))
+                }
+                link::CallLink::Fn(..) => {}
                 link::CallLink::Ctor(path) => {
                     return rt::ctor_call(self, &path, args, span).map(CallOut::Value)
                 }
@@ -1861,11 +1872,34 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 link::CallLink::Value(_) => {
                     return self.fail(span, "`default()` takes no arguments");
                 }
-                link::CallLink::Failed(why) => {
-                    return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")))
+                link::CallLink::Failed(why) => failed = Some(why),
+                link::CallLink::Unknown(i) => {
+                    import = i;
+                    if import.is_none() {
+                        desc.engine_absent.set(epoch);
+                    }
                 }
-                link::CallLink::Unknown(i) => import = i,
             }
+        }
+        if let Some(f) = self.backend.host().exact_function(segs) {
+            let mut ctx = self.ctx_now();
+            return f(args, &mut ctx)
+                .map(CallOut::Value)
+                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+        }
+        if let Some(why) = failed {
+            return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
+        }
+        // A name the module imported, from a module that is not loaded yet, is not the host's.
+        if import.is_none() {
+            if let Some(f) = self.backend.host().function(segs) {
+                let mut ctx = self.ctx_now();
+                return f(args, &mut ctx)
+                    .map(CallOut::Value)
+                    .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+            }
+        }
+        if !is_core_ctor {
             // A longer path read without its leading segments, as earlier versions did.
             match module.scope.resolve_fn(segs) {
                 Some(Ok(ir)) => {

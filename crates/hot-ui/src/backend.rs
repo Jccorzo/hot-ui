@@ -542,8 +542,10 @@ impl<B: UiBackend> HostTable<B> {
         Self::default()
     }
 
-    /// Registers a function under its path (`theme::palette`); it is also found by its last
-    /// segment (`palette`) when no local same-file function shadows it.
+    /// Registers a function under its path (`theme::palette`). Names resolve in the engine first:
+    /// the function answers a call whose path nothing in the engine names, when that path is
+    /// its registered path (or ends with its last two segments), and otherwise by its last
+    /// segment: `palette()`, or a path ending in `palette` registered under `palette` alone.
     pub fn register_fn(
         &mut self,
         path: &str,
@@ -610,6 +612,15 @@ impl<B: UiBackend> HostTable<B> {
             }
         }
         None
+    }
+
+    /// The constant registered at exactly `path` (or its trailing `mod::CONST`), without the
+    /// last-segment alias.
+    pub(crate) fn exact_const(&self, path: &[String]) -> Option<HotVal> {
+        if let [single] = path {
+            return self.consts.get(single).cloned();
+        }
+        self.const_value(path)
     }
 
     /// Registers the methods of values whose type (enum or opaque Rust type) is named

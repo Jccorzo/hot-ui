@@ -106,14 +106,16 @@ fn a_core_constructor_call_follows_the_host_table_when_it_changes() {
 }
 
 #[test]
-fn a_module_function_call_follows_the_host_table_when_it_changes() {
+fn a_module_function_is_not_shadowed_by_a_host_function_of_the_same_name() {
+    // Names resolve in the engine first: the host answers only what nothing there names.
     let e = engine();
     assert!(render(&e, &FakeBackend::new()).summary.contains("(module)"));
     let host_label = FakeBackend::with_host(|t| {
         t.register_fn("label", |_, _| Ok(RtVal::Data(HotVal::str("host"))));
+        t.register_fn("ui::label", |_, _| Ok(RtVal::Data(HotVal::str("alias"))));
     });
     let el = render(&e, &host_label);
-    assert!(el.summary.contains("(host)"), "{}", el.summary);
+    assert!(el.summary.contains("(module)"), "{}", el.summary);
     assert!(render(&e, &FakeBackend::new()).summary.contains("(module)"));
 }
 

@@ -216,6 +216,9 @@ pub(crate) struct CallDesc {
     /// path (by [`crate::HostTable::function`] for a core constructor, by
     /// [`crate::HostTable::exact_function`] otherwise); 0 before the first lookup.
     pub host_absent: std::cell::Cell<u64>,
+    /// The link epoch (plus one) at which nothing in the engine answered this path, so the
+    /// host's answer is taken without resolving it again.
+    pub engine_absent: std::cell::Cell<u64>,
     /// The backend's [`crate::UiBackend::fn_id`] for the path, asked once per backend type.
     pub id: BackendId,
 }
@@ -276,6 +279,7 @@ impl CallDesc {
             arg_locals,
             target: Default::default(),
             host_absent: Default::default(),
+            engine_absent: Default::default(),
             id: BackendId::default(),
         }
     }

@@ -815,6 +815,24 @@ impl Data {
     pub fn new() -> Self {
         Data(Rc::new(hot_ui::HostTable::new()))
     }
+
+    /// The data backend with host functions or constants registered.
+    #[allow(dead_code)]
+    pub fn with_host(register: impl FnOnce(&mut hot_ui::HostTable<Data>)) -> Self {
+        let mut t = hot_ui::HostTable::new();
+        register(&mut t);
+        Data(Rc::new(t))
+    }
+}
+
+/// What `f` of `module` returns on `backend`, or its diagnostic as one line.
+#[cfg(feature = "vm")]
+#[allow(dead_code)]
+pub fn call_on(e: &hot_ui::HotEngine, backend: &Data, module: &str, f: &str) -> String {
+    match e.call(backend, module, f, Vec::new(), None, None, &mut ()) {
+        Ok(v) => format!("{:?}", v.into_hot().unwrap_or(HotVal::Unit)),
+        Err(d) => d.one_line(),
+    }
 }
 
 #[cfg(feature = "vm")]

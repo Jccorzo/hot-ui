@@ -285,7 +285,7 @@ You do not need a `crate` module: the top-level modules are the root's children 
 - `use` takes every form: `use a::b;`, `use a::b as c;`, groups (`use a::{b, c::{self, d}};`), `pub use` re-exports, globs of a module (`use crate::prelude::*;`) and of an enum's variants (`use Status::*;`), and `use ::a::b;`. A `use` written inside a function body applies to the whole module; it may not shadow an item the module declares. Visibility (`pub`) is not checked.
 - What a path can reach: functions, consts, structs, enums and their variants, aliases, and associated items (`Order::new()`, `Order::LIMIT`, `Status::Ready(1)`, `O::default()` for `use models::Order as O;`). Struct literals (`O { id: 1, ..Default::default() }`) and patterns (`State::Ready(n) =>`, `O { id, .. } =>`) resolve the same way, and a method call on a value runs the method declared with the value's type, in the module that declares it.
 - Types resolve the same way for `TypeRegistry::lookup` (which also takes a path, `"models::Order"`) and `alias`, for `Default` values and migration, and for the wire codec's `WireType::Hint`. An alias's target is resolved in the module that declares the alias.
-- A path whose first segment names nothing in the engine (`std::mem::take`, a host function) is left to the backend and its `HostTable`, as before.
+- A path whose first segment names nothing in the engine (`std::mem::take`, a host function) is left to the backend and its `HostTable` (see [Host items](#host-items)).
 
 Links follow the modules as they are now. A module may be upserted before the modules it imports from: a path into a module that is not loaded yet fails when it runs, with a diagnostic whose hint names the missing module, and works as soon as that module is upserted, without upserting the importing module again. Modules may import from each other (`a` uses `b`, `b` uses `a`). Replacing a module re-links every module that imports from it: the next call, struct literal or pattern resolves against the new version, and a removed item is a diagnostic again until it comes back. An import cycle (`pub use b::x;` in `a`, `pub use a::x;` in `b`) is an error that names the cycle.
 
@@ -293,6 +293,18 @@ A path that goes into the engine and does not resolve (`crate::nowhere::f()`, a 
 
 - Inline `mod name { .. }` blocks: their items belong to the enclosing module (as in earlier versions), so a path through one (`inner::f()`) is a diagnostic that says so. Upsert `M::inner` as its own module instead. Inside an inline module, `self` and `super` are those of the enclosing module.
 - A `use` inside a function that shadows an item of the module: `compile_all` reports it at the `use`.
+
+### Host items
+
+The engine's names come first. A call, a const or an associated function (`X::new()`) is looked up in this order, and the first that answers wins:
+
+1. a local variable holding a closure (calls only);
+2. what the module names: an item it declares, what its `use` imports bring in, the module tree (see [Modules and paths](#modules-and-paths));
+3. the `HostTable` function or const registered at exactly that path, or, for a path of three or more segments, at its last two (`app::theme::accent` finds `theme::accent`);
+4. only when the path names nothing in the engine: the host's last-segment alias. A one-segment name finds the item registered under that name or whose path ends with it (`accent` finds `theme::accent`); a longer path finds the item registered under its last segment alone (`gpui::rgb` finds `rgb`) or whose path ends with it;
+5. the backend's own paths (`UiBackend::path_value`, the core constructors).
+
+So guest code is never redirected to a host function by how a name is spelled: `use orders::make; make()` runs `orders::make` even when the host registered `Other::make`, and a path into an engine module that lacks the item (`orders::nothing()`) is a diagnostic, not an alias. A name imported from a module that is not loaded yet is not answered by an alias either: it fails, naming the import, until the module arrives (a host item registered at exactly the imported path still answers). A function the engine cannot run is answered by a host function registered at its exact path, so a compiled helper can stand in for it.
 
 ### Integers
 
