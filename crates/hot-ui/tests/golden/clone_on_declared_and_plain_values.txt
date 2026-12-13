@@ -1,5 +1,6 @@
 == reload
 Ok(())
 == tree
-div((1, "Ledger", 4, Some(2), (1, "a"), 3))
+div#compiled(Ledger)
 == diagnostics
+golden.rs:8:20: `Meter::clone` cannot run here: it takes `self`; a hot view can call associated functions without `self` (`Type::name(..)`); the built-in `.clone()` is not called in its place

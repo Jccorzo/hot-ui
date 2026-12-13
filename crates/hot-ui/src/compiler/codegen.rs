@@ -1051,18 +1051,15 @@ impl<'c, 'a> Gen<'c, 'a> {
         let argc = self.argc(args.len(), span)?;
         let in_place = MUT_METHODS.contains(&method)
             || (args.is_empty() && matches!(method, "len" | "is_empty"));
-        let mut_local = if in_place {
-            unwrap_deref_var(recv).and_then(|v| self.local(v))
-        } else {
-            None
-        };
+        let recv_local = unwrap_deref_var(recv).and_then(|v| self.local(v));
+        let mut_local = if in_place { recv_local } else { None };
         if mut_local.is_none() {
             self.expr(recv)?;
         }
         for a in args {
             self.expr(a)?;
         }
-        self.emit_method(method, turbofish, argc, mut_local, span)?;
+        self.emit_method(method, turbofish, argc, mut_local, recv_local, span)?;
         Ok(())
     }
 
@@ -1074,12 +1071,14 @@ impl<'c, 'a> Gen<'c, 'a> {
         turbofish: Option<&str>,
         argc: u8,
         mut_local: Option<u16>,
+        recv_local: Option<u16>,
         span: Span,
     ) -> R<u32> {
         self.methods.push(MethodDesc {
             name: Rc::from(method),
             turbofish: turbofish.map(Rc::from),
             mut_local,
+            recv_local,
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
             id: Default::default(),
         });
@@ -1098,6 +1097,7 @@ impl<'c, 'a> Gen<'c, 'a> {
     /// the backend folds in one call and jumps past them.
     #[allow(clippy::type_complexity)]
     fn style_run(&mut self, base: &ExprIr, run: &[(&str, &[ExprIr], Option<&str>, Span)]) -> R<()> {
+        let base_local = unwrap_deref_var(base).and_then(|v| self.local(v));
         self.expr(base)?;
         let mut calls = Vec::with_capacity(run.len());
         let mut runs = Vec::new();
@@ -1115,7 +1115,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             for a in args.iter() {
                 self.expr(a)?;
             }
-            let method_ix = self.emit_method(method, *turbofish, argc, None, *span)?;
+            let recv_local = if i == 0 { base_local } else { None };
+            let method_ix = self.emit_method(method, *turbofish, argc, None, recv_local, *span)?;
             let values = literal_call(method, args).unwrap_or_default();
             calls.push((method_ix, values, self.code.len() as u32));
         }

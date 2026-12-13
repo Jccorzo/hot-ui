@@ -280,6 +280,9 @@ pub(crate) struct MethodDesc {
     pub turbofish: Option<Rc<str>>,
     /// A mutating method (`push`, `pop`, ..) on this local.
     pub mut_local: Option<u16>,
+    /// The local the receiver is (`m.bump()`, `(*m).bump()`), when it is one: a declared
+    /// `&mut self` method writes its receiver back there.
+    pub recv_local: Option<u16>,
     /// On an element, the backend may apply it in place (every method but the ones the VM runs
     /// itself: `when`, `when_some`, `when_none`, `map`).
     pub node_in_place: bool,

@@ -328,6 +328,18 @@ impl HotVal {
         }
     }
 
+    /// The name of the struct or enum type this value is of, when it is one (a tuple or unit
+    /// struct is held as a variant of no enum, named after its type).
+    #[cfg(feature = "vm")]
+    pub(crate) fn type_name_declared(&self) -> Option<&str> {
+        match self {
+            HotVal::Struct(s) => Some(&s.name),
+            HotVal::Enum { ty, .. } if !ty.is_empty() => Some(ty),
+            HotVal::Enum { variant, .. } => Some(variant),
+            _ => None,
+        }
+    }
+
     /// A short name of the value's kind, for messages.
     pub fn type_name(&self) -> &'static str {
         match self {

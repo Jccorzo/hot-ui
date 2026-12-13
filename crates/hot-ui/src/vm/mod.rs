@@ -214,6 +214,16 @@ impl<B: UiBackend> VmClosure<B> {
     }
 }
 
+/// What a method call on a value of a declared type runs (see `Vm::declared_method`).
+enum Declared {
+    /// No method of that name is declared for the type: the built-in one.
+    Builtin,
+    /// The declared method.
+    Method(Rc<VmModule>, Rc<Proto>),
+    /// Declared, but it cannot run interpreted, for this reason.
+    CannotRun(String),
+}
+
 struct Frame {
     proto: Rc<Proto>,
     module: Rc<VmModule>,
@@ -899,21 +909,66 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                             }
                         }
-                        // `.clone()` of plain data on the stack (already a copy of its own): the
-                        // value as it stands, unless interpreted code declares `clone` for it.
-                        if argc == 0 && desc.mut_local.is_none() && &*desc.name == "clone" {
-                            if let Some(Slot::Data(h)) = self.stack.last() {
-                                let plain = match h {
-                                    HotVal::Opt(_) => false,
-                                    HotVal::Struct(_) | HotVal::Enum { .. } => {
-                                        self.user_method_of(&module, h, "clone").is_none()
+                        // A method declared in interpreted code for the receiver's type wins
+                        // over a built-in method of the same name, as an inherent method does.
+                        let recv_at = match desc.mut_local {
+                            Some(slot) => base + slot as usize,
+                            None => recv_ix,
+                        };
+                        if let Slot::Data(h) = &self.stack[recv_at] {
+                            match self.declared_method(&module, h, &desc.name)? {
+                                Declared::Builtin => {}
+                                Declared::Method(m, p) => {
+                                    let back = desc.mut_local.or(desc.recv_local);
+                                    if back.is_none() && p.param_mut_ref.first() == Some(&true) {
+                                        let ty = h.type_name_declared().unwrap_or_default();
+                                        return self.fail(
+                                            span,
+                                            format!(
+                                                "`{ty}::{}` takes `&mut self`: call it on a local \
+                                                 variable, so the change is kept",
+                                                desc.name
+                                            ),
+                                        );
                                     }
-                                    _ => true,
-                                };
-                                if plain {
-                                    continue;
+                                    let args = self.pop_n(argc);
+                                    let recv = match desc.mut_local {
+                                        Some(_) => match &self.stack[recv_at] {
+                                            Slot::Data(h) => RtVal::Data(h.clone()),
+                                            _ => unreachable!("checked above"),
+                                        },
+                                        None => self.pop(),
+                                    };
+                                    self.frames[fi].pc = pc;
+                                    let n = args.len() + 1;
+                                    self.push(recv);
+                                    self.push_all(args);
+                                    self.push_fn_frame(m, p, n, &[back], span, false)?;
+                                    continue 'frames;
+                                }
+                                Declared::CannotRun(why) => {
+                                    if rt::UNIVERSAL_METHODS.contains(&&*desc.name) {
+                                        let ty = h.type_name_declared().unwrap_or_default();
+                                        return self.fail(
+                                            span,
+                                            format!(
+                                                "`{ty}::{}` cannot run here: {why}; the \
+                                                 built-in `.{}()` is not called in its place",
+                                                desc.name, desc.name
+                                            ),
+                                        );
+                                    }
                                 }
                             }
+                        }
+                        // `.clone()` of plain data on the stack (already a copy of its own): the
+                        // value as it stands.
+                        if argc == 0
+                            && desc.mut_local.is_none()
+                            && &*desc.name == "clone"
+                            && matches!(self.stack.last(), Some(Slot::Data(h)) if !matches!(h, HotVal::Opt(_)))
+                        {
+                            continue;
                         }
                         let args = self.pop_n(argc);
                         if let Some(slot) = desc.mut_local {
@@ -927,14 +982,6 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             continue;
                         }
                         let recv = self.pop();
-                        if let Some((m, p)) = self.user_method(&module, &recv, &desc.name) {
-                            self.frames[fi].pc = pc;
-                            let n = args.len() + 1;
-                            self.push(recv);
-                            self.push_all(args);
-                            self.push_fn_frame(m, p, n, &[], span, false)?;
-                            continue 'frames;
-                        }
                         let v =
                             self.method(recv, &desc.name, args, desc.turbofish.as_deref(), span)?;
                         self.push(v);
@@ -1557,36 +1604,33 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     /// A method a module declares for the receiver's type (`impl Card { fn title(&self) }`).
-    fn user_method(
-        &self,
-        module: &Rc<VmModule>,
-        recv: &RtVal<B>,
-        method: &str,
-    ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
-        self.user_method_of(module, recv.as_hot()?, method)
-    }
-
-    /// The method `method` declared in interpreted code for the type of `recv`, if any.
-    fn user_method_of(
+    /// What `recv.method(..)` runs when `recv` is a value of a type declared in interpreted
+    /// code: the one place that decides between a declared method and a built-in one.
+    fn declared_method(
         &self,
         module: &Rc<VmModule>,
         recv: &HotVal,
         method: &str,
-    ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
+    ) -> EResult<Declared> {
         if !module.scope.has_assoc_named(method) {
-            return None;
+            return Ok(Declared::Builtin);
         }
-        let ty = match recv {
-            HotVal::Struct(s) => s.name.to_string(),
-            HotVal::Enum { ty, .. } if !ty.is_empty() => ty.to_string(),
-            _ => return None,
+        let Some(ty) = recv.type_name_declared() else {
+            return Ok(Declared::Builtin);
         };
-        let segs = [ty, method.to_string()];
-        let ir = module.scope.resolve_fn(&segs)?.ok()?;
-        if ir.params.first().map(|p| p.name.as_str()) != Some("self") {
-            return None;
+        let segs = [ty.to_string(), method.to_string()];
+        match module.scope.resolve_fn(&segs) {
+            None => Ok(Declared::Builtin),
+            Some(Err(not)) => Ok(Declared::CannotRun(not.reason.clone())),
+            // An associated function without `self` is not a method.
+            Some(Ok(ir)) if ir.params.first().map(|p| p.name.as_str()) != Some("self") => {
+                Ok(Declared::Builtin)
+            }
+            Some(Ok(ir)) => {
+                let proto = module.proto(ir).map_err(Flow::Err)?;
+                Ok(Declared::Method(module.clone(), proto))
+            }
         }
-        Some((module.clone(), module.proto(ir).ok()?))
     }
 
     fn ctx_now(&mut self) -> Ctx<'_, B> {

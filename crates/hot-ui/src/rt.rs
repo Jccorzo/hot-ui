@@ -100,6 +100,18 @@ pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "try_take_indexed",
 ];
 
+/// The built-in methods every plain value has, structs and enums included: a method of one of
+/// these names declared for a type must run instead (it is never quietly replaced by these).
+pub(crate) const UNIVERSAL_METHODS: &[&str] = &[
+    "clone",
+    "cloned",
+    "copied",
+    "as_ref",
+    "into",
+    "to_string",
+    "to_owned",
+];
+
 /// How a run stops early: with an error.
 pub(crate) enum Flow {
     Err(HotDiagnostic),
@@ -1278,7 +1290,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         _ => {}
     }
 
-    // Universal clone / into / to_string.
+    // Universal clone / into / to_string (`UNIVERSAL_METHODS`).
     match method {
         "clone" | "cloned" | "copied" | "as_ref" | "into" => return Ok(RtVal::Data(val)),
         "to_string" | "to_owned" => {
