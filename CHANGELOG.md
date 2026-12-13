@@ -1,49 +1,78 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-12)
+
+`#[hot_ui]` views now run on a bytecode VM that can also be embedded on its own (`vm`), values of declared types travel as postcard or JSON (`wire`), and interpreted callbacks can be `async`. See [Moving from 0.1](#moving-from-01) below.
 
 ### Breaking
 
-- `#[hot_ui]` functions run on the bytecode VM; the tree-walking interpreter is gone. Removed with it: the `eval` module (`eval_fn`, `eval_fn_in_scope` and their helpers), `registry::set_engine`, `registry::engine`, `registry::EngineKind`, and the `HOT_UI_ENGINE` environment variable.
-- `HotClosure` holds a VM closure; its tree-walker variant is gone.
-- `bind_gpui!`, `bind_gpui_kit!` and `#[derive(HotWidget)]` need the `vm` feature of `hot-ui` (or `hot-ui-macros`), which `dev` includes. The generated code calls `hot_ui::invoke_event_closure`; `dispatch::invoke_event_closure` is now a re-export of it.
-- Watched files declare their structs, enums and type aliases to the engine, so a view can build a struct declared in its own file; reading a field that compiled props do not have asks for a recompile instead of reporting an unknown field.
-- An endless `loop` reports the fuel limit at the `loop` keyword.
-- `types::FieldDef::name` and `types::VariantDef::name` are `Arc<str>` (were `Rc<str>`), so declarations read on the watcher thread can be declared on the UI thread.
+- The tree-walking interpreter and its `eval` module (`eval::eval_fn`, `eval::call_closure`) are gone; `#[hot_ui]` functions run on the VM. `dispatch::invoke_event_closure` (same signature) is now a re-export of `backend::invoke_event_closure`.
+- `StructVal` has a private field (its shape), so it can no longer be written as a struct literal or destructured exhaustively. Build one with `StructVal::new` or `HotVal::new_struct`; `name` and `fields` are still public.
+- `bind_gpui!`, `bind_gpui_kit!` and `#[derive(HotWidget)]` are exported by `hot-ui-macros` only with its `vm` feature. `hot-ui/vm` and `hot-ui/dev` turn it on, so an app that enables `hot-ui/dev` (as 0.1 required for the bridge) changes nothing; a crate that depends on `hot-ui-macros` directly must enable `vm`.
+- IR changes in `hot_ui::ir`: `ParamIr` gained `by_mut_ref`, and `ExprKind` gained `Async` and `Await`. `ExprKind`, `StmtIr`, `PatIr`, `LitIr`, `CondIr`, `HotFnIr`, `ParamIr` and `LoweredFile` are now `#[non_exhaustive]`, so later additions are not breaking: a `match` on them needs a `_` arm, and the structs cannot be written as literals outside the crate.
+- Integer overflow in `+`, `-`, `*`, `/`, `%`, `<<`, `>>` and unary `-` (including `-i64::MIN`) is a diagnostic at its `file:line:col`, as a debug build of Rust panics; 0.1 wrapped silently.
+- Integer `as` casts truncate to the target width (`300 as u8` is 44, `-1i64 as u8` is 255) and float-to-integer casts saturate; 0.1 kept the value unchanged.
+- A method declared in the source on a struct or enum now takes precedence over the built-in method of the same name (`clone`, `to_string`, `len`, `push`, ..). In a watched file, where methods that take `self` are not interpreted, such a call is a diagnostic naming the method instead of silently running the built-in.
 
 ### Added
 
-- New `vm` feature: a bytecode compiler and VM, with `HotEngine` to embed it (modules from source text, declared structs, enums, aliases and `impl` blocks, cross-module calls, `CompileConfig::sandboxed`, versioned types with `TypeRegistry` and `migrate_value`, a disassembler). It has no file, thread or clock access and builds for `wasm32-unknown-unknown`. `dev` now includes `vm`; the default build is unchanged.
+- **The `vm` feature**: a bytecode compiler and VM, with `HotEngine` to embed it in any app, without the watcher. A module is given as source text: free functions, `const`s, structs, enums, type aliases, inherent and trait `impl` blocks, cross-module `use`. `CompileConfig::sandboxed` refuses code that reaches outside the interpreter. Types are versioned (`TypeRegistry`, `migrate_value`), and `disassemble` prints a function's bytecode. The engine has no file, thread or clock access and builds for `wasm32-unknown-unknown`, `aarch64-apple-ios` and `aarch64-linux-android`. `dev` now includes `vm`; the default build is unchanged and depends only on `hot-ui-macros`.
+- **Run limits**: `EvalLimits` bounds every run: operations per render pass and per callback, call depth, list length, string size, and bytes allocated (`max_heap_bytes`, default 64 MiB). A run that trips a limit stops with a `HotEvalError`, reported as a diagnostic with its location, and the view keeps its last good frame. Set the limits with `HotRegistry::set_limits`, `WatchConfig::limits` or `HotEngine::set_limits`, starting from `EvalLimits::DEFAULT` and its `with_*` methods.
+- **The `wire` feature**: `encode_postcard`, `decode_postcard`, `encode_json` and `decode_json` turn values of types declared in interpreted code into the bytes or JSON that a compiled `#[derive(Serialize, Deserialize)]` type with the same declaration produces, and back. They take a `WireType`: a declared type, or any type as written. Decoding is bounded by `WireLimits` and fails with a `WireError`, never a panic. Supported `#[serde(..)]` attributes are honoured (`TypeDecl::serde`, `TypeDef::serde`, `SerdeAttrs`); any other attribute makes the type refuse to encode, and `wire::declaration_diagnostics` reports it with its place in the source. Changing a type's serde attributes gives it a new type version. `TypeHint::Result` describes `Result<T, E>`.
+- **Async callbacks**: interpreted code can write `async fn`, `async` blocks, `async` closures and `.await`.
+  - `cx.spawn(async move |cx| ..).detach()` and `window.spawn(cx, async move |cx| ..).detach()` hand a `HotTask` to the backend through the new `UiBackend::spawn` hook. Its default reports that the backend does not support async, as a diagnostic at the `.detach()`.
+  - A task keeps its own stacks and the module version it started in, and each step between two host futures gets `max_callback_ops` of fuel.
+  - Host futures come from `HostTable::register_async_fn` or `host_future`.
+  - Inside a task, `cx.update(|cx| ..)` and, in a window task, `cx.update(|window, cx| ..)` run a closure in the app (and window) context.
+  - The generated GPUI bridge runs tasks on GPUI's foreground executor and adds `cx.background_executor().timer(duration)`, `Duration::from_millis` and `Duration::from_secs`.
 - `hot-ui-macros` has features of its own: `vm` (the GPUI bridge macros and `HotWidget`) and `dev` (adds `#[hot_ui]` registry dispatch and the watcher glue). `hot-ui/vm` and `hot-ui/dev` turn them on.
 - Keyed state survives a reload that changes its struct: it is migrated field by field by name on its first read, or reset to its initializer with a diagnostic when it cannot follow the new type.
 - Upserts and file reloads parse and lower only the top-level items whose text changed (or whose line moved).
-- `UiBackend::node_method_in_place` lets a backend apply element methods without moving the element; the generated GPUI bridge implements it for `Styled` methods and `child`/`children`. `HotCustomNode::apply_method_in_place` does the same for custom nodes, and `register_node_transition_for` scopes a node transition to the methods it intercepts (`HotScopedTransition`).
-- `vm::stats` counts in-place element calls, by-value element calls, field cache hits and fused style calls per thread, for benchmarks.
-- A faster host-call interface for backends: `UiBackend::method_id` and `fn_id` name a method or function by an integer id once per call site, and `node_call` and `fn_call` read the arguments where the VM holds them (`Args`, `NodeCall`). Each defaults to the `Vec<RtVal>` methods, and `HostTable` functions keep their `Vec<RtVal>` signatures; `HostTable::stamp` tells call sites when the table changed. The generated GPUI bridge implements the fast path for every builder method of `div`s and stateful `div`s and for the core constructors (`div`, `h_flex`, `v_flex`, `px`, `rems`, `relative`), and gains `apply_interactive_method_args` and `apply_stateful_method_args`.
-- Style fusion: a run of builder calls with literal arguments is applied in one backend call when the backend folds it (`UiBackend::style_op`, `UiBackend::apply_style_batch`, `StyleBatch`, `StyleOp`; `HotCustomNode::style_mut` for custom nodes). The GPUI bridge folds every `Styled` method.
-- `FileScope` records the types, aliases and `use` paths of its file (`types`, `aliases`, `uses`); `types::TypeDecl` is a declaration read from source.
+- A faster host-call interface for backends, every method of it defaulted:
+  - `UiBackend::method_id` and `fn_id` name a method or function by an integer id once per call site.
+  - `node_call` and `fn_call` read the arguments where the VM holds them (`Args`, `NodeCall`).
+  - `node_method_in_place` applies element methods without moving the element, and `HotCustomNode::apply_method_in_place` does the same for custom nodes.
+  - `HostTable` functions keep their `Vec<RtVal>` signatures, and `HostTable::stamp` tells call sites when the table changed.
+  - The generated GPUI bridge implements all of this for the builder methods of `div`s and stateful `div`s and for the core constructors.
+- Style fusion: a run of builder calls with literal arguments is applied in one backend call when the backend folds it (`UiBackend::style_op`, `UiBackend::apply_style_batch`, `StyleBatch`, `StyleOp`; `HotCustomNode::style_mut` for custom nodes). The GPUI bridge folds every `Styled` method. `register_node_transition_for` scopes a node transition to the methods it intercepts (`HotScopedTransition`).
+- `vm::stats` counts in-place element calls, by-value element calls, field cache hits and fused style calls per thread, for benchmarks (`VmStats`).
+- Interpreted views call the unannotated functions, the associated functions of inherent `impl` blocks (`Type::name(..)`, `Self::name(..)`) and the consts (`NAME`, `Type::NAME`, `Self::NAME`) of their own file. A save swaps the whole file in at once (`FileScope`, which also records the file's types, aliases and `use` paths). A helper the interpreter cannot run fails only where it is called, with a diagnostic that names it and the reason.
+- Helper parameters take `&`, `&mut` and patterns; a `&mut` argument writes back to the caller's variable.
+- In engine modules, methods declared on a type run when called on its values, and a `&mut self` method called on a local keeps its change to the receiver (`counter.bump()`); called on anything else it is a diagnostic instead of a change that is silently lost.
+- Watched files declare their structs, enums and type aliases to the engine, so a view can build a struct declared in its own file.
+- `bind_gpui_kit!` binds many more `gpui-kit` widgets: `Switch`, `Radio`, `RadioGroup`, `Toggle`, `ToggleGroup`, `ButtonGroup`, `TabBar`, `Tab`, `Badge`, `Tag`, `Spinner`, `Skeleton`, `Kbd` (with `Keystroke::parse`), `Label`, `Separator`, `Progress`, `ProgressCircle`, `Avatar`, `Popover`, context menus (`PopupMenuItem`), `Dialog`, `AlertDialog`, `Notification`. It also binds the window helpers `open_dialog`, `open_alert_dialog`, `push_notification`, `close_dialog`, `close_all_dialogs`, `has_active_dialog` and `clear_notifications`.
+- Every kit widget takes the methods of the traits it implements (`Styled`, `ParentElement`, `Sizable`, `Disableable`, `Selectable`, the variant traits). Typed callback payloads (`&bool`, `&usize`, `&Vec<usize>`, `&Vec<bool>`) reach interpreted closures, written as `|value, ..| *value` or `|&value, ..|`.
+- Element ids accept runtime strings and `ElementId::Integer` / `ElementId::NamedInteger`.
+- `String::repeat`; `str::split` also takes a `char` pattern.
 
 ### Changed
 
-- `EvalLimits::max_heap_bytes` (default 64 MiB) bounds the bytes one VM run allocates; exceeding it is `HotEvalError::HeapLimitExceeded`.
-- Interpreting all 14 views of the MERIDIAN showcase costs about 0.37 ms per 1440x900 frame over the compiled build, down from 0.9 ms: builder methods and core constructors are dispatched by id with their arguments read in place, values of `#[derive(HotValue)]` types share one shape per type (so their field reads hit the inline cache and their field names are not allocated per value), closures keep their captures as stack slots, path and method lookups no longer build string keys, and runs of literal style calls are fused.
-- Integer overflow in `+`, `-`, `*`, `/`, `%`, `<<`, `>>` and unary `-` is a diagnostic instead of wrapping, on both engines. Integer `as` casts truncate to the target width (`300 as u8` is 44), and float casts saturate.
-- `str::split` takes a `char` pattern.
+- Interpreting all 14 views of the MERIDIAN showcase costs about 0.37 ms per 1440x900 frame over the compiled build (2.85 ms against 2.49 ms), down from 2.0 ms with the 0.1 interpreter.
+- `HotDiagnostic`, `Span`, `BinOp`, `levenshtein` and `closest_match` live in the `diag` module and are re-exported where they were.
+- `HotClosure` holds a VM closure (its contents stay private).
 - Reading a variable whose value was moved (an element under construction used twice) is reported as "use of moved value" instead of an unknown variable.
-- `StructVal` has a private field (its shape); build one with `StructVal::new` or `HotVal::new_struct`. `HotDiagnostic`, `Span`, `BinOp`, `levenshtein` and `closest_match` move to the `diag` module and are re-exported where they were.
-- `bind_gpui_kit!` binds more `gpui-kit` widgets: `Switch`, `Radio`, `RadioGroup`, `Toggle`, `ToggleGroup`, `ButtonGroup`, `TabBar`, `Tab`, `Badge`, `Tag`, `Spinner`, `Skeleton`, `Kbd` (with `Keystroke::parse`), `Label`, `Separator`, `Progress`, `ProgressCircle`, `Avatar`, `Popover`, context menus (`PopupMenuItem`), `Dialog`, `AlertDialog`, `Notification`, and the window helpers `open_dialog`, `open_alert_dialog`, `push_notification`, `close_dialog`, `close_all_dialogs`, `has_active_dialog` and `clear_notifications`.
-- Every kit widget takes the methods of the traits it implements (`Styled`, `ParentElement`, `Sizable`, `Disableable`, `Selectable`, the variant traits), so `Button` and `Checkbox` gain methods such as `tooltip_show_delay`, `tab_index` and `indeterminate`, and `Alert` gains `success`, `warning`, `error`, `icon`, `banner` and `on_close`.
-- Typed callback payloads (`&bool`, `&usize`, `&Vec<usize>`, `&Vec<bool>`) reach interpreted closures, written as `|value, ..| *value` or `|&value, ..|`.
-- Element ids accept runtime strings and `ElementId::Integer` / `ElementId::NamedInteger`; a negative integer id is now a diagnostic instead of a wrapped id.
-- A boolean argument such as `.disabled(..)` or `.checked(..)` that is not a bool is now a diagnostic instead of a silent default.
+- Reading a field that compiled props do not have asks for a recompile instead of reporting an unknown field.
+- An endless `loop` reports the fuel limit at the `loop` keyword. The fixed loop and call-depth caps of 0.1, which silently truncated long ranges, are replaced by `EvalLimits`.
 - "Did you mean" hints include the kit's method and function names.
+- Consts fold literal arithmetic on save. A `match` arm that names a const compares against it instead of binding a new variable.
 - `bind_gpui!` and `bind_gpui_kit!` are generated from smaller parts; the call sites do not change.
-- Interpreted views call the unannotated functions, the associated functions of inherent `impl` blocks (`Type::name(..)`, `Self::name(..)`) and the consts (`NAME`, `Type::NAME`, `Self::NAME`) of their own file. A save swaps the whole file in at once (`FileScope`). A helper the interpreter cannot run fails only where it is called, with a diagnostic that names it and the reason.
-- Helper parameters take `&`, `&mut` and patterns; a `&mut` argument writes back to the caller's variable. `ParamIr` gains `by_mut_ref`.
-- Consts fold literal arithmetic on save; a const cycle is a diagnostic at the use instead of a stack overflow. A `match` arm that names a const compares against it instead of binding a new variable.
-- `EvalLimits` (`max_render_ops`, `max_callback_ops`, `max_call_depth`, `max_collection_len`, `max_string_bytes`) bounds every interpreted run; set it with `HotRegistry::set_limits` or `WatchConfig::limits`. Exceeding a limit is a `HotEvalError` reported as a diagnostic with its location; the view falls back to the last version that rendered. These replace the fixed loop and call-depth caps, which silently truncated long ranges.
+
+### Fixed
+
+- A negative integer element id is a diagnostic instead of a wrapped id.
+- A boolean argument such as `.disabled(..)` or `.checked(..)` that is not a bool is a diagnostic instead of a silent default.
+- A const cycle is a diagnostic at the use instead of a stack overflow.
 - Deep recursion in a debug build is reported as the call-depth limit instead of overflowing the thread's stack.
-- `String::repeat` works in interpreted views.
+
+### Moving from 0.1
+
+1. Bump both versions: `hot-ui = "0.2"`. If you name `hot-ui-macros` yourself, use `0.2` and enable its `vm` feature where you use `bind_gpui!`.
+2. Keep `hot-ui = ["hot-ui/dev"]` in your app's features; nothing else in `Cargo.toml` changes. To embed the engine in a release build without the watcher, enable `hot-ui/vm` instead (see the guide's "Embedding the engine").
+3. Replace any `StructVal { name, fields }` literal with `StructVal::new(name, fields)` (or `HotVal::new_struct`). Code that only reads `.name` and `.fields` is unchanged.
+4. Replace calls into `hot_ui::eval` with `HotEngine` (to run source you hold) or `invoke_event_closure` (to run a closure a view handed you).
+5. If your code matches on `hot_ui::ir` types, add a `_` arm.
+6. Look for interpreted code that relied on wrapping arithmetic or on `as` keeping a value: it now reports an overflow, or truncates like compiled Rust. Use `wrapping_add` and friends where wrapping is wanted.
+7. A watched file that declares `fn clone(&self)` (or another built-in name) on one of its types now reports a diagnostic where the built-in used to run; rename the method or make it an associated function.
 
 ## 0.1.0
 

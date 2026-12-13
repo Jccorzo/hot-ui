@@ -21,7 +21,9 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 - **Zero-compile local state (`window.use_keyed_state`):** Store ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier — live counts survive hot reloads, and brand-new `use_keyed_state` variables work without recompiling.
 - **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid frame stays rendered while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions.
 - **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
-- **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use`) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. The same engine runs `#[hot_ui]` views; a save re-parses only the items whose text changed. See [Embedding the engine](docs/GUIDE.md#embedding-the-engine).
+- **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use`) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. The same engine runs `#[hot_ui]` views; a save re-parses only the items whose text changed. See [Embedding the engine](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#embedding-the-engine).
+- **Async callbacks:** `cx.spawn(async move |cx| ..).detach()` and `window.spawn(cx, ..)` in an interpreted callback, with `async fn`, `async` blocks and `.await` interpreted too. A task keeps the version of the file it started in, and every step gets its own fuel. See [Async callbacks](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#async-callbacks).
+- **Wire codec (`wire` feature):** values of types declared in interpreted code to and from postcard bytes and JSON, byte for byte what a compiled `#[derive(Serialize, Deserialize)]` type produces, with bounded decoding of untrusted input. See [The wire codec](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#the-wire-codec-wire-feature).
 - **Values that outlive a reload:** keyed state whose struct changed is migrated field by field by name, or reset with a diagnostic when it cannot follow.
 - **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
 
@@ -30,10 +32,11 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 | Feature | What it adds | Dependencies |
 |---|---|---|
 | default | `#[hot_ui]`, `HotValue`, `HotAction`, `HotSlots`, `HotCallback`; views are plain compiled Rust | `hot-ui-macros` only |
-| `vm` | the bytecode compiler and VM (`HotEngine`), the GPUI bridge macros `bind_gpui!` / `bind_gpui_kit!` and `#[derive(HotWidget)]`; no files, threads or clock, builds for `wasm32-unknown-unknown` | `syn`, `proc-macro2`, `quote`, `rustc-hash` |
+| `vm` | the bytecode compiler and VM (`HotEngine`), run limits (`EvalLimits`), async tasks, the GPUI bridge macros `bind_gpui!` / `bind_gpui_kit!` and `#[derive(HotWidget)]`; no files, threads or clock, builds for `wasm32-unknown-unknown`, `aarch64-apple-ios` and `aarch64-linux-android` | `syn`, `proc-macro2`, `quote`, `rustc-hash` |
+| `wire` | `vm` plus the postcard and JSON codec for declared types | adds `postcard`, `serde`, `serde_json` |
 | `dev` | `vm` plus the file watcher and `#[hot_ui]` dispatch to the reloaded source | adds `notify` |
 
-Turn `dev` on only in development builds (for example through a `hot-ui` feature of your app). `vm` alone embeds the engine in a release build without the watcher.
+Turn `dev` on only in development builds (for example through a `hot-ui` feature of your app). `vm` alone embeds the engine in a release build without the watcher: modules given as source text, run on your backend under limits, optionally sandboxed ([Embedding the engine](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#embedding-the-engine)).
 
 ## Showcase and benchmarks
 
@@ -54,7 +57,7 @@ Interpreting all 14 views costs about 0.37 ms more per 1440×900 frame than the 
 
 ```toml
 [dependencies]
-hot-ui = "0.1"
+hot-ui = "0.2"
 
 [features]
 hot-ui = ["hot-ui/dev"]
@@ -183,7 +186,8 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
 - Same-file helpers: plain functions, associated functions of inherent `impl` blocks (`Card::header(..)`, `Self::header(..)`), and `const` items (`GAP`, `Card::PAD`, `Self::PAD`), with `&`, `&mut` and pattern parameters; helpers return any value and may recurse
-- Every run is bounded by `EvalLimits` (operations per render and per callback, call depth, list and string sizes); a run that trips one is a diagnostic and the last good frame stays
+- `async fn`, `async` blocks and closures, `.await`, and `cx.spawn(async move |cx| ..).detach()` / `window.spawn(cx, ..)` in callbacks
+- Every run is bounded by `EvalLimits` (operations per render and per callback, call depth, list and string sizes, bytes allocated); a run that trips one is a diagnostic and the last good frame stays. Integer overflow is a diagnostic and `as` casts truncate, as in a debug build of Rust
 - Closure parameters by reference: `|checked, window, cx| .. *checked ..`, `|&checked, window, cx|`, `|ixs: &Vec<usize>, window, cx|`
 
 ## Supported `gpui-kit` widgets
@@ -205,8 +209,8 @@ Keep `#[hot_ui]` on declarative panels, cards, headers, sidebars, modals, and sc
 
 ## More
 
-- [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md): choosing props, actions, slots and keyed state, and how last-known-good recovery behaves.
-- [`CHANGELOG.md`](https://github.com/Jccorzo/hot-ui/blob/main/CHANGELOG.md)
+- [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md): choosing props, actions, slots and keyed state, how last-known-good recovery behaves, limits, async callbacks, embedding the engine and the wire codec.
+- [`CHANGELOG.md`](https://github.com/Jccorzo/hot-ui/blob/main/CHANGELOG.md), including the breaking changes and how to move from 0.1
 
 `hot-ui` needs Rust 1.94 or later.
 

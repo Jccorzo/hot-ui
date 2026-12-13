@@ -8,7 +8,7 @@ Put the interpreter behind a feature of your own, so default and release builds 
 
 ```toml
 [dependencies]
-hot-ui = "0.1"
+hot-ui = "0.2"
 
 [features]
 hot-ui = ["hot-ui/dev"]
@@ -68,7 +68,7 @@ fn render_orders(props: &OrdersProps, window: &mut Window, cx: &mut App) -> AnyE
 - A helper can return any value (an element under construction, a `String`, a number, an `Option`, a tuple, a list) and the caller keeps chaining on it. Only the `#[hot_ui]` function's own result becomes an element.
 - Arguments are passed as Rust would: `&x`, `&mut x` and plain values; parameters typed `&str`, `&T` or `&[T]` take them. A `&mut` parameter writes back to the caller's variable (`bump(&mut total)`). Parameters can be patterns, such as `(w, h): (i64, i64)` or `Theme { accent, .. }: &Theme`.
 - A const whose value is literal arithmetic is folded on save. One const that depends on itself (`A = B + 1`, `B = A`) is a diagnostic where it is used.
-- A helper that uses something the interpreter does not run (an `async fn`, an `unsafe` block, a syntax it does not support) does not fail the save. It fails only when a view calls it, with a diagnostic at the call that names the helper and the reason. Methods that take `self` are not interpreted; give the view an associated function instead.
+- A helper that uses something the interpreter does not run (an `unsafe` block, a syntax it does not support) does not fail the save. It fails only when a view calls it, with a diagnostic at the call that names the helper and the reason. Methods that take `self` are not interpreted; give the view an associated function instead.
 - Helpers can recurse, up to the call-depth limit (see below).
 
 ## Expose your own helpers
@@ -103,6 +103,49 @@ Some things work differently when interpreted:
 - `window.open_dialog`, `window.open_alert_dialog` and `window.push_notification` need the window to be opened through `gpui_kit::open_window`, which wraps it in the kit's `Root`. Without the `Root` the call is a diagnostic rather than a panic. Inside `Popover::content`, the state argument is `()`.
 - A widget used as a value that is not an element (a `PopupMenu`, a `Notification`) renders as a bordered box that names the problem.
 
+## Async callbacks
+
+An interpreted callback can start async work the way compiled GPUI code does, and the async part is interpreted too:
+
+```rust
+use std::time::Duration;
+
+#[hot_ui]
+pub fn render_sync_button(window: &mut Window, cx: &mut App) -> AnyElement {
+    let syncs = window.use_keyed_state("syncs", cx, |_, _| 0usize);
+    let count = *syncs.read(cx);
+    Button::new("sync")
+        .child(format!("Synced {count}"))
+        .on_click(move |_, _, cx| {
+            let syncs = syncs.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                syncs.update(cx, |n, cx| {
+                    *n += 1;
+                    cx.notify();
+                });
+            })
+            .detach();
+        })
+        .into_any_element()
+}
+```
+
+- `cx.spawn(async move |cx| ..)` (from `&mut App`) and `window.spawn(cx, async move |cx| ..)` make a task; `.detach()` hands it to the backend, which runs it. A task that is never detached never runs, as in GPUI.
+- `async fn` helpers, `async { .. }` blocks and `async` closures work anywhere in the file, and `.await` works inside them. Awaiting interpreted async code runs it on the spot; awaiting a host future (a timer, a request) suspends the task until the future is ready.
+- Inside a task, `cx.update(|cx| ..)` runs a closure in the app context, and in a window task `cx.update(|window, cx| ..)` returns `Ok(value)`, as `AsyncWindowContext::update` does. Keyed state updates (`state.update(cx, ..)`) take the task's `cx` directly.
+- A task keeps the version of the file it started in until it ends: saving the file while a task waits does not change the code it resumes in. The next task runs the new code.
+- Each step of a task (from its start, or from one host future to the next) is one callback run with its own `max_callback_ops` of fuel. A step that trips a limit, or a host future that fails, ends the task with a diagnostic at the line where it happened, recorded like any callback error. What earlier steps did stays done.
+
+What is not supported, each reported as a diagnostic with its `file:line:col`:
+
+- `cx.spawn(async move |this, cx| ..)` from a `Context<T>` (the view's handle is compiled code the interpreter cannot hold). Spawn from `&mut App` and update keyed state instead.
+- Awaiting a spawned task (`cx.spawn(..).await`); detach it.
+- Awaiting the same future twice, calling a future as a function, and `.await` outside `async` code (a compile error, as in Rust).
+- `#[hot_ui]` functions themselves cannot be `async`: render synchronously and spawn from a callback.
+
+Your own async functions become awaitable with `HostTable::register_async_fn("api::fetch_order", |args, ctx| Ok(async move { .. }))`, or by returning `hot_ui::host_future(..)` from any host function. The future resolves to a `HotVal`, or to an error message that fails the task at its `.await`. The GPUI bridge provides `cx.background_executor().timer(duration)`; backends other than GPUI run tasks through `UiBackend::spawn`, whose default refuses with a diagnostic at the `.detach()` (see `HotTask::resume` for the executor's side).
+
 ## When a save does not parse
 
 If you save half-typed code (`div().gap_2(`) or a misspelled method (`.gap_22()`):
@@ -124,6 +167,7 @@ An interpreted run is counted and bounded, so an endless `loop`, a runaway recur
 | `max_call_depth` | 64 | nested calls of helpers, views and closures |
 | `max_collection_len` | 16,384 | items in one list (`(a..b).collect()`, `vec![x; n]`, `push`, `extend`, `chain`, `flat_map`) |
 | `max_string_bytes` | 262,144 | bytes in one string (`format!`, `repeat`, `push_str`, `+`, `join`) |
+| `max_heap_bytes` | 64 MiB | bytes of lists, strings, structs and closures one run allocates in all |
 
 Sizes are checked before anything is allocated, so `(0..1_000_000_000).collect()` fails at once. A `for i in 0..n` loop counts without building the range. No limit reads a clock: the same code trips at the same place every time.
 
@@ -131,15 +175,13 @@ To change them, set them on the registry, or with the watcher configuration that
 
 ```rust
 hot_ui::start_watching(
-    WatchConfig::for_crate(env!("CARGO_MANIFEST_DIR")).limits(EvalLimits {
-        max_render_ops: 400_000,
-        ..EvalLimits::DEFAULT
-    }),
+    WatchConfig::for_crate(env!("CARGO_MANIFEST_DIR"))
+        .limits(EvalLimits::DEFAULT.with_max_render_ops(400_000)),
 );
 // or: HotRegistry::global().set_limits(..)
 ```
 
-Every render pass and callback that starts afterwards uses the new values.
+Every render pass and callback that starts afterwards uses the new values. `EvalLimits` may gain limits in later versions, so it cannot be written as a struct literal: start from `EvalLimits::DEFAULT` and use the `with_*` methods or assign fields.
 
 When a render trips a limit, the same thing happens as for any other run-time error:
 
@@ -176,7 +218,7 @@ Keyed state and props built by compiled code can be older than the source that r
 
 ## Embedding the engine
 
-The `vm` feature, without `dev`, is the compiler and VM on their own: no file watcher, no threads, no clock and no file access, so it also builds for `wasm32-unknown-unknown`. A `HotEngine` holds named modules given as source text and runs their functions on any `UiBackend`:
+The `vm` feature, without `dev`, is the compiler and VM on their own: no file watcher, no threads, no clock and no file access, so it also builds for `wasm32-unknown-unknown`, `aarch64-apple-ios` and `aarch64-linux-android`. Add `wire` to move values of declared types in and out (see below). A `HotEngine` holds named modules given as source text and runs their functions on any `UiBackend`:
 
 ```rust
 use hot_ui::{CompileConfig, EvalLimits, HotEngine};
@@ -228,6 +270,38 @@ Under `vm` alone, `#[hot_ui]` functions stay compiled. The bridge's `GpuiBackend
 - Only the subset of Rust listed in the README runs. A function that uses anything else fails when it is called, with a diagnostic at the unsupported code; `compile_all` reports every such function at once.
 - An engine and its modules live on one thread (`HotEngine` is neither `Send` nor `Sync`).
 - Every run is bounded by `EvalLimits`; nothing reads a clock, so a run that trips a limit trips at the same place every time.
+
+## The wire codec (`wire` feature)
+
+With `wire`, values of structs and enums declared in interpreted code convert to and from [postcard](https://docs.rs/postcard) bytes and JSON. The output is exactly what a compiled `#[derive(Serialize, Deserialize)]` type of the same declaration produces, so a compiled server and a module running on the VM can exchange values without either side knowing the other is interpreted:
+
+```rust
+use hot_ui::wire::{decode_postcard, encode_json, WireLimits};
+
+engine.upsert_module("orders", r#"
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct Line { pub sku: String, pub unit_price: u32, pub qty: u16 }
+"#)?;
+engine.with_types(|reg| {
+    let id = reg.lookup("orders", "Line").unwrap();
+    let line = decode_postcard(reg, id, &bytes, &WireLimits::default())?;
+    let json = encode_json(reg, id, &line)?; // {"sku":"abc","unitPrice":120,"qty":3}
+    Ok::<_, hot_ui::WireError>(())
+})?;
+```
+
+- Each field is encoded as its declared type says: `u8` is one byte, `u16` a varint, `i32` a zig-zag varint, `f32` four little-endian bytes, a variant its index. Maps are lists of `(key, value)` tuples on the interpreted side, `Box`, `Rc` and `Arc` are the value itself, and `Result` is `Ok(..)` / `Err(..)`. Integers live in 64 bits: a `u128` or `i128` that does not fit is an error, never a wrapped value.
+- `WireType` names the type to encode: a declared struct or enum (`TypeId`), or any type as written (`Vec<Line>`, `Option<u8>`) resolved in a module.
+- Decoding treats its input as untrusted. Every failure is a `WireError` with the path inside the value (`Order.lines[2].qty`), never a panic. `WireLimits` bounds the input size (16 MiB), the nesting depth (64), each collection's length (65,536, checked against the length prefix before anything is allocated) and the values built in all (1,048,576).
+- `#[serde(..)]` attributes are honoured where the codec reproduces them exactly:
+  - on a container: `rename`, `rename_all`, `rename_all_fields`, `deny_unknown_fields`, `default` (with `#[derive(Default)]`) and `transparent`;
+  - on a field: `rename`, `alias`, `default`, `skip`, `skip_serializing` and `skip_deserializing`;
+  - on a variant: `rename`, `alias` and `rename_all`;
+  - `bound`, `borrow`, `crate` and `expecting` do not change the encoding and are ignored.
+- Other `serde` attributes make the type refuse to encode or decode, and `wire::declaration_diagnostics(reg, module)` lists each one with its `file:line:col`. These are `tag`, `content`, `untagged`, `flatten`, `with`, `serialize_with`, `deserialize_with`, `skip_serializing_if`, `default = "path"`, `from`, `try_from`, `into`, `remote`, and `skip` or `other` on a variant. Declaring such a type never fails the upsert.
+- Changing a type's serde attributes is a new version of the type, like changing its fields.
+- The codec is pure computation, like `vm`, and builds for `wasm32-unknown-unknown`.
 
 ## Live theme files
 
