@@ -1263,6 +1263,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
             back,
             id: Default::default(),
+            outside_ok: Default::default(),
         });
         let ix = (self.methods.len() - 1) as u32;
         self.emit(Op::CallMethod, argc, ix, span)?;

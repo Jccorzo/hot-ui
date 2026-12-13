@@ -30,6 +30,8 @@ pub(super) struct KitPart {
     pub into_any: TokenStream2,
     /// Arms of `HotCustomNode::apply_method`.
     pub dispatch: TokenStream2,
+    /// Arms of `HotCustomNode::type_name` (`KitNode::X(..) => "Label",`).
+    pub type_names: TokenStream2,
     /// Free items (dispatch functions, helper types, converters).
     pub items: TokenStream2,
     /// Statements run inside `register_host_setup(|table| { .. })`.
@@ -56,6 +58,7 @@ impl KitPart {
         self.ctors.extend(other.ctors);
         self.into_any.extend(other.into_any);
         self.dispatch.extend(other.dispatch);
+        self.type_names.extend(other.type_names);
         self.items.extend(other.items);
         self.setup.extend(other.setup);
         self.transitions.extend(other.transitions);
@@ -252,6 +255,7 @@ pub(super) fn widget(kit: &Path, w: Widget<'_>) -> KitPart {
         },
         into_any,
         dispatch: quote! { KitNode::#variant(el) => #dispatch_fn(el, method, args, ctx), },
+        type_names: quote! { KitNode::#variant(..) => #label, },
         items: quote! {
             #[allow(missing_docs, dead_code, unused_variables, unreachable_code, clippy::all)]
             fn #dispatch_fn(
@@ -485,6 +489,7 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
         ctors,
         into_any,
         dispatch,
+        type_names,
         items,
         setup,
         transitions,
@@ -539,6 +544,13 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
                 match *self {
                     #dispatch
                 }
+            }
+
+            fn type_name(&self) -> ::std::option::Option<::std::string::String> {
+                let name: &str = match self {
+                    #type_names
+                };
+                ::std::option::Option::Some(name.to_string())
             }
 
             fn apply_method_in_place(

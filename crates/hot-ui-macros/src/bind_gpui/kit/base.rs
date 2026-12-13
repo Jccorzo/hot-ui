@@ -45,6 +45,13 @@ pub(super) fn part(kit: &Path) -> KitPart {
             KitNode::ContextMenu(e) => e.into_any_element(),
             KitNode::ContextMenuObserved(e) => e.into_any_element(),
         },
+        type_names: quote! {
+            KitNode::AccessibleStatefulDiv(..) | KitNode::ScrollableAccessible(..) => {
+                "ObservedElement<Stateful<Div>>"
+            }
+            KitNode::ScrollableStateful(..) | KitNode::ScrollableDiv(..) => "Scrollable",
+            KitNode::ContextMenu(..) | KitNode::ContextMenuObserved(..) => "ContextMenu",
+        },
         dispatch: quote! {
             KitNode::AccessibleStatefulDiv(el) => hot_kit_dispatch_observed(el, None, method, args, ctx),
             KitNode::ScrollableAccessible(el, axis) => {

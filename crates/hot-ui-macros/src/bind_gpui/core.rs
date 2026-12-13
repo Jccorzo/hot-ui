@@ -122,6 +122,13 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
 
             fn into_boxed_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any>;
 
+            /// The node's type name in its "unknown method" messages (`Button`): what a
+            /// builder method the engine's outside filter refuses reports (see
+            /// `hot_ui::UiBackend::node_type_name`). The default is `None`.
+            fn type_name(&self) -> ::std::option::Option<::std::string::String> {
+                ::std::option::Option::None
+            }
+
             /// Applies `method` without moving the node (see
             /// `hot_ui::UiBackend::node_method_in_place`); `Ok(false)` leaves it to
             /// `apply_method`. The default applies nothing in place.
@@ -2843,6 +2850,17 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                     names.extend_from_slice(methods);
                 }
                 names
+            }
+
+            fn node_type_name(&self, node: &Self::Node) -> ::std::option::Option<::std::string::String> {
+                let name = match node {
+                    BuiltNode::Div(_) => "Div",
+                    BuiltNode::StatefulDiv(_) => "Stateful<Div>",
+                    BuiltNode::Style(_) => "StyleRefinement",
+                    BuiltNode::Any(_) => "AnyElement",
+                    BuiltNode::Custom(c) => return c.type_name(),
+                };
+                ::std::option::Option::Some(name.to_string())
             }
 
             fn known_fns(&self) -> ::std::vec::Vec<&'static str> {

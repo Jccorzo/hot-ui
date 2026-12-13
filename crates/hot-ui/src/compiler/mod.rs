@@ -215,8 +215,12 @@ pub(crate) struct CallDesc {
     pub core_ctor: bool,
     /// The [`crate::HostTable::stamp`] of the last host table seen to have no function for the
     /// path (by [`crate::HostTable::function`] for a core constructor, by
-    /// [`crate::HostTable::exact_function`] otherwise); 0 before the first lookup.
-    pub host_absent: std::cell::Cell<u64>,
+    /// [`crate::HostTable::exact_function`] otherwise), with the generation of the outside
+    /// filter that lookup ran under; 0 before the first lookup.
+    pub host_absent: std::cell::Cell<(u64, u64)>,
+    /// The generation of the outside filter that allowed the backend's function for a core
+    /// constructor (0: not asked yet).
+    pub outside_ok: std::cell::Cell<u64>,
     /// The link epoch (plus one) at which nothing in the engine answered this path, so the
     /// host's answer is taken without resolving it again.
     pub engine_absent: std::cell::Cell<u64>,
@@ -280,6 +284,7 @@ impl CallDesc {
             arg_locals,
             target: Default::default(),
             host_absent: Default::default(),
+            outside_ok: Default::default(),
             engine_absent: Default::default(),
             id: BackendId::default(),
         }
@@ -329,15 +334,20 @@ pub(crate) struct MethodDesc {
     pub back: Box<[Option<u16>]>,
     /// The backend's [`crate::UiBackend::method_id`] for the name, asked once per backend type.
     pub id: BackendId,
+    /// The generation of the outside filter that allowed the name as an element method (0: not
+    /// asked yet).
+    pub outside_ok: std::cell::Cell<u64>,
 }
 
 /// The calls of a run of builder calls with literal arguments, from one call to the end of the
 /// run (style fusion: see [`crate::UiBackend::style_op`]).
 pub(crate) struct StyleRun {
     pub calls: Vec<StyleRunCall>,
-    /// What the backend type that ran this last folds: the batch, the position after its last
-    /// call and how many calls it holds; `None` inside when it folds fewer than two.
-    pub folded: std::cell::RefCell<Option<(std::any::TypeId, Option<FoldedRun>)>>,
+    /// What the backend type that ran this last folds, under which generation of the outside
+    /// filter: the batch, the position after its last call and how many calls it holds; `None`
+    /// inside when it folds fewer than two.
+    #[allow(clippy::type_complexity)]
+    pub folded: std::cell::RefCell<Option<(std::any::TypeId, u64, Option<FoldedRun>)>>,
 }
 
 /// One call of a [`StyleRun`].

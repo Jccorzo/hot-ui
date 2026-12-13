@@ -418,3 +418,221 @@ fn task_limits_hold_on_gpuis_executor(cx: &mut TestAppContext) {
         "the loop ended by itself"
     );
 }
+
+/// Items the generated bridge answers outside the engine: style methods (folded into batches),
+/// element methods of a stateful element, a `gpui-kit` transition and wrapper, core
+/// constructors, a backend function, a value method and a kit host function.
+const OUTSIDE: &str = r#"
+use gpui_kit::{div, px, App, Window};
+use std::time::Duration;
+pub fn styles(cx: &mut App) -> AnyElement { div().p_2().gap_2().rounded_md().into_any_element() }
+pub fn hover(cx: &mut App) -> AnyElement { div().id("h").hover(|s| s.p_2()).into_any_element() }
+pub fn observed(cx: &mut App) -> AnyElement {
+    div().id("o").test_support().tooltip("tip").into_any_element()
+}
+pub fn length(cx: &mut App) -> f64 { px(4.).as_f32() }
+pub fn duration(cx: &mut App) -> i64 { let _ = Duration::from_secs(1); 1 }
+pub fn button(cx: &mut App) -> AnyElement { Button::new("b").into_any_element() }
+"#;
+
+/// What `f` of the `outside` module gives: `Ok` when it runs, else the diagnostic's message
+/// and hint.
+fn outside_call(
+    cx: &mut TestAppContext,
+    engine: &HotEngine,
+    f: &str,
+) -> Result<(), (String, Option<String>)> {
+    cx.update(|cx| {
+        engine
+            .call(&vm_backend(), "outside", f, vec![RtVal::Cx], None, None, cx)
+            .map(|_| ())
+            .map_err(|d| (d.message, d.hint))
+    })
+}
+
+fn outside_engine(allow: impl Fn(hot_ui::OutsideItem<'_>) -> bool + 'static) -> HotEngine {
+    let mut engine =
+        HotEngine::with_config(EvalLimits::DEFAULT, hot_ui::CompileConfig::sandboxed());
+    engine.set_outside_filter(allow);
+    engine.upsert_module("outside", OUTSIDE).expect("compiles");
+    engine
+}
+
+#[gpui_kit::test]
+fn the_embedder_decides_which_bridge_items_guest_code_reaches(cx: &mut TestAppContext) {
+    use hot_ui::OutsideItem;
+    cx.update(init);
+    let fns = [
+        "styles", "hover", "observed", "length", "duration", "button",
+    ];
+    // Without a filter, and with one that allows everything, every item is reached.
+    let mut open = HotEngine::new(EvalLimits::DEFAULT);
+    open.upsert_module("outside", OUTSIDE).expect("compiles");
+    let all = outside_engine(|_| true);
+    for f in fns {
+        assert_eq!(outside_call(cx, &open, f), Ok(()), "{f}");
+        assert_eq!(outside_call(cx, &all, f), Ok(()), "{f}");
+    }
+
+    // Each one refused is absent: the message is the bridge's own for a method or function it
+    // does not have (a misspelled one, under no filter), and no hint offers it.
+    let misspelled = |cx: &mut TestAppContext, f: &str, from: &str, to: &str| {
+        let mut e = HotEngine::new(EvalLimits::DEFAULT);
+        e.upsert_module("outside", &OUTSIDE.replace(from, to))
+            .expect("compiles");
+        let (message, _) = outside_call(cx, &e, f).expect_err("misspelled");
+        let bare = |s: &str| {
+            s.trim_start_matches('.')
+                .trim_end_matches(['(', ')'])
+                .to_string()
+        };
+        message.replace(&bare(to), &bare(from))
+    };
+    type Refuse = fn(OutsideItem<'_>) -> bool;
+    let cases: [(&str, Refuse, &str, &str, &str); 7] = [
+        // A style method in a run the bridge folds into one batch.
+        (
+            "styles",
+            |i| i == OutsideItem::ElementMethod("gap_2"),
+            ".gap_2()",
+            ".gap_9()",
+            "unknown method `.gap_2()` on Div",
+        ),
+        (
+            "hover",
+            |i| i == OutsideItem::ElementMethod("hover"),
+            ".hover(",
+            ".hovr(",
+            "unknown method `.hover()` on Stateful<Div>",
+        ),
+        // A `gpui-kit` node transition, and a method of the wrapper it makes.
+        (
+            "observed",
+            |i| i == OutsideItem::ElementMethod("test_support"),
+            ".test_support()",
+            ".test_suport()",
+            "unknown method `.test_support()` on Stateful<Div>",
+        ),
+        (
+            "observed",
+            |i| i == OutsideItem::ElementMethod("tooltip"),
+            ".tooltip(",
+            ".toltip(",
+            "unknown method `.tooltip()` on ObservedElement<Stateful<Div>>",
+        ),
+        (
+            "length",
+            |i| {
+                i == OutsideItem::ValueMethod {
+                    type_name: "Pixels",
+                    method: "as_f32",
+                }
+            },
+            ".as_f32()",
+            ".as_f23()",
+            "unknown method `.as_f32()` on host value",
+        ),
+        (
+            "duration",
+            |i| matches!(i, OutsideItem::Function { path, .. } if path == ["Duration", "from_secs"]),
+            "Duration::from_secs(",
+            "Duration::from_sec(",
+            "unknown function `Duration::from_secs`",
+        ),
+        (
+            "button",
+            |i| matches!(i, OutsideItem::Function { path, host_table: true } if path == ["Button", "new"]),
+            "Button::new(",
+            "",
+            "unknown function `Button::new`",
+        ),
+    ];
+    for (f, refuse, name, typo, message) in cases {
+        let engine = outside_engine(move |i| !refuse(i));
+        let (got, hint) = outside_call(cx, &engine, f).expect_err(message);
+        assert!(got.starts_with(message), "{f}: {got}");
+        if typo.is_empty() {
+            // A host function: the host's other functions of that name are near misses, and
+            // the refused one is not among them.
+            assert_eq!(got.matches("`Button::new`").count(), 1, "{got}");
+        } else {
+            assert_eq!(got, misspelled(cx, f, name, typo), "{f}");
+        }
+        let offered = name.trim_end_matches(['(', ')']).trim_start_matches('.');
+        assert!(
+            hint.as_deref()
+                .is_none_or(|h| !h.contains(&format!("{offered}("))),
+            "{f}: {hint:?}"
+        );
+    }
+
+    // A core constructor the bridge answers by id.
+    let engine = outside_engine(
+        |i| !matches!(i, OutsideItem::Function { path, host_table: false } if path == ["px"]),
+    );
+    let (got, _) = outside_call(cx, &engine, "length").expect_err("px is refused");
+    assert_eq!(got, "unknown function `px`");
+}
+
+/// The panel, with a click handler that reaches a backend function before it reports.
+const OUTSIDE_PANEL: &str = r#"
+use gpui_kit::{div, App, Window};
+use std::time::Duration;
+
+struct Panel { title: String, count: i64 }
+
+fn panel(props: Panel, on_action: UiCallback<PanelAction>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let n = props.count;
+    div()
+        .id("vm-panel-button")
+        .test_support()
+        .aria_label("press")
+        .child("Press")
+        .on_click(move |_, window, cx| {
+            let _ = Duration::from_secs(1);
+            on_action.emit(PanelAction::Pressed(n), window, cx)
+        })
+        .into_any_element()
+}
+"#;
+
+#[gpui_kit::test]
+fn a_click_handler_runs_under_the_filter_its_engine_has_when_it_runs(cx: &mut TestAppContext) {
+    let mut engine = HotEngine::new(EvalLimits::DEFAULT);
+    engine
+        .upsert_module("panel", OUTSIDE_PANEL)
+        .expect("panel compiles");
+    let engine = Rc::new(RefCell::new(engine));
+    let (window, harness) = open(cx, engine.clone());
+    let click = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("vm-panel-button", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    click(cx);
+    assert_eq!(
+        *harness.read_with(cx, |h, _| h.log.borrow().clone()),
+        vec![PanelAction::Pressed(3)]
+    );
+
+    // The handler made before the filter was set is filtered when it runs.
+    engine.borrow_mut().set_outside_filter(|i| {
+        !matches!(i, hot_ui::OutsideItem::Function { path, .. } if path == ["Duration", "from_secs"])
+    });
+    click(cx);
+    assert_eq!(
+        *harness.read_with(cx, |h, _| h.log.borrow().clone()),
+        vec![PanelAction::Pressed(3)]
+    );
+    let errors: Vec<String> = engine
+        .borrow_mut()
+        .take_callback_errors()
+        .iter()
+        .map(|d| d.message.clone())
+        .collect();
+    assert_eq!(errors, vec!["unknown function `Duration::from_secs`"]);
+    harness.read_with(cx, |h, _| assert!(h.errors.is_empty(), "{:?}", h.errors));
+}

@@ -259,6 +259,16 @@ pub trait UiBackend: Clone + 'static {
         Vec::new()
     }
 
+    /// The name of an element's type as the backend's own "unknown method" messages give it
+    /// (`Div` in "unknown method `.foo()` on Div"). A builder method the outside filter
+    /// refuses (see [`crate::HotEngine::set_outside_filter`]) fails with
+    /// "unknown method `.name()` on" followed by this name, the message of a method the element
+    /// does not have; `None` (the default) leaves the type out of it.
+    fn node_type_name(&self, node: &Self::Node) -> Option<String> {
+        let _ = node;
+        None
+    }
+
     /// Runs an interpreted task (`cx.spawn(async move |cx| ..).detach()`) to its end on the
     /// toolkit's executor: start it with [`crate::HotTask::resume`], poll each host future it
     /// waits on, and resume it with the future's output, in the window the task needs (see
@@ -544,6 +554,9 @@ impl<T> Default for HostPaths<T> {
     }
 }
 
+/// Which registered paths a lookup may answer with (the outside filter): `None`, all of them.
+pub(crate) type Visible<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
 impl<T: Clone> HostPaths<T> {
     fn insert(&mut self, path: &str, value: T, exact_only: bool) {
         if !self.items.contains_key(path) {
@@ -556,9 +569,16 @@ impl<T: Clone> HostPaths<T> {
         self.items.insert(path.to_string(), (value, exact_only));
     }
 
+    /// The item at `path`, when `vis` lets it answer.
+    fn at(&self, path: &str, vis: Visible<'_>) -> Option<&(T, bool)> {
+        self.items
+            .get(path)
+            .filter(|_| vis.is_none_or(|allow| allow(path)))
+    }
+
     /// An item that may answer a path other than its own.
-    fn loose(&self, path: &str) -> Option<&T> {
-        match self.items.get(path) {
+    fn loose(&self, path: &str, vis: Visible<'_>) -> Option<&T> {
+        match self.at(path, vis) {
             Some((v, false)) => Some(v),
             _ => None,
         }
@@ -566,40 +586,41 @@ impl<T: Clone> HostPaths<T> {
 
     /// The item registered at exactly `path`, or (for three or more segments) one registered at
     /// its last two.
-    fn exact(&self, path: &[String]) -> Option<T> {
+    fn exact(&self, path: &[String], vis: Visible<'_>) -> Option<T> {
         if let [single] = path {
-            return self.items.get(single).map(|(v, _)| v.clone());
+            return self.at(single, vis).map(|(v, _)| v.clone());
         }
-        if let Some((v, _)) = self.items.get(&path.join("::")) {
+        if let Some((v, _)) = self.at(&path.join("::"), vis) {
             return Some(v.clone());
         }
         if path.len() > 2 {
             let tail2 = format!("{}::{}", path[path.len() - 2], path[path.len() - 1]);
-            return self.loose(&tail2).cloned();
+            return self.loose(&tail2, vis).cloned();
         }
         None
     }
 
     /// The item `path` reaches (see [`HostTable::register_fn`]). A one-segment `path` also
-    /// finds the first item registered with that last segment when `alias`.
-    fn lookup(&self, path: &[String], alias: bool) -> HostLookup<T> {
+    /// finds the first item registered with that last segment when `alias`. Items `vis`
+    /// refuses are not there.
+    fn lookup(&self, path: &[String], alias: bool, vis: Visible<'_>) -> HostLookup<T> {
         let Some(last) = path.last() else {
             return HostLookup::Missing(Vec::new());
         };
         let same_last = self.by_last.get(last).map(Vec::as_slice).unwrap_or(&[]);
         if let [single] = path {
-            if let Some((v, _)) = self.items.get(single) {
+            if let Some((v, _)) = self.at(single, vis) {
                 return HostLookup::Found(v.clone());
             }
             if alias {
-                if let Some(v) = same_last.iter().find_map(|p| self.loose(p)) {
+                if let Some(v) = same_last.iter().find_map(|p| self.loose(p, vis)) {
                     return HostLookup::Found(v.clone());
                 }
             }
             return HostLookup::Missing(Vec::new());
         }
         let joined = path.join("::");
-        if let Some((v, _)) = self.items.get(&joined) {
+        if let Some((v, _)) = self.at(&joined, vis) {
             return HostLookup::Found(v.clone());
         }
         // A longer registered path that ends with the written one (`Button::new` finds
@@ -608,7 +629,7 @@ impl<T: Clone> HostPaths<T> {
         let mut longer: Vec<(&String, &T)> = same_last
             .iter()
             .filter(|p| p.ends_with(&tail))
-            .filter_map(|p| Some((p, self.loose(p)?)))
+            .filter_map(|p| Some((p, self.loose(p, vis)?)))
             .collect();
         match longer.as_slice() {
             [(_, v)] => return HostLookup::Found((*v).clone()),
@@ -621,21 +642,21 @@ impl<T: Clone> HostPaths<T> {
         // A shorter registered path the written one ends with, longest first
         // (`app::theme::accent` finds `theme::accent`, `gpui::rgb` finds `rgb`).
         for k in (1..path.len()).rev() {
-            if let Some(v) = self.loose(&path[path.len() - k..].join("::")) {
+            if let Some(v) = self.loose(&path[path.len() - k..].join("::"), vis) {
                 return HostLookup::Found(v.clone());
             }
         }
         let mut near: Vec<String> = same_last
             .iter()
-            .filter(|p| self.loose(p).is_some())
+            .filter(|p| self.loose(p, vis).is_some())
             .cloned()
             .collect();
         near.sort();
         HostLookup::Missing(near)
     }
 
-    fn found(&self, path: &[String]) -> Option<T> {
-        match self.lookup(path, true) {
+    fn found(&self, path: &[String], vis: Visible<'_>) -> Option<T> {
+        match self.lookup(path, true, vis) {
             HostLookup::Found(v) => Some(v),
             _ => None,
         }
@@ -740,19 +761,29 @@ impl<B: UiBackend> HostTable<B> {
 
     /// The registered constant `path` reaches (see [`HostTable::register_const`]).
     pub fn const_value(&self, path: &[String]) -> Option<HotVal> {
-        self.consts.found(path)
+        self.consts.found(path, None)
+    }
+
+    /// [`HostTable::const_value`] among the constants `vis` lets answer.
+    pub(crate) fn const_value_in(&self, path: &[String], vis: Visible<'_>) -> Option<HotVal> {
+        self.consts.found(path, vis)
     }
 
     /// The constant registered at exactly `path` (or, for three or more segments, at its last
-    /// two), without any other alias.
-    pub(crate) fn exact_const(&self, path: &[String]) -> Option<HotVal> {
-        self.consts.exact(path)
+    /// two), without any other alias, among those `vis` lets answer.
+    pub(crate) fn exact_const(&self, path: &[String], vis: Visible<'_>) -> Option<HotVal> {
+        self.consts.exact(path, vis)
     }
 
     /// What the table has for the const path `path`; a one-segment path uses its alias only
-    /// when `alias`.
-    pub(crate) fn lookup_const(&self, path: &[String], alias: bool) -> HostLookup<HotVal> {
-        self.consts.lookup(path, alias)
+    /// when `alias`. Constants `vis` refuses are not there.
+    pub(crate) fn lookup_const(
+        &self,
+        path: &[String],
+        alias: bool,
+        vis: Visible<'_>,
+    ) -> HostLookup<HotVal> {
+        self.consts.lookup(path, alias, vis)
     }
 
     /// Registers the methods of values whose type (enum or opaque Rust type) is named
@@ -786,19 +817,34 @@ impl<B: UiBackend> HostTable<B> {
     /// The function registered at the exact `path` (or, for three or more segments, at its
     /// last two: `app::theme::accent` finds `theme::accent`).
     pub fn exact_function(&self, path: &[String]) -> Option<HostFn<B>> {
-        self.fns.exact(path)
+        self.fns.exact(path, None)
+    }
+
+    /// [`HostTable::exact_function`] among the functions `vis` lets answer.
+    pub(crate) fn exact_function_in(&self, path: &[String], vis: Visible<'_>) -> Option<HostFn<B>> {
+        self.fns.exact(path, vis)
     }
 
     /// The function `path` reaches (see [`HostTable::register_fn`]); `None` when none does, or
     /// when several do.
     pub fn function(&self, path: &[String]) -> Option<HostFn<B>> {
-        self.fns.found(path)
+        self.fns.found(path, None)
+    }
+
+    /// [`HostTable::function`] among the functions `vis` lets answer.
+    pub(crate) fn function_in(&self, path: &[String], vis: Visible<'_>) -> Option<HostFn<B>> {
+        self.fns.found(path, vis)
     }
 
     /// What the table has for the call path `path`; a one-segment path uses its alias only
-    /// when `alias`.
-    pub(crate) fn lookup_fn(&self, path: &[String], alias: bool) -> HostLookup<HostFn<B>> {
-        self.fns.lookup(path, alias)
+    /// when `alias`. Functions `vis` refuses are not there.
+    pub(crate) fn lookup_fn(
+        &self,
+        path: &[String],
+        alias: bool,
+        vis: Visible<'_>,
+    ) -> HostLookup<HostFn<B>> {
+        self.fns.lookup(path, alias, vis)
     }
 
     /// Looks up the registered method dispatcher for `recv`'s type, if any.

@@ -36,7 +36,7 @@ use crate::backend::{Ctx, HostLookup, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::diag::{HotDiagnostic, Span};
-use crate::engine::{ContextKind, OutputStream};
+use crate::engine::{ContextKind, OutputStream, OutsideItem};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
 use crate::limits::{EvalLimits, FuelKind, HotEvalError};
@@ -81,6 +81,9 @@ pub(crate) struct EngineShared {
     pub output: RefCell<Option<crate::engine::OutputSink>>,
     /// Which methods of `window` and `cx` guest code may call (all when unset).
     pub context_filter: RefCell<Option<crate::engine::ContextFilter>>,
+    /// Which items outside the engine guest code may reach (all when unset); each module of
+    /// the engine holds it too.
+    pub outside: Rc<Outside>,
     /// Tasks of this engine made and not yet ended (see [`coro::HotTask`]).
     pub live_tasks: Rc<std::cell::Cell<u32>>,
 }
@@ -100,6 +103,7 @@ impl EngineShared {
             sandboxed: std::cell::Cell::new(false),
             output: RefCell::new(None),
             context_filter: RefCell::new(None),
+            outside: Rc::default(),
             live_tasks: Rc::default(),
         }
     }
@@ -108,6 +112,77 @@ impl EngineShared {
     fn is_registry(&self) -> bool {
         self.registry
     }
+}
+
+/// An engine's outside filter (see [`crate::HotEngine::set_outside_filter`]) and its
+/// generation: 0 while there is none, and a number no other filter has had once one is set,
+/// which call sites compare to know that an answer they remember still holds.
+#[derive(Default)]
+pub(crate) struct Outside {
+    gen: std::cell::Cell<u64>,
+    filter: RefCell<Option<crate::engine::OutsideFilter>>,
+}
+
+impl Outside {
+    /// The generation of the filter: 0 when there is none.
+    #[inline]
+    pub(crate) fn gen(&self) -> u64 {
+        self.gen.get()
+    }
+
+    pub(crate) fn set(&self, filter: crate::engine::OutsideFilter) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        *self.filter.borrow_mut() = Some(filter);
+        self.gen
+            .set(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Whether guest code may reach `item` (always without a filter).
+    pub(crate) fn allows(&self, item: OutsideItem<'_>) -> bool {
+        if self.gen() == 0 {
+            return true;
+        }
+        // The filter is called without the cell borrowed.
+        let filter = self.filter.borrow().clone();
+        filter.is_none_or(|allow| allow(item))
+    }
+
+    /// Whether the host table's function registered at `path` (joined with `::`) is allowed.
+    pub(crate) fn allows_host_fn(&self, path: &str) -> bool {
+        let segs = split_path(path);
+        self.allows(OutsideItem::Function {
+            path: &segs,
+            host_table: true,
+        })
+    }
+
+    /// Whether the host table's constant registered at `path` (joined with `::`) is allowed.
+    pub(crate) fn allows_host_const(&self, path: &str) -> bool {
+        let segs = split_path(path);
+        self.allows(OutsideItem::Value {
+            path: &segs,
+            host_table: true,
+        })
+    }
+
+    /// The host table's lookup filter: `None` without a filter, so the lookup is unchanged.
+    pub(crate) fn host_fns(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        (self.gen() != 0).then_some(|p: &str| self.allows_host_fn(p))
+    }
+
+    /// As [`Outside::host_fns`], for constants.
+    pub(crate) fn host_consts(&self) -> Option<impl Fn(&str) -> bool + '_> {
+        (self.gen() != 0).then_some(|p: &str| self.allows_host_const(p))
+    }
+}
+
+fn split_path(path: &str) -> Vec<String> {
+    path.split("::").map(str::to_string).collect()
+}
+
+/// The host table's lookup filter of [`Outside::host_fns`] or [`Outside::host_consts`].
+fn visible<F: Fn(&str) -> bool>(allow: &Option<F>) -> crate::backend::Visible<'_> {
+    allow.as_ref().map(|f| f as &dyn Fn(&str) -> bool)
 }
 
 /// Writes guest output (`println!`, `dbg!`, ..) of `module` to its engine's sink, else to the
@@ -143,6 +218,8 @@ pub(crate) struct VmModule {
     pub file: Arc<Path>,
     /// The engine the module belongs to (weak: a closure that outlives its engine fails cleanly).
     engine: std::rc::Weak<EngineShared>,
+    /// The engine's outside filter, read where the module's code runs.
+    pub outside: Rc<Outside>,
     pub has_types: bool,
     fns: RefCell<FxHashMap<usize, Result<Rc<Proto>, HotDiagnostic>>>,
     consts: RefCell<FxHashMap<String, Result<Rc<Proto>, HotDiagnostic>>>,
@@ -157,6 +234,7 @@ impl VmModule {
             scope,
             file,
             engine: Rc::downgrade(engine),
+            outside: engine.outside.clone(),
             has_types,
             fns: RefCell::new(FxHashMap::default()),
             consts: RefCell::new(FxHashMap::default()),
@@ -754,6 +832,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             let fi = self.frames.len() - 1;
             let proto = self.frames[fi].proto.clone();
             let module = self.frames[fi].module.clone();
+            // The outside filter cannot change while the engine runs (setting it takes the
+            // engine mutably), so its generation is read once per frame.
+            let outside_gen = module.outside.gen();
             let base = self.frames[fi].base;
             let mut pc = self.frames[fi].pc;
             let code = &proto.code[..];
@@ -879,8 +960,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             self.vm_check_str(n, span)?;
                             self.alloc(n as usize, span)?;
                         }
-                        let v = rt::apply_binop(self.backend, bop, l, r)
-                            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                        let v = rt::apply_binop(self.backend, bop, l, r, |item| {
+                            module.outside.allows(item)
+                        })
+                        .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
                         self.push(v);
                     }
                     Op::Not | Op::Neg => {
@@ -924,7 +1007,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let argc = a as usize;
                         // A closure in a local or a function of this module: the arguments stay
                         // where they are and become the callee's first locals.
-                        if desc.direct && self.host_lacks(desc, false) {
+                        if desc.direct && self.host_lacks(desc, false, &module.outside) {
                             if let Some(slot) = desc.local {
                                 if let Some(RtVal::Closure(c)) =
                                     self.stack[base + slot as usize].other()
@@ -965,7 +1048,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         // A core constructor the host table does not define: the backend reads
                         // the arguments where they stand.
-                        if desc.core_ctor && self.host_lacks(desc, true) {
+                        if desc.core_ctor && self.host_lacks(desc, true, &module.outside) {
+                            let gen = outside_gen;
+                            if gen != 0 && desc.outside_ok.get() != gen {
+                                if !module.outside.allows(OutsideItem::Function {
+                                    path: &desc.path,
+                                    host_table: false,
+                                }) {
+                                    return Err(self.unknown_backend_fn(span, &desc.path));
+                                }
+                                desc.outside_ok.set(gen);
+                            }
                             let at = self.stack.len() - argc;
                             let Vm {
                                 stack,
@@ -992,15 +1085,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     self.push(v);
                                     continue;
                                 }
-                                Ok(None) => {
-                                    let joined = desc.path.join("::");
-                                    let hint = rt::fn_hint(self, &joined);
-                                    return self.err_hint(
-                                        span,
-                                        format!("unknown function `{joined}`"),
-                                        hint,
-                                    );
-                                }
+                                Ok(None) => return Err(self.unknown_backend_fn(span, &desc.path)),
                                 Err(m) => return self.fail(span, m),
                             }
                         }
@@ -1051,6 +1136,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             && desc.node_in_place
                             && matches!(self.stack[recv_ix], Slot::Node(_))
                         {
+                            let gen = outside_gen;
+                            if gen != 0 && desc.outside_ok.get() != gen {
+                                if !module
+                                    .outside
+                                    .allows(OutsideItem::ElementMethod(&desc.name))
+                                {
+                                    let Slot::Node(node) = &self.stack[recv_ix] else {
+                                        unreachable!("checked above")
+                                    };
+                                    return Err(self.refused_element_method(span, &desc.name, node));
+                                }
+                                desc.outside_ok.set(gen);
+                            }
                             let Vm {
                                 stack,
                                 window,
@@ -1165,15 +1263,27 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             continue;
                         }
                         let recv = self.pop();
-                        let v =
-                            self.method(recv, &desc.name, args, desc.turbofish.as_deref(), span)?;
+                        let v = self.method_at(
+                            recv,
+                            &desc.name,
+                            args,
+                            desc.turbofish.as_deref(),
+                            Some(&desc.outside_ok),
+                            span,
+                        )?;
                         self.push(v);
                     }
                     Op::GetField => {
                         // A field of plain data, read where the value stands.
                         if let Some(Slot::Data(h)) = self.stack.last() {
                             let fd = &proto.fields[bx];
-                            if let Some(f) = data_field(self.backend, fd, h, &mut self.field_hits) {
+                            if let Some(f) = data_field(
+                                self.backend,
+                                fd,
+                                h,
+                                &module.outside,
+                                &mut self.field_hits,
+                            ) {
                                 *self.stack.last_mut().expect("checked above") = Slot::Data(f);
                                 continue;
                             }
@@ -1425,12 +1535,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         let run = &proto.style_runs[bx];
                         let ty = AnyTypeId::of::<B>();
-                        if !matches!(&*run.folded.borrow(), Some((t, _)) if *t == ty) {
-                            let folded = self.fold_run(&proto, run);
-                            *run.folded.borrow_mut() = Some((ty, folded));
+                        let gen = outside_gen;
+                        if !matches!(&*run.folded.borrow(), Some((t, g, _)) if *t == ty && *g == gen)
+                        {
+                            let folded = self.fold_run(&proto, run, &module.outside);
+                            *run.folded.borrow_mut() = Some((ty, gen, folded));
                         }
                         let folded = run.folded.borrow();
-                        let Some((_, Some(f))) = &*folded else {
+                        let Some((_, _, Some(f))) = &*folded else {
                             continue;
                         };
                         let Vm {
@@ -1844,7 +1956,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             ConstOut::Failed(why) => (None, Some(why)),
             ConstOut::Unknown(out) => (Some(out), None),
         };
-        if let Some(v) = self.backend.host().exact_const(segs) {
+        let allow = module.outside.host_consts();
+        let vis = visible(&allow);
+        if let Some(v) = self.backend.host().exact_const(segs, vis) {
             return Ok(PathOut::Value(RtVal::Data(v)));
         }
         if let Some(why) = failed {
@@ -1855,7 +1969,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let near = match self
             .backend
             .host()
-            .lookup_const(&outside.path, import.is_none())
+            .lookup_const(&outside.path, import.is_none(), vis)
         {
             HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
             HostLookup::Ambiguous(paths) => {
@@ -1865,7 +1979,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         };
         #[cfg(feature = "dev")]
         if let Some(path) = self.reexported(module, segs, &outside) {
-            match self.backend.host().lookup_const(&path, false) {
+            match self.backend.host().lookup_const(&path, false, vis) {
                 HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
                 HostLookup::Ambiguous(paths) => {
                     return self.fail(span, ambiguous_host("const", &path, &paths))
@@ -1873,7 +1987,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 HostLookup::Missing(_) => {}
             }
         }
-        if import.is_none() {
+        if import.is_none() && Self::backend_value_allowed(&module.outside, segs) {
             if let Some(v) = self.backend.path_value(segs) {
                 return Ok(PathOut::Value(v));
             }
@@ -1945,10 +2059,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let epoch = module.engine().map_or(0, |s| s.link_epoch.get()) + 1;
         let mut outside = None;
         let mut failed = None;
+        let allow = module.outside.host_fns();
+        let vis = visible(&allow);
         if !is_core_ctor && desc.engine_absent.get() != epoch {
             // A function the engine cannot run may be answered by the host under its exact
             // path (a compiled helper registered for the interpreter).
-            let host_exact = |vm: &Self| vm.backend.host().exact_function(segs).is_some();
+            let host_exact = |vm: &Self| vm.backend.host().exact_function_in(segs, vis).is_some();
             match module.scope.resolve_fn_local(segs) {
                 Some(Ok(ir)) => {
                     let p = module.proto(ir).map_err(Flow::Err)?;
@@ -1987,7 +2103,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
         }
-        if let Some(f) = self.backend.host().exact_function(segs) {
+        if let Some(f) = self.backend.host().exact_function_in(segs, vis) {
             let mut ctx = self.ctx_now();
             return f(args, &mut ctx)
                 .map(CallOut::Value)
@@ -2004,7 +2120,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let near = match self
             .backend
             .host()
-            .lookup_fn(&outside.path, import.is_none())
+            .lookup_fn(&outside.path, import.is_none(), vis)
         {
             HostLookup::Found(f) => {
                 let mut ctx = self.ctx_now();
@@ -2021,7 +2137,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         // brings in from outside: the host is asked for that path when the written one misses.
         #[cfg(feature = "dev")]
         if let Some(path) = self.reexported(module, segs, &outside) {
-            match self.backend.host().lookup_fn(&path, false) {
+            match self.backend.host().lookup_fn(&path, false, vis) {
                 HostLookup::Found(f) => {
                     let mut ctx = self.ctx_now();
                     return f(args, &mut ctx)
@@ -2083,15 +2199,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     /// The calls at the start of `run` the backend folds, when there are at least two.
+    /// The fold stops before a method the outside filter refuses: that call then runs alone,
+    /// and fails as a method the element does not have.
     fn fold_run(
         &self,
         proto: &Proto,
         run: &crate::compiler::StyleRun,
+        outside: &Outside,
     ) -> Option<crate::compiler::FoldedRun> {
         let mut ops = Vec::new();
         let mut end = 0;
         for call in &run.calls {
             let name = &proto.methods[call.method as usize].name;
+            if !outside.allows(OutsideItem::ElementMethod(name)) {
+                break;
+            }
             let Some(id) = self.backend.style_op(name, &call.args) else {
                 break;
             };
@@ -2113,30 +2235,74 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     /// mean" hint.
     fn node_method_error(&self, span: Span, method: &str, msg: String) -> Flow {
         let hint = if msg.starts_with("unknown method") {
-            self.method_hint(method)
+            self.method_hint_on(method, rt::HintOn::Element)
         } else {
             None
         };
         Flow::Err(self.mk_diag(span, msg, hint))
     }
 
+    /// The diagnostic for a builder method the outside filter refuses: the one for a method the
+    /// element does not have (see [`UiBackend::node_type_name`]).
+    fn refused_element_method(&self, span: Span, method: &str, node: &B::Node) -> Flow {
+        let msg = match self.backend.node_type_name(node) {
+            Some(ty) => format!("unknown method `.{method}()` on {ty}"),
+            None => format!("unknown method `.{method}()`"),
+        };
+        self.node_method_error(span, method, msg)
+    }
+
+    /// The diagnostic for a call of a backend function that is not there (or that the outside
+    /// filter refuses).
+    fn unknown_backend_fn(&self, span: Span, path: &[String]) -> Flow {
+        let joined = path.join("::");
+        let hint = rt::fn_hint(self, &joined);
+        Flow::Err(self.mk_diag(span, format!("unknown function `{joined}`"), hint))
+    }
+
+    /// Whether the outside filter of the running engine lets guest code reach `item`.
+    fn outside_allows(&self, item: OutsideItem<'_>) -> bool {
+        self.frames
+            .last()
+            .is_none_or(|f| f.module.outside.allows(item))
+    }
+
+    /// Whether the backend may be asked for the value at `segs`.
+    fn backend_value_allowed(outside: &Outside, segs: &[String]) -> bool {
+        outside.allows(OutsideItem::Value {
+            path: segs,
+            host_table: false,
+        })
+    }
+
     /// Whether the host table has no function for the call's path (by
     /// [`crate::HostTable::function`] when `any_match`, else by exact path), remembered at the
     /// call site until the table changes.
+    ///
+    /// For a core constructor (`any_match`), which the backend answers when the host does not,
+    /// functions the outside filter refuses are not there. Otherwise the answer only decides
+    /// whether the call may skip [`Vm::resolve_call`], where the engine's names come first and
+    /// the filter is asked only when the host would answer, so it is not asked here.
     #[inline]
-    fn host_lacks(&self, desc: &crate::compiler::CallDesc, any_match: bool) -> bool {
+    fn host_lacks(
+        &self,
+        desc: &crate::compiler::CallDesc,
+        any_match: bool,
+        outside: &Outside,
+    ) -> bool {
         let host = self.backend.host();
-        let stamp = host.stamp();
-        if desc.host_absent.get() == stamp {
+        let key = (host.stamp(), if any_match { outside.gen() } else { 0 });
+        if desc.host_absent.get() == key {
             return true;
         }
         let found = if any_match {
-            host.function(&desc.path).is_some()
+            let allow = outside.host_fns();
+            host.function_in(&desc.path, visible(&allow)).is_some()
         } else {
             host.exact_function(&desc.path).is_some()
         };
         if !found {
-            desc.host_absent.set(stamp);
+            desc.host_absent.set(key);
         }
         !found
     }
@@ -2272,7 +2438,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     None => self.fail(span, format!("unknown field `.{member}` on `{}`", s.name)),
                 }
             }
-            RtVal::Data(HotVal::Opaque(o)) => match self.backend.opaque_field(&o, member) {
+            RtVal::Data(HotVal::Opaque(o)) => match self
+                .outside_allows(OutsideItem::Field {
+                    type_name: o.short_type_name(),
+                    field: member,
+                })
+                .then(|| self.backend.opaque_field(&o, member))
+                .flatten()
+            {
                 Some(f) => Ok(RtVal::Data(f)),
                 None => self.fail(
                     span,
@@ -2532,7 +2705,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             ConstOut::Found(PathOut::Frame(m, p)) => {
                 Ok(Some(self.run_fn_nested(m, p, Span::default())?))
             }
-            _ => Ok(self.backend.host().const_value(segs).map(RtVal::Data)),
+            _ => {
+                let allow = module.outside.host_consts();
+                Ok(self
+                    .backend
+                    .host()
+                    .const_value_in(segs, visible(&allow))
+                    .map(RtVal::Data))
+            }
         }
     }
 
@@ -2617,8 +2797,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         &mut self,
         recv: RtVal<B>,
         method: &str,
+        args: Vec<RtVal<B>>,
+        turbofish: Option<&str>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        self.method_at(recv, method, args, turbofish, None, span)
+    }
+
+    /// [`Vm::method`] at a call site that remembers, in `outside_ok`, the generation of the
+    /// outside filter that allowed the name as an element method.
+    fn method_at(
+        &mut self,
+        recv: RtVal<B>,
+        method: &str,
         mut args: Vec<RtVal<B>>,
         turbofish: Option<&str>,
+        outside_ok: Option<&Cell<u64>>,
         span: Span,
     ) -> EResult<RtVal<B>> {
         if let RtVal::Cx | RtVal::Window = &recv {
@@ -2706,6 +2900,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         match recv {
             RtVal::Node(node) => {
+                let gen = self.frames.last().map_or(0, |f| f.module.outside.gen());
+                if gen != 0 && outside_ok.is_none_or(|ok| ok.get() != gen) {
+                    if !self.outside_allows(OutsideItem::ElementMethod(method)) {
+                        return Err(self.refused_element_method(span, method, &node));
+                    }
+                    if let Some(ok) = outside_ok {
+                        ok.set(gen);
+                    }
+                }
                 self.node_calls += 1;
                 let backend = self.backend;
                 let mut ctx = self.ctx_now();
@@ -2717,7 +2920,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             RtVal::Element(_) => Err(Flow::Err(self.mk_diag(
                 span,
                 format!("unknown method `.{method}()` on finished Element"),
-                self.method_hint(method),
+                self.method_hint_on(method, rt::HintOn::Element),
             ))),
             RtVal::Slots => rt::eval_slots_method(self, method, args, span),
             RtVal::Callback(cb) => match method {
@@ -3230,8 +3433,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 if let Some(cv) = self.const_pattern_value(module, segs)? {
                     return Ok(val.as_hot().is_some_and(|b| &cv == b));
                 }
-                if let Some(cv) = self.backend.host().const_value(segs) {
+                let allow = module.outside.host_consts();
+                if let Some(cv) = self.backend.host().const_value_in(segs, visible(&allow)) {
                     return Ok(val.as_hot().is_some_and(|b| &cv == b));
+                }
+                if !Self::backend_value_allowed(&module.outside, segs) {
+                    return Ok(false);
                 }
                 if let Some(pv) = self.backend.path_value(segs) {
                     return Ok(matches!((pv.as_hot(), val.as_hot()), (Some(a), Some(b)) if a == b));
@@ -3515,6 +3722,16 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
             f.module.record_error(&diag);
         }
     }
+
+    fn outside_allows(&self, item: OutsideItem<'_>) -> bool {
+        Vm::outside_allows(self, item)
+    }
+
+    fn outside_filtered(&self) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|f| f.module.outside.gen() != 0)
+    }
 }
 
 fn lit_value(l: &LitIr) -> HotVal {
@@ -3773,6 +3990,7 @@ fn data_field<B: UiBackend>(
     backend: &B,
     fd: &crate::compiler::FieldDesc,
     h: &HotVal,
+    outside: &Outside,
     hits: &mut u64,
 ) -> Option<HotVal> {
     match h {
@@ -3789,7 +4007,8 @@ fn data_field<B: UiBackend>(
             *hits += 1;
             Some(f)
         }
-        HotVal::Opaque(o) => backend.opaque_field(o, &fd.name),
+        // Under an outside filter, [`Vm::get_field`] asks it first.
+        HotVal::Opaque(o) if outside.gen() == 0 => backend.opaque_field(o, &fd.name),
         _ => None,
     }
 }

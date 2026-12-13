@@ -6,10 +6,34 @@
 
 use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::diag::{closest_match, BinOp, HotDiagnostic, Span};
+use crate::engine::OutsideItem;
 use crate::fmtspec::FmtArg;
 use crate::slots::HotSlots;
 use crate::value::{EnumFields, HotVal, LocalStateHandle};
 use std::rc::Rc;
+
+/// What an unknown method was called on, for its "did you mean" hint.
+#[derive(Clone, Copy)]
+pub(crate) enum HintOn<'a> {
+    /// An element under construction (or a finished one).
+    Element,
+    /// A value of this type (see [`value_type_name`]).
+    Value(&'a str),
+    /// Something else (`window`, `cx`, an `Option`, a list): under an outside filter, only the
+    /// engine's own method names are offered.
+    Other,
+}
+
+/// The type name the outside filter is told for a value: an enum's or struct's name, an opaque
+/// value's short type name, else the kind of value (`string`, `integer`).
+pub(crate) fn value_type_name(v: &HotVal) -> &str {
+    match v {
+        HotVal::Enum { ty, .. } => ty,
+        HotVal::Struct(s) => &s.name,
+        HotVal::Opaque(o) if !v.is_int() => o.short_type_name(),
+        _ => v.type_name(),
+    }
+}
 
 /// Built-in method names included in Levenshtein typo suggestions alongside backend methods.
 pub(crate) const BUILTIN_METHODS: &[&str] = &[
@@ -155,6 +179,13 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// Records a diagnostic without failing the run.
     fn report(&self, diag: HotDiagnostic);
 
+    /// Whether the running engine lets guest code reach `item` (see
+    /// [`crate::HotEngine::set_outside_filter`]).
+    fn outside_allows(&self, item: OutsideItem<'_>) -> bool;
+
+    /// Whether the running engine has an outside filter.
+    fn outside_filtered(&self) -> bool;
+
     /// Runs a closure value with `args`.
     fn call_rt_closure(
         &mut self,
@@ -183,13 +214,40 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
 
     /// A "did you mean" hint for an unknown method.
     fn method_hint(&self, typo: &str) -> Option<String> {
+        self.method_hint_on(typo, HintOn::Other)
+    }
+
+    /// A "did you mean" hint for an unknown method of `on`: under an outside filter, the
+    /// backend's and the host's method names are offered only when it allows them there.
+    fn method_hint_on(&self, typo: &str, on: HintOn<'_>) -> Option<String> {
         let backend = self.backend();
         let backend_methods = backend.known_methods();
         let host_methods = backend.host().method_names();
+        let filtered = self.outside_filtered();
+        // A backend name is an element method or a value method of the backend; a host name
+        // is a method of a host type.
+        let allowed = |m: &str, host_table: bool| {
+            !filtered
+                || match on {
+                    HintOn::Element => self.outside_allows(OutsideItem::ElementMethod(m)),
+                    HintOn::Value(type_name) if host_table => {
+                        self.outside_allows(OutsideItem::HostMethod {
+                            type_name,
+                            method: m,
+                        })
+                    }
+                    HintOn::Value(type_name) => self.outside_allows(OutsideItem::ValueMethod {
+                        type_name,
+                        method: m,
+                    }),
+                    HintOn::Other => false,
+                }
+        };
         let candidates = backend_methods
             .iter()
             .copied()
-            .chain(host_methods.iter().copied())
+            .filter(|m| allowed(m, false))
+            .chain(host_methods.iter().copied().filter(|m| allowed(m, true)))
             .chain(BUILTIN_METHODS.iter().copied());
         closest_match(typo, candidates).map(|s| format!("Did you mean '.{s}()'?"))
     }
@@ -325,9 +383,18 @@ pub(crate) fn ctor_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             fields: EnumFields::Tuple(hot_args),
         }));
     }
+    let allowed = rt.outside_allows(OutsideItem::Function {
+        path: segs,
+        host_table: false,
+    });
     let backend = rt.backend();
     let mut ctx = rt.ctx();
-    match backend.call_fn(segs, args, &mut ctx) {
+    let out = if allowed {
+        backend.call_fn(segs, args, &mut ctx)
+    } else {
+        Ok(None)
+    };
+    match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => {
             let joined = segs.join("::");
@@ -344,10 +411,27 @@ pub(crate) fn fn_hint<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
 ) -> Option<String> {
     let backend_fns = rt.backend().known_fns();
     let host_fns = rt.backend().host().function_names();
+    // Under an outside filter, only the functions it allows are offered.
+    let filtered = rt.outside_filtered();
+    let allowed = |path: &str, host_table: bool| {
+        !filtered || {
+            let segs: Vec<String> = path.split("::").map(str::to_string).collect();
+            rt.outside_allows(OutsideItem::Function {
+                path: &segs,
+                host_table,
+            })
+        }
+    };
     let candidates = backend_fns
         .iter()
         .copied()
-        .chain(host_fns.iter().map(String::as_str));
+        .filter(|p| allowed(p, false))
+        .chain(
+            host_fns
+                .iter()
+                .map(String::as_str)
+                .filter(|p| allowed(p, true)),
+        );
     closest_match(typo, candidates).map(|s| format!("Did you mean `{s}(...)`?"))
 }
 
@@ -1623,34 +1707,40 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
 
     // Consumer-registered methods on opaque values, enums, and structs (e.g. AppIcon::icon).
+    // A method the outside filter refuses is one the type does not have.
+    let type_name = value_type_name(&val);
     let backend = rt.backend();
     if let Some(host_meth) = backend.host().method_for(&val) {
-        let mut ctx = rt.ctx();
-        if let Some(res) = host_meth(&val, method, args, &mut ctx)
-            .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-        {
-            return Ok(res);
+        if rt.outside_allows(OutsideItem::HostMethod { type_name, method }) {
+            let mut ctx = rt.ctx();
+            if let Some(res) = host_meth(&val, method, args, &mut ctx)
+                .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
+            {
+                return Ok(res);
+            }
         }
         return rt.err_hint(
             span,
             format!("unknown method `.{method}()` on {}", val.type_name()),
-            rt.method_hint(method),
+            rt.method_hint_on(method, HintOn::Value(value_type_name(&val))),
         );
     }
 
     // Backend value methods (e.g. Hsla::opacity, Pixels math, SharedString helpers).
-    let backend = rt.backend();
-    let mut ctx = rt.ctx();
-    if let Some(res) = backend
-        .value_method(&val, method, args, &mut ctx)
-        .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-    {
-        return Ok(res);
+    if rt.outside_allows(OutsideItem::ValueMethod { type_name, method }) {
+        let backend = rt.backend();
+        let mut ctx = rt.ctx();
+        if let Some(res) = backend
+            .value_method(&val, method, args, &mut ctx)
+            .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
+        {
+            return Ok(res);
+        }
     }
     rt.err_hint(
         span,
         format!("unknown method `.{method}()` on {}", val.type_name()),
-        rt.method_hint(method),
+        rt.method_hint_on(method, HintOn::Value(value_type_name(&val))),
     )
 }
 
@@ -2061,11 +2151,14 @@ pub(crate) fn cast_hot(h: &HotVal, ty: &str) -> Result<Option<HotVal>, String> {
     }))
 }
 
+/// `allow` says whether the backend may be asked (see [`OutsideItem::BinOp`]); it is asked only
+/// when an operand is an opaque host value.
 pub(crate) fn apply_binop<B: UiBackend>(
     backend: &B,
     op: BinOp,
     lhs: RtVal<B>,
     rhs: RtVal<B>,
+    allow: impl FnOnce(OutsideItem<'_>) -> bool,
 ) -> Result<RtVal<B>, String> {
     let (Some(l), Some(r)) = (lhs.as_hot(), rhs.as_hot()) else {
         return Err(format!(
@@ -2079,7 +2172,13 @@ pub(crate) fn apply_binop<B: UiBackend>(
             return int_op(op, a, b).map(RtVal::Data).map_err(String::from);
         }
     }
-    if matches!(l, HotVal::Opaque(_)) || matches!(r, HotVal::Opaque(_)) {
+    if (matches!(l, HotVal::Opaque(_)) || matches!(r, HotVal::Opaque(_)))
+        && allow(OutsideItem::BinOp {
+            op,
+            lhs: value_type_name(l),
+            rhs: value_type_name(r),
+        })
+    {
         if let Some(val) = backend.binop(op, l, r)? {
             return Ok(RtVal::Data(val));
         }

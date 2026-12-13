@@ -97,6 +97,112 @@ pub enum ContextKind {
 /// Which context methods guest code may call: see [`HotEngine::set_context_filter`].
 pub(crate) type ContextFilter = Rc<dyn Fn(ContextKind, &str) -> bool>;
 
+/// Something guest code reaches outside the engine: an item the backend or its host table
+/// answers, which [`HotEngine::set_outside_filter`] allows or refuses.
+///
+/// A `path` is in segments (`["theme", "accent"]`). For an item of the host table
+/// (`host_table: true`) it is the path the item was registered at, whatever spelling the guest
+/// wrote (`accent()`, `theme::accent()` and `app::theme::accent()` all ask for
+/// `theme::accent`). For the backend's own items it is the path the backend is asked for: the
+/// path as written, after `use` is followed (`div`, `gpui::div`, `Duration::from_secs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutsideItem<'a> {
+    /// A function: `theme::accent()`, `Button::new(..)` (host table: [`HostTable::register_fn`],
+    /// [`HostTable::register_fn_exact`], [`HostTable::register_async_fn`], the constructor
+    /// [`HostTable::register_widget`] adds), `div()`, `px(4.)`, `Duration::from_secs(1)`
+    /// (backend: [`UiBackend::call_fn`], [`UiBackend::fn_call`]).
+    ///
+    /// [`HostTable::register_fn`]: crate::HostTable::register_fn
+    /// [`HostTable::register_fn_exact`]: crate::HostTable::register_fn_exact
+    /// [`HostTable::register_async_fn`]: crate::HostTable::register_async_fn
+    /// [`HostTable::register_widget`]: crate::HostTable::register_widget
+    /// [`UiBackend::call_fn`]: crate::UiBackend::call_fn
+    /// [`UiBackend::fn_call`]: crate::UiBackend::fn_call
+    Function {
+        /// The function's path (see [`OutsideItem`]).
+        path: &'a [String],
+        /// The host table answers it, not the backend's own functions.
+        host_table: bool,
+    },
+    /// A path read as a value: `brand::NAME` (host table: [`HostTable::register_const`],
+    /// [`HostTable::register_const_exact`]), `Role::Button`, `FontWeight::BOLD` (backend:
+    /// [`UiBackend::path_value`]), in an expression or a pattern.
+    ///
+    /// [`HostTable::register_const`]: crate::HostTable::register_const
+    /// [`HostTable::register_const_exact`]: crate::HostTable::register_const_exact
+    /// [`UiBackend::path_value`]: crate::UiBackend::path_value
+    Value {
+        /// The value's path (see [`OutsideItem`]).
+        path: &'a [String],
+        /// The host table answers it, not the backend.
+        host_table: bool,
+    },
+    /// A builder method of an element under construction (`.p_2()`, `.hover(..)`,
+    /// `.on_click(..)`, `.child(..)`, `.test_support()`), however the backend runs it:
+    /// [`UiBackend::node_call`], [`UiBackend::node_method_in_place`],
+    /// [`UiBackend::node_method`], or folded into a style batch ([`UiBackend::style_op`],
+    /// [`UiBackend::apply_style_batch`]). The engine's own combinators (`.when(..)`,
+    /// `.when_some(..)`, `.when_none(..)`, `.map(..)`) are not asked.
+    ///
+    /// [`UiBackend::node_call`]: crate::UiBackend::node_call
+    /// [`UiBackend::node_method_in_place`]: crate::UiBackend::node_method_in_place
+    /// [`UiBackend::node_method`]: crate::UiBackend::node_method
+    /// [`UiBackend::style_op`]: crate::UiBackend::style_op
+    /// [`UiBackend::apply_style_batch`]: crate::UiBackend::apply_style_batch
+    ElementMethod(&'a str),
+    /// A method the host table registered for values of a type
+    /// ([`HostTable::register_methods`], and a widget's methods through
+    /// [`HostTable::register_widget`]).
+    ///
+    /// [`HostTable::register_methods`]: crate::HostTable::register_methods
+    /// [`HostTable::register_widget`]: crate::HostTable::register_widget
+    HostMethod {
+        /// The receiver's type: an enum's or struct's name, an opaque value's short type name.
+        type_name: &'a str,
+        /// The method.
+        method: &'a str,
+    },
+    /// A method the backend answers on a value ([`UiBackend::value_method`]: `color.opacity(..)`,
+    /// `executor.timer(..)`).
+    ///
+    /// [`UiBackend::value_method`]: crate::UiBackend::value_method
+    ValueMethod {
+        /// The receiver's type, as for [`OutsideItem::HostMethod`], or the kind of a plain
+        /// value (`string`, `integer`, `list`).
+        type_name: &'a str,
+        /// The method.
+        method: &'a str,
+    },
+    /// A field of an opaque host value ([`UiBackend::opaque_field`], and through its default
+    /// the fields of [`HostTable::register_fields`]).
+    ///
+    /// [`UiBackend::opaque_field`]: crate::UiBackend::opaque_field
+    /// [`HostTable::register_fields`]: crate::HostTable::register_fields
+    Field {
+        /// The value's short type name.
+        type_name: &'a str,
+        /// The field.
+        field: &'a str,
+    },
+    /// A binary operator with an opaque host value as an operand ([`UiBackend::binop`]:
+    /// `px(4.) + px(2.)`). Refused, the engine's own operators apply, as when the backend
+    /// has none.
+    ///
+    /// [`UiBackend::binop`]: crate::UiBackend::binop
+    BinOp {
+        /// The operator.
+        op: crate::diag::BinOp,
+        /// The left operand's type, as for [`OutsideItem::ValueMethod`].
+        lhs: &'a str,
+        /// The right operand's type.
+        rhs: &'a str,
+    },
+}
+
+/// Which outside items guest code may reach: see [`HotEngine::set_outside_filter`].
+pub(crate) type OutsideFilter = Rc<dyn Fn(OutsideItem<'_>) -> bool>;
+
 /// An embedded compiler and VM with its modules. See the [module docs](self).
 pub struct HotEngine {
     config: CompileConfig,
@@ -153,6 +259,28 @@ impl HotEngine {
     /// the backend answers alike. Without a filter, every method is allowed, as before.
     pub fn set_context_filter(&mut self, allow: impl Fn(ContextKind, &str) -> bool + 'static) {
         *self.shared.context_filter.borrow_mut() = Some(Rc::new(allow));
+    }
+
+    /// Decides which items outside the engine guest code may reach: the functions, constants,
+    /// methods, fields and operators the backend and its host table answer (see
+    /// [`OutsideItem`]). A refused item is absent: guest code gets the diagnostic it would get
+    /// if the item did not exist (`unknown function`, `unknown method`, at the call, with "did
+    /// you mean" hints that offer only allowed items), and the backend is never asked for it.
+    ///
+    /// The engine resolves names first: a function, constant, type or method a module of the
+    /// engine declares is never asked about, whatever its name. The methods of `window` and
+    /// `cx` are [`HotEngine::set_context_filter`]'s; the engine's own builtins (`Some`,
+    /// `format!`, `.len()`, `.when(..)`) are not outside items.
+    ///
+    /// The filter applies to every run of the engine's code from the next call on: views,
+    /// closures handed to the backend (event handlers, style closures) when they run later,
+    /// and spawned tasks. Call sites remember an answer until the filter is set again, so the
+    /// filter must give the same answer for the same item, be cheap, and must not call back
+    /// into the engine. Without a filter every item is reached, as before.
+    ///
+    /// It is a feature of [`HotEngine`]: the `#[hot_ui]` registry's dev loop has no filter.
+    pub fn set_outside_filter(&mut self, allow: impl Fn(OutsideItem<'_>) -> bool + 'static) {
+        self.shared.outside.set(Rc::new(allow));
     }
 
     /// The limits runs use.
