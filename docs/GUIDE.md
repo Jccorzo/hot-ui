@@ -38,6 +38,34 @@ Place each slot anywhere in the view with `slots.take("url_input")` or `.when_so
 
 Anything a view calls besides GPUI builders (theme tokens, icon enums, shared helper functions, custom widgets) has to be registered with the interpreter in `register_host_setup`. Use `#[derive(HotWidget)]` plus `register_widget::<W>(table)` for widgets, and the `HostTable` registration methods for constants and functions. An unregistered call fails as a diagnostic, never as a panic.
 
+## Kit widgets in interpreted views
+
+With `bind_gpui_kit!`, an interpreted view builds `gpui-kit` widgets with the kit's own constructors and builder methods. The README lists the bound widgets. Each widget also takes the methods of the traits it implements, so `.small()`, `.disabled(..)`, `.selected(..)`, `.outline()`, `.child(..)` and the `Styled` methods work wherever the compiled code accepts them.
+
+Callbacks receive the same payload types as compiled code, and both closure forms work:
+
+```rust
+Switch::new("armed")
+    .checked(props.armed)
+    .on_click(move |checked, window, cx| on_action.emit(Action::Armed(*checked), window, cx))
+
+TabBar::new("tabs")
+    .selected_index(props.tab)
+    .children(tabs)
+    .on_click(move |&ix, window, cx| on_tab.emit(Action::Tab(ix), window, cx))
+```
+
+`RadioGroup` and `TabBar` pass `&usize`, `ButtonGroup` passes `&Vec<usize>` and `ToggleGroup` passes `&Vec<bool>`. `Switch`, `Radio`, `Checkbox` and `Toggle` pass `&bool`.
+
+Ids work as they do in compiled code: `"name"`, a runtime `String`, a `usize`, or `("name", ix)`. A negative number is an error, not an id.
+
+Some things work differently when interpreted:
+
+- `.context_menu(..)` needs an id on the element first (`div().id("rows").context_menu(..)`). Without one, the kit would key the menu by source location, which an interpreted view does not have, so the call is a diagnostic.
+- Inside a context menu, `PopupMenu` takes `label`, `separator`, `link`, `item(PopupMenuItem::..)`, `min_w`, `max_w`, `max_h`, `scrollable` and `external_link_icon`. Menu items that dispatch GPUI actions or open submenus are not available; use `PopupMenuItem::new(..).on_click(..)`.
+- `window.open_dialog`, `window.open_alert_dialog` and `window.push_notification` need the window to be opened through `gpui_kit::open_window`, which wraps it in the kit's `Root`. Without the `Root` the call is a diagnostic rather than a panic. Inside `Popover::content`, the state argument is `()`.
+- A widget used as a value that is not an element (a `PopupMenu`, a `Notification`) renders as a bordered box that names the problem.
+
 ## When a save does not parse
 
 If you save half-typed code (`div().gap_2(`) or a misspelled method (`.gap_22()`):

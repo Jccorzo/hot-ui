@@ -25,7 +25,7 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 
 ## Showcase and benchmarks
 
-[`examples/meridian`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian) is a full GPUI app (an orbital telemetry studio built on `gpui-kit`) with 14 `#[hot_ui]` views. Its benchmark measures a one-line spacing edit in a 1,020-line view on an Apple Silicon Mac:
+[`examples/meridian`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian) is a full GPUI app (an orbital telemetry studio built on `gpui-kit`) with 15 `#[hot_ui]` views. Its benchmark measures a one-line spacing edit in a 1,020-line view on an Apple Silicon Mac:
 
 | Workflow | Median |
 |---|---:|
@@ -61,7 +61,7 @@ pub type UiSlots = hot_ui::HotSlots<gpui::AnyElement>;
 hot_ui::bind_gpui!(gpui);
 ```
 
-For `gpui-kit` (adding `TestSupportExt`, `ScrollableElement`, `Button`, `Icon`, `h_flex`, `v_flex`):
+For `gpui-kit` (adding `TestSupportExt`, `ScrollableElement`, `h_flex`, `v_flex` and the widgets listed under [Supported `gpui-kit` widgets](#supported-gpui-kit-widgets)):
 
 ```rust
 // src/hot_bridge.rs
@@ -170,6 +170,20 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 - Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
+- Closure parameters by reference: `|checked, window, cx| .. *checked ..`, `|&checked, window, cx|`, `|ixs: &Vec<usize>, window, cx|`
+
+## Supported `gpui-kit` widgets
+
+`bind_gpui_kit!` lets interpreted views build these `gpui-kit` widgets with the kit's own constructors and builder methods. Each widget also takes the methods of the traits it implements (`Styled`, `ParentElement`, `Sizable`, `Disableable`, `Selectable`, `ButtonVariants`, `ToggleVariants`, and the interactive and stateful element methods).
+
+| Area | Widgets | Callback payload |
+|---|---|---|
+| Inputs | `Button`, `ButtonGroup`, `Checkbox`, `Switch`, `Radio`, `RadioGroup`, `Toggle`, `ToggleGroup` | `Switch`, `Radio`, `Checkbox`, `Toggle`: `&bool`; `RadioGroup`: `&usize`; `ButtonGroup`: `&Vec<usize>`; `ToggleGroup`: `&Vec<bool>` |
+| Navigation | `TabBar`, `Tab` | `TabBar`: `&usize` |
+| Display | `Icon` (from your own icon type), `Label`, `Badge`, `Tag`, `Kbd` with `Keystroke::parse`, `Separator`, `Spinner`, `Skeleton`, `Progress`, `ProgressCircle`, `Avatar`, `Alert`, `StatusBar` | |
+| Overlays | `Popover`, `.tooltip(..)` (a string or `\|window, cx\| Tooltip::new(..).build(window, cx)`), `.context_menu(..)` with `PopupMenuItem`, `DialogFooter`, and through `window.open_dialog`, `window.open_alert_dialog` and `window.push_notification`: `Dialog`, `AlertDialog`, `Notification` | `Popover::on_open_change`: `&bool` |
+
+Element ids take the same forms as `impl Into<ElementId>`: a string literal, a runtime `String` or `SharedString`, a `usize`, or a `(name, index)` pair. A negative index is a diagnostic, not a wrapped id. [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#kit-widgets-in-interpreted-views) lists what interpreted views cannot do with them.
 
 ## What Not to Annotate
 
