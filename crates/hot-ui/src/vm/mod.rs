@@ -36,6 +36,7 @@ use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::diag::{HotDiagnostic, Span};
+use crate::engine::OutputStream;
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
 use crate::limits::{EvalLimits, FuelKind, HotEvalError};
@@ -74,6 +75,10 @@ pub(crate) struct EngineShared {
     /// Counts the changes to the set of modules (a module installed, replaced or removed):
     /// what a call site remembers about another module is good for one value of it.
     pub link_epoch: std::cell::Cell<u64>,
+    /// Modules compile sandboxed: guest output needs a sink.
+    pub sandboxed: std::cell::Cell<bool>,
+    /// Where `println!` and its kin write, when the embedder gave a place.
+    pub output: RefCell<Option<crate::engine::OutputSink>>,
 }
 
 impl EngineShared {
@@ -88,6 +93,8 @@ impl EngineShared {
             #[cfg(feature = "dev")]
             registry: false,
             link_epoch: std::cell::Cell::new(0),
+            sandboxed: std::cell::Cell::new(false),
+            output: RefCell::new(None),
         }
     }
 
@@ -95,6 +102,31 @@ impl EngineShared {
     fn is_registry(&self) -> bool {
         self.registry
     }
+}
+
+/// Writes guest output (`println!`, `dbg!`, ..) of `module` to its engine's sink, else to the
+/// process's stdout or stderr; a sandboxed engine without a sink has no output at all.
+fn write_out(module: &VmModule, stream: OutputStream, text: &str) -> Result<(), String> {
+    if let Some(shared) = module.engine() {
+        let sink = shared.output.borrow().clone();
+        match sink {
+            Some(sink) => {
+                sink(stream, text);
+                return Ok(());
+            }
+            None if shared.sandboxed.get() => {
+                return Err("a sandboxed engine has no output: give it one with \
+                            `HotEngine::set_output`"
+                    .to_string())
+            }
+            None => {}
+        }
+    }
+    match stream {
+        OutputStream::Stdout => print!("{text}"),
+        _ => eprint!("{text}"),
+    }
+    Ok(())
 }
 
 /// One version of one module (a watched file or an engine module), with its functions compiled
@@ -1207,12 +1239,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             None => String::new(),
                         };
                         let file = self.cur_file();
-                        eprintln!(
-                            "[{}:{}:{}] = {text}",
+                        let line = format!(
+                            "[{}:{}:{}] = {text}\n",
                             file.file_name().and_then(|n| n.to_str()).unwrap_or("hot"),
                             span.line,
                             span.col
                         );
+                        if let Err(msg) = write_out(&module, OutputStream::Stderr, &line) {
+                            return self.fail(span, msg);
+                        }
                     }
                     Op::Try => {
                         let span = proto.span_at(pc - 1);
@@ -2454,21 +2489,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         self.alloc(out.len(), span)?;
         match &*fd.mac {
             "format" => Ok(RtVal::Data(HotVal::str(out))),
-            "println" => {
-                println!("{out}");
-                Ok(RtVal::Data(HotVal::Unit))
-            }
-            "eprintln" => {
-                eprintln!("{out}");
-                Ok(RtVal::Data(HotVal::Unit))
-            }
-            "print" => {
-                print!("{out}");
-                Ok(RtVal::Data(HotVal::Unit))
-            }
-            "eprint" => {
-                eprint!("{out}");
-                Ok(RtVal::Data(HotVal::Unit))
+            mac @ ("println" | "eprintln" | "print" | "eprint") => {
+                let stream = if mac.starts_with('e') {
+                    OutputStream::Stderr
+                } else {
+                    OutputStream::Stdout
+                };
+                if mac.ends_with("ln") {
+                    out.push('\n');
+                }
+                match write_out(module, stream, &out) {
+                    Ok(()) => Ok(RtVal::Data(HotVal::Unit)),
+                    Err(msg) => self.fail(span, msg),
+                }
             }
             mac @ ("panic" | "unreachable" | "todo") => self.fail(span, format!("{mac}!: {out}")),
             mac => self.fail(span, format!("unsupported format macro `{mac}!`")),

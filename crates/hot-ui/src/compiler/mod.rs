@@ -12,8 +12,9 @@
 //! calls it and the rest of the module keeps working.
 //!
 //! [`CompileConfig::sandboxed`] refuses code that reaches outside the interpreter (`unsafe`,
-//! `extern` blocks, raw pointers, `env!` and `include_*!`, and paths into `std::fs`,
-//! `std::process`, `std::net` and `std::env`) with the span of each use.
+//! `extern` blocks, raw pointers, `env!` and `include_*!`, output macros without an output sink,
+//! and paths into `std::fs`, `std::process`, `std::net`, `std::env`, `std::io`, `std::os`,
+//! `std::thread` and the clock) with the span of each use.
 
 pub(crate) mod codegen;
 mod sandbox;
@@ -27,8 +28,8 @@ use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::FmtPiece;
 use crate::value::{HotVal, StructShape};
 
-pub(crate) use sandbox::sandbox_item_violations;
 pub use sandbox::sandbox_violations;
+pub(crate) use sandbox::{sandbox_item_violations, sandbox_output_violations};
 
 /// How source is compiled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

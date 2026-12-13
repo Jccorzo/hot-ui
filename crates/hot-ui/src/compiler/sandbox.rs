@@ -7,11 +7,23 @@ use super::CompileDiag;
 
 /// Every use in `file` that a sandboxed engine refuses: `unsafe` blocks, functions, traits and
 /// impls; `extern` blocks, crates and ABIs; raw pointer types and `&raw`; `env!`,
-/// `option_env!`, `include!`, `include_str!` and `include_bytes!`; and paths into `std::fs`,
-/// `std::process`, `std::net` and `std::env` (also through `core` or a leading `::`).
+/// `option_env!`, `include!`, `include_str!` and `include_bytes!`; `println!`, `eprintln!`,
+/// `print!`, `eprint!` and `dbg!` (which [`crate::HotEngine::set_output`] allows); and paths
+/// into `std::fs`, `std::process`, `std::net`, `std::env`, `std::io`, `std::os`,
+/// `std::thread`, and `std::time` other than `Duration` (also through `core` or a leading `::`).
 pub fn sandbox_violations(module: &str, file: &syn::File) -> Vec<CompileDiag> {
+    sandbox_output_violations(module, file, false)
+}
+
+/// [`sandbox_violations`], allowing guest output when the engine has a sink for it.
+pub(crate) fn sandbox_output_violations(
+    module: &str,
+    file: &syn::File,
+    allow_output: bool,
+) -> Vec<CompileDiag> {
     let mut v = Sandbox {
         module,
+        allow_output,
         out: Vec::new(),
     };
     v.visit_file(file);
@@ -22,9 +34,11 @@ pub fn sandbox_violations(module: &str, file: &syn::File) -> Vec<CompileDiag> {
 pub(crate) fn sandbox_item_violations<'a>(
     module: &str,
     items: impl IntoIterator<Item = (u32, &'a syn::Item)>,
+    allow_output: bool,
 ) -> Vec<CompileDiag> {
     let mut v = Sandbox {
         module,
+        allow_output,
         out: Vec::new(),
     };
     for (shift, item) in items {
@@ -35,6 +49,8 @@ pub(crate) fn sandbox_item_violations<'a>(
 
 struct Sandbox<'a> {
     module: &'a str,
+    /// The engine has a sink for `println!` and its kin.
+    allow_output: bool,
     out: Vec<CompileDiag>,
 }
 
@@ -55,8 +71,20 @@ impl Sandbox<'_> {
         let start = segs.iter().position(|s| s == "std" || s == "core");
         if let Some(i) = start {
             if let Some(next) = segs.get(i + 1) {
-                if matches!(next.as_str(), "fs" | "process" | "net" | "env") {
-                    let shown = segs[i..(i + 2)].join("::");
+                // `std::time::Duration` is a plain value; the rest of `std::time` reads the clock.
+                let clock = next == "time" && segs.get(i + 2).is_none_or(|s| s != "Duration");
+                if clock
+                    || matches!(
+                        next.as_str(),
+                        "fs" | "process" | "net" | "env" | "io" | "os" | "thread"
+                    )
+                {
+                    let end = if clock {
+                        (i + 3).min(segs.len())
+                    } else {
+                        i + 2
+                    };
+                    let shown = segs[i..end].join("::");
                     self.deny(path.span(), &format!("`{shown}`"));
                 }
             }
@@ -121,6 +149,26 @@ impl<'ast> Visit<'ast> for Sandbox<'_> {
             ) {
                 self.deny(m.path.span(), &format!("`{name}!`"));
             }
+            if !self.allow_output
+                && matches!(
+                    name.as_str(),
+                    "println" | "eprintln" | "print" | "eprint" | "dbg"
+                )
+            {
+                let span = crate::lower::span_of(m.path.span());
+                let mut d = CompileDiag::at(
+                    self.module,
+                    span,
+                    format!(
+                        "`{name}!` writes to the host's output, and a sandboxed module has none"
+                    ),
+                );
+                d.hint = Some(
+                    "give the engine an output with `HotEngine::set_output`, or remove the call"
+                        .into(),
+                );
+                self.out.push(d);
+            }
         }
         self.check_path(&m.path);
     }
@@ -151,6 +199,7 @@ impl<'ast> Visit<'ast> for Sandbox<'_> {
                     for item in &g.items {
                         let mut sub = Sandbox {
                             module: self.module,
+                            allow_output: self.allow_output,
                             out: Vec::new(),
                         };
                         let prefix: syn::Path = syn::Path {

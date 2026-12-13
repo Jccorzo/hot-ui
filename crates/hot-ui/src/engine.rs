@@ -54,7 +54,9 @@ use rustc_hash::FxHashMap;
 use crate::items;
 
 use crate::backend::{Ctx, RtVal, UiBackend};
-use crate::compiler::{sandbox_item_violations, sandbox_violations, CompileConfig, CompileDiag};
+use crate::compiler::{
+    sandbox_item_violations, sandbox_output_violations, CompileConfig, CompileDiag,
+};
 use crate::diag::HotDiagnostic;
 use crate::limits::EvalLimits;
 use crate::scope::FileScope;
@@ -66,6 +68,20 @@ use crate::vm::{EngineShared, VmModule};
 /// The id of a module of a [`HotEngine`] (stable across upserts of the same name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModuleId(pub u32);
+
+/// The stream a guest's output goes to: `println!` and `print!` write to `Stdout`,
+/// `eprintln!`, `eprint!` and `dbg!` to `Stderr` (see [`HotEngine::set_output`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputStream {
+    /// `println!`, `print!`.
+    Stdout,
+    /// `eprintln!`, `eprint!`, `dbg!`.
+    Stderr,
+}
+
+/// Where guest output goes: see [`HotEngine::set_output`].
+pub(crate) type OutputSink = Rc<dyn Fn(OutputStream, &str)>;
 
 /// An embedded compiler and VM with its modules. See the [module docs](self).
 pub struct HotEngine {
@@ -84,9 +100,11 @@ impl HotEngine {
 
     /// An engine compiling with `config` (for example [`CompileConfig::sandboxed`]).
     pub fn with_config(limits: EvalLimits, config: CompileConfig) -> Self {
+        let shared = EngineShared::new(limits);
+        shared.sandboxed.set(config.sandboxed);
         HotEngine {
             config,
-            shared: Rc::new(EngineShared::new(limits)),
+            shared: Rc::new(shared),
             ids: FxHashMap::default(),
             parsed: FxHashMap::default(),
         }
@@ -104,6 +122,14 @@ impl HotEngine {
             ids: FxHashMap::default(),
             parsed: FxHashMap::default(),
         }
+    }
+
+    /// Sends what guest code writes with `println!`, `eprintln!`, `print!`, `eprint!` and
+    /// `dbg!` to `sink` (each call's whole text, newline included) instead of the process's
+    /// stdout and stderr. A sandboxed engine has no output until it has a sink: set one before
+    /// upserting modules that print, which the sandbox refuses otherwise.
+    pub fn set_output(&mut self, sink: impl Fn(OutputStream, &str) + 'static) {
+        *self.shared.output.borrow_mut() = Some(Rc::new(sink));
     }
 
     /// The limits runs use.
@@ -136,8 +162,11 @@ impl HotEngine {
         let scope = match cache.parse(source) {
             Some(items) => {
                 if self.config.sandboxed {
-                    let errs =
-                        sandbox_item_violations(name, items.iter().map(|(s, p)| (*s, &p.item)));
+                    let errs = sandbox_item_violations(
+                        name,
+                        items.iter().map(|(s, p)| (*s, &p.item)),
+                        self.shared.output.borrow().is_some(),
+                    );
                     if !errs.is_empty() {
                         return Err(errs);
                     }
@@ -161,7 +190,11 @@ impl HotEngine {
                     }]
                 })?;
                 if self.config.sandboxed {
-                    let errs = sandbox_violations(name, &file);
+                    let errs = sandbox_output_violations(
+                        name,
+                        &file,
+                        self.shared.output.borrow().is_some(),
+                    );
                     if !errs.is_empty() {
                         return Err(errs);
                     }
