@@ -810,7 +810,7 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
         (TypeHint::Unit, HotVal::Unit) => true,
         (TypeHint::Bool, HotVal::Bool(_)) => true,
         (TypeHint::Char, HotVal::Char(_)) => true,
-        (TypeHint::Int { .. } | TypeHint::UInt { .. }, HotVal::Int(_)) => true,
+        (TypeHint::Int { .. } | TypeHint::UInt { .. }, v) if v.is_int() => true,
         (TypeHint::Float { .. }, HotVal::Float(_)) => true,
         (TypeHint::Str, HotVal::Str(_)) => true,
         (TypeHint::Box(h), v) => hint_fits(reg, module, h, v),

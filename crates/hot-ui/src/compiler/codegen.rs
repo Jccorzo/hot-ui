@@ -1354,7 +1354,10 @@ fn literal_call(method: &str, args: &[ExprIr]) -> Option<Vec<HotVal>> {
                 op: UnOp::Neg,
                 expr,
             } => match &expr.kind {
-                ExprKind::Lit(LitIr::Int(i)) => i.checked_neg().map(HotVal::Int),
+                ExprKind::Lit(l @ (LitIr::Int(_) | LitIr::UInt(_))) => l
+                    .value()
+                    .int_value()
+                    .and_then(|i| crate::rt::int_neg(i).ok()),
                 ExprKind::Lit(LitIr::Float(f)) => Some(HotVal::Float(-f)),
                 _ => None,
             },
@@ -1364,13 +1367,7 @@ fn literal_call(method: &str, args: &[ExprIr]) -> Option<Vec<HotVal>> {
 }
 
 fn lit_value(l: &LitIr) -> HotVal {
-    match l {
-        LitIr::Int(i) => HotVal::Int(*i),
-        LitIr::Float(f) => HotVal::Float(*f),
-        LitIr::Str(s) => HotVal::str(s),
-        LitIr::Bool(b) => HotVal::Bool(*b),
-        LitIr::Char(c) => HotVal::Char(*c),
-    }
+    l.value()
 }
 
 /// The operator numbered `a` in a `Binary` instruction.

@@ -663,9 +663,12 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
                 hot_ui::HotVal::Str(s) => {
                     ::std::option::Option::Some(#gpui::ElementId::Name(#gpui::SharedString::from(s.to_string())))
                 }
-                hot_ui::HotVal::Int(i) => {
-                    let n = u64::try_from(*i).ok()?;
-                    ::std::option::Option::Some(#gpui::ElementId::Integer(n))
+                hot_ui::HotVal::Int(_) => {
+                    ::std::option::Option::Some(#gpui::ElementId::Integer(h.as_u64()?))
+                }
+                // An integer above `i64::MAX`.
+                hot_ui::HotVal::Opaque(_) if h.as_u64().is_some() => {
+                    ::std::option::Option::Some(#gpui::ElementId::Integer(h.as_u64()?))
                 }
                 hot_ui::HotVal::Tuple(items) if items.len() == 2 => {
                     let tag = match &items[0] {
@@ -2980,13 +2983,13 @@ pub(super) fn arg_and_callback_helpers(gpui: &Path) -> TokenStream2 {
         /// The `&usize` payload of an index handler.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn hot_payload_usize(v: &usize) -> hot_ui::HotVal {
-            hot_ui::HotVal::Int(*v as i64)
+            hot_ui::HotVal::from_u64(*v as u64)
         }
 
         /// The `&Vec<usize>` payload of a multi-index handler.
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn hot_payload_usizes(v: &::std::vec::Vec<usize>) -> hot_ui::HotVal {
-            hot_ui::HotVal::list(v.iter().map(|i| hot_ui::HotVal::Int(*i as i64)).collect())
+            hot_ui::HotVal::list(v.iter().map(|i| hot_ui::HotVal::from_u64(*i as u64)).collect())
         }
 
         /// The `&Vec<bool>` payload of a multi-toggle handler.

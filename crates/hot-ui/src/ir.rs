@@ -147,8 +147,10 @@ pub struct ExprIr {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum LitIr {
-    /// An integer.
+    /// An integer from `i64::MIN` to `i64::MAX`.
     Int(i64),
+    /// An integer above `i64::MAX` (a `u64`, `usize` or `u128` literal).
+    UInt(u64),
     /// A float.
     Float(f64),
     /// A string.
@@ -157,6 +159,35 @@ pub enum LitIr {
     Bool(bool),
     /// A char.
     Char(char),
+}
+
+impl LitIr {
+    /// The value of the literal.
+    pub(crate) fn value(&self) -> crate::value::HotVal {
+        use crate::value::HotVal;
+        match self {
+            LitIr::Int(i) => HotVal::Int(*i),
+            LitIr::UInt(u) => HotVal::from_u64(*u),
+            LitIr::Float(f) => HotVal::Float(*f),
+            LitIr::Str(s) => HotVal::str(s),
+            LitIr::Bool(b) => HotVal::Bool(*b),
+            LitIr::Char(c) => HotVal::Char(*c),
+        }
+    }
+
+    /// The literal of a value, when it is a number, a bool, a char or a string.
+    pub(crate) fn of_value(v: &crate::value::HotVal) -> Option<LitIr> {
+        use crate::value::HotVal;
+        Some(match v {
+            HotVal::Int(i) => LitIr::Int(*i),
+            HotVal::Float(f) => LitIr::Float(*f),
+            HotVal::Str(s) => LitIr::Str(s.to_string()),
+            HotVal::Bool(b) => LitIr::Bool(*b),
+            HotVal::Char(c) => LitIr::Char(*c),
+            // An integer above `i64::MAX`.
+            other => LitIr::UInt(u64::try_from(other.int_value()?).ok()?),
+        })
+    }
 }
 
 /// A unary operator.

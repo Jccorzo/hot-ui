@@ -827,7 +827,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let ok = self
                             .stack
                             .last()
-                            .is_some_and(|v| matches!(v, Slot::Data(HotVal::Int(_))));
+                            .is_some_and(|v| matches!(v, Slot::Data(h) if h.is_int()));
                         if !ok {
                             let msg = match a {
                                 0 => "range start must be an integer",
@@ -1174,17 +1174,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::MakeRange => {
                         let span = proto.span_at(pc - 1);
-                        let end = i128::from(self.pop_int()) + i128::from(a & 4 != 0);
-                        let start = if a & 1 != 0 {
-                            i128::from(self.pop_int())
-                        } else {
-                            0
-                        };
+                        let end = self.pop_i128() + i128::from(a & 4 != 0);
+                        let start = if a & 1 != 0 { self.pop_i128() } else { 0 };
                         let count = (end - start).max(0);
                         self.vm_check_len(count as u128, span)?;
                         self.alloc(count as usize * 16, span)?;
-                        let out: Vec<HotVal> =
-                            (start..end).map(|i| HotVal::Int(i as i64)).collect();
+                        let out: Vec<HotVal> = (start..end).map(rt::int_val).collect();
                         self.push(RtVal::Data(HotVal::list(out)));
                     }
                     Op::Cast => {
@@ -1282,8 +1277,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             };
                             self.iters.push(Iter::List(items.into_iter()));
                         } else {
-                            let end = i128::from(self.pop_int()) + i128::from(a == 2);
-                            let start = i128::from(self.pop_int());
+                            let end = self.pop_i128() + i128::from(a == 2);
+                            let start = self.pop_i128();
                             self.iters.push(Iter::Range(start, end));
                         }
                     }
@@ -1294,7 +1289,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 if *i < *end {
                                     let v = *i;
                                     *i += 1;
-                                    Some(RtVal::Data(HotVal::Int(v as i64)))
+                                    Some(RtVal::Data(rt::int_val(v)))
                                 } else {
                                     None
                                 }
@@ -1466,10 +1461,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         self.stack.extend(vals.into_iter().map(Slot::from_rt));
     }
 
+    /// The integer on top of the stack (an `ExpectInt` checked it), saturated to `i64` (a
+    /// slice bound or a repeat count above `i64::MAX` is out of range anyway).
     fn pop_int(&mut self) -> i64 {
         self.pop()
             .as_hot()
-            .and_then(HotVal::as_int)
+            .and_then(rt::saturating_int)
+            .unwrap_or_default()
+    }
+
+    /// The integer on top of the stack (an `ExpectInt` checked it), at its full value.
+    fn pop_i128(&mut self) -> i128 {
+        self.pop()
+            .as_hot()
+            .and_then(HotVal::int_value)
             .unwrap_or_default()
     }
 
@@ -1516,6 +1521,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         if let Some(out) = self.scope_const(module, segs, span)? {
             return Ok(out);
+        }
+        if let Some(v) = rt::int_type_const(segs) {
+            return match v {
+                Ok(v) => Ok(PathOut::Value(RtVal::Data(v))),
+                Err(m) => self.fail(span, m),
+            };
         }
         if let Some(v) = self.backend.host().const_value(segs) {
             return Ok(PathOut::Value(RtVal::Data(v)));
@@ -1845,13 +1856,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     fn get_index(&mut self, b: RtVal<B>, ix: RtVal<B>, span: Span) -> EResult<RtVal<B>> {
-        let ix = ix.as_hot().and_then(HotVal::as_int).unwrap_or_default() as usize;
+        let raw = ix.as_hot().and_then(HotVal::int_value).unwrap_or_default();
+        // A negative index, or one past `usize`, is out of bounds of anything.
+        let ix = usize::try_from(raw).unwrap_or(usize::MAX);
         match b {
             RtVal::Data(HotVal::List(items)) => match items.get(ix) {
                 Some(v) => Ok(RtVal::Data(v.clone())),
                 None => self.fail(
                     span,
-                    format!("index {ix} out of bounds (len {})", items.len()),
+                    format!("index {raw} out of bounds (len {})", items.len()),
                 ),
             },
             RtVal::List(mut items) => {
@@ -1860,7 +1873,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 } else {
                     self.fail(
                         span,
-                        format!("index {ix} out of bounds (len {})", items.len()),
+                        format!("index {raw} out of bounds (len {})", items.len()),
                     )
                 }
             }
@@ -2592,6 +2605,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
     ) -> EResult<Option<HotVal>> {
+        if let Some(v) = rt::int_type_const(segs) {
+            return Ok(v.ok());
+        }
         let v = match self.scope_const(module, segs, Span::default()) {
             Ok(Some(PathOut::Value(v))) => Some(v),
             Ok(Some(PathOut::Frame(m, p))) => self.run_fn_nested(m, p, Span::default()).ok(),
@@ -2858,13 +2874,7 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
 }
 
 fn lit_value(l: &LitIr) -> HotVal {
-    match l {
-        LitIr::Int(i) => HotVal::Int(*i),
-        LitIr::Float(f) => HotVal::Float(*f),
-        LitIr::Str(s) => HotVal::str(s),
-        LitIr::Bool(b) => HotVal::Bool(*b),
-        LitIr::Char(c) => HotVal::Char(*c),
-    }
+    l.value()
 }
 
 /// `?`: `Ok(Ok(inner))` continues, `Ok(Err(value))` returns `value`, `Err(kind)` is a type error.

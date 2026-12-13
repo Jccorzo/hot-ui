@@ -369,30 +369,75 @@ fn every_primitive_width_matches_serde_at_its_bounds() {
 }
 
 #[test]
-fn u64_above_i64_max_keeps_its_bits() {
+fn u64_above_i64_max_is_decoded_as_its_value() {
     let e = engine("p", PRIMS);
     let hv = same(&e, "p", "Prims", &prims(1));
-    assert_eq!(hv.field("d"), Some(&HotVal::Int(-1)));
-    assert_eq!(hv.field("e"), Some(&HotVal::Int(-1)));
+    assert_eq!(
+        format!("{:?}", hv.field("d").unwrap()),
+        "18446744073709551615"
+    );
+    assert_eq!(
+        format!("{:?}", hv.field("e").unwrap()),
+        "18446744073709551615"
+    );
+    assert_eq!(
+        format!("{:?}", hv.field("f").unwrap()),
+        "18446744073709551615"
+    );
     let hv = same(&e, "p", "Prims", &prims(2));
-    assert_eq!(hv.field("d"), Some(&HotVal::Int(i64::MIN)));
-    // `as u64` in interpreted code reads the same bits back.
+    assert_eq!(
+        format!("{:?}", hv.field("d").unwrap()),
+        "9223372036854775808"
+    );
+    // Interpreted code reads the decoded value, and what it computes encodes as that value.
     let e2 = engine(
         "q",
-        "pub fn widen(x: i64) -> u64 { x as u64 }\npub fn big() -> u64 { (0 - 1) as u64 }",
+        &format!(
+            "{PRIMS}\npub fn read(p: Prims) -> (String, bool, u64) {{ (p.d.to_string(), p.d > 1, p.d - 1) }}
+pub fn big() -> u64 {{ (0 - 1) as u64 }}
+pub fn lit() -> u64 {{ 18446744073709551615 }}
+pub fn negative() -> i64 {{ -1 }}"
+        ),
     );
-    let big = call(&e2, "q", "big");
+    let backend = Data(Rc::new(HostTable::new()));
+    let decoded = e2.with_types(|reg| {
+        let id = reg.lookup("q", "Prims").unwrap();
+        let bytes = postcard::to_allocvec(&prims(1)).unwrap();
+        decode_postcard(reg, id, &bytes, &limits()).unwrap()
+    });
+    let read = e2
+        .call(
+            &backend,
+            "q",
+            "read",
+            vec![RtVal::Data(decoded)],
+            None,
+            None,
+            &mut (),
+        )
+        .unwrap();
+    assert_eq!(
+        format!("{:?}", read.as_hot().unwrap()),
+        r#"("18446744073709551615", true, 18446744073709551614)"#
+    );
     let u64_hint = TypeHint::UInt { bits: 64 };
     e2.with_types(|reg| {
         let ty = WireType::Hint {
             module: "q",
             hint: &u64_hint,
         };
-        assert_eq!(
-            encode_postcard(reg, ty, &big).unwrap(),
-            postcard::to_allocvec(&u64::MAX).unwrap()
-        );
-        assert_eq!(encode_json(reg, ty, &big).unwrap(), u64::MAX.to_string());
+        for f in ["big", "lit"] {
+            let v = call(&e2, "q", f);
+            assert_eq!(
+                encode_postcard(reg, ty, &v).unwrap(),
+                postcard::to_allocvec(&u64::MAX).unwrap(),
+                "{f}"
+            );
+            assert_eq!(encode_json(reg, ty, &v).unwrap(), u64::MAX.to_string());
+        }
+        // A negative integer is not a `u64`: out of range, as for `u8` .. `u32`.
+        let err = encode_postcard(reg, ty, &call(&e2, "q", "negative")).unwrap_err();
+        assert!(matches!(err, WireError::OutOfRange { .. }), "{err}");
     });
 }
 
@@ -438,12 +483,13 @@ fn containers() -> Containers {
 fn every_container_kind_matches_serde() {
     let e = engine("c", CONTAINERS);
     let hv = same(&e, "c", "Containers", &containers());
-    // The BTreeMap reads in key order, with `u64::MAX` (held as -1) last.
+    // The BTreeMap reads in key order, with `u64::MAX` last.
     let HotVal::List(m) = hv.field("m").unwrap() else {
         panic!("map as a list")
     };
     assert_eq!(m.len(), 4);
-    assert_eq!(m[3].field("0"), Some(&HotVal::Int(-1)));
+    assert_eq!(m[3].field("0").and_then(HotVal::as_u64), Some(u64::MAX));
+    assert_eq!(m[2].field("0").and_then(HotVal::as_u64), Some(1 << 63));
     let mut other = containers();
     other.r = Ok(3);
     other.o = None;

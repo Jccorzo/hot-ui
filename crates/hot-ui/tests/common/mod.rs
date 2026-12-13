@@ -803,3 +803,123 @@ impl UiBackend for FakeBackend {
         ]
     }
 }
+
+/// A backend without UI, for engine tests that only compute values (`vm` alone is enough):
+/// elements are the debug text of the value.
+#[cfg(feature = "vm")]
+#[derive(Clone)]
+pub struct Data(Rc<hot_ui::HostTable<Data>>);
+
+#[cfg(feature = "vm")]
+impl Data {
+    pub fn new() -> Self {
+        Data(Rc::new(hot_ui::HostTable::new()))
+    }
+}
+
+#[cfg(feature = "vm")]
+impl hot_ui::UiBackend for Data {
+    type Window = ();
+    type Cx = ();
+    type Node = ();
+    type Element = String;
+    type State = ();
+
+    fn host(&self) -> &hot_ui::HostTable<Self> {
+        &self.0
+    }
+    fn call_fn(
+        &self,
+        _: &[String],
+        _: Vec<hot_ui::RtVal<Self>>,
+        _: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Result<Option<hot_ui::RtVal<Self>>, String> {
+        Ok(None)
+    }
+    fn node_method(
+        &self,
+        _: (),
+        m: &str,
+        _: Vec<hot_ui::RtVal<Self>>,
+        _: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Result<hot_ui::RtVal<Self>, String> {
+        Err(format!("unknown method `.{m}()`"))
+    }
+    fn value_method(
+        &self,
+        _: &HotVal,
+        _: &str,
+        _: Vec<hot_ui::RtVal<Self>>,
+        _: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Result<Option<hot_ui::RtVal<Self>>, String> {
+        Ok(None)
+    }
+    fn known_methods(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn into_element(
+        &self,
+        v: hot_ui::RtVal<Self>,
+        _: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Result<String, String> {
+        Ok(format!("{:?}", v.as_hot()))
+    }
+    fn empty_element(&self, _: &mut hot_ui::Ctx<'_, Self>) -> String {
+        String::new()
+    }
+    fn use_keyed_state(
+        &self,
+        _: &hot_ui::LocalStateHandle,
+        _: HotVal,
+        _: &mut hot_ui::Ctx<'_, Self>,
+    ) {
+    }
+    fn read_state(&self, _: &(), _: &mut hot_ui::Ctx<'_, Self>) -> HotVal {
+        HotVal::Unit
+    }
+    fn write_state(&self, _: &(), _: HotVal, _: bool, _: &mut hot_ui::Ctx<'_, Self>) {}
+    fn error_element(&self, d: &hot_ui::HotDiagnostic, _: &mut hot_ui::Ctx<'_, Self>) -> String {
+        d.one_line()
+    }
+}
+
+/// Runs `f` of `module` on [`Data`] with `args`.
+#[cfg(feature = "vm")]
+pub fn call_data(
+    e: &hot_ui::HotEngine,
+    module: &str,
+    f: &str,
+    args: Vec<HotVal>,
+) -> Result<HotVal, hot_ui::HotDiagnostic> {
+    let args = args.into_iter().map(hot_ui::RtVal::Data).collect();
+    e.call(&Data::new(), module, f, args, None, None, &mut ())
+        .map(|v| v.into_hot().unwrap_or(HotVal::Unit))
+}
+
+/// The debug text of what `f` of `module` returns; panics with the diagnostic when it fails.
+#[cfg(feature = "vm")]
+pub fn show_data(e: &hot_ui::HotEngine, module: &str, f: &str) -> String {
+    match call_data(e, module, f, Vec::new()) {
+        Ok(v) => format!("{v:?}"),
+        Err(d) => panic!("{module}::{f} failed: {d}"),
+    }
+}
+
+/// The diagnostic `f` of `module` fails with; panics when it returns a value.
+#[cfg(feature = "vm")]
+pub fn fails_data(e: &hot_ui::HotEngine, module: &str, f: &str) -> hot_ui::HotDiagnostic {
+    match call_data(e, module, f, Vec::new()) {
+        Ok(v) => panic!("{module}::{f} returned {v:?} instead of failing"),
+        Err(d) => d,
+    }
+}
+
+/// The 1-based line and column of the first occurrence of `needle` in `src`.
+pub fn place_of(src: &str, needle: &str) -> (u32, u32) {
+    let at = src
+        .find(needle)
+        .unwrap_or_else(|| panic!("`{needle}` not in the source"));
+    let line = src[..at].matches('\n').count() as u32 + 1;
+    let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    (line, col)
+}

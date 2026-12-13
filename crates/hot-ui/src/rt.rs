@@ -276,9 +276,9 @@ pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     Flow::Err(rt.diag(span, format!("`{}::from` expects a value", segs[0]), None))
                 })?;
                 let i = match v {
-                    HotVal::Int(n) => *n,
-                    HotVal::Bool(b) => i64::from(*b),
-                    HotVal::Char(c) => i64::from(*c as u32),
+                    HotVal::Bool(b) => HotVal::Int(i64::from(*b)),
+                    HotVal::Char(c) => HotVal::Int(i64::from(*c as u32)),
+                    other if other.is_int() => other.clone(),
                     other => {
                         return rt.err(
                             span,
@@ -286,7 +286,7 @@ pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                         );
                     }
                 };
-                return Ok(Ok(RtVal::Data(HotVal::Int(i))));
+                return Ok(Ok(RtVal::Data(i)));
             }
             _ => {}
         }
@@ -416,7 +416,7 @@ pub(crate) fn eval_slots_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             let idx = args
                 .get(1)
                 .and_then(RtVal::as_hot)
-                .and_then(HotVal::as_int)
+                .and_then(saturating_int)
                 .ok_or_else(|| {
                     Flow::Err(rt.diag(span, "`.take_indexed(prefix, index)` expects usize", None))
                 })?
@@ -457,7 +457,7 @@ pub(crate) fn eval_slots_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             let idx = args
                 .get(1)
                 .and_then(RtVal::as_hot)
-                .and_then(HotVal::as_int)
+                .and_then(saturating_int)
                 .ok_or_else(|| {
                     Flow::Err(rt.diag(
                         span,
@@ -909,7 +909,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             let n = args
                 .first()
                 .and_then(RtVal::as_hot)
-                .and_then(HotVal::as_int)
+                .and_then(saturating_int)
                 .unwrap_or(0)
                 .max(0) as usize;
             Ok(pack_list(items.into_iter().take(n).collect()))
@@ -918,7 +918,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             let n = args
                 .first()
                 .and_then(RtVal::as_hot)
-                .and_then(HotVal::as_int)
+                .and_then(saturating_int)
                 .unwrap_or(0)
                 .max(0) as usize;
             Ok(pack_list(items.into_iter().skip(n).collect()))
@@ -929,7 +929,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             let ix = args
                 .first()
                 .and_then(RtVal::as_hot)
-                .and_then(HotVal::as_int)
+                .and_then(saturating_int)
                 .unwrap_or(-1);
             if ix >= 0 && (ix as usize) < items.len() {
                 Ok(pack_opt(Some(items.into_iter().nth(ix as usize).unwrap())))
@@ -1200,26 +1200,32 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             Ok(acc)
         }
         "sum" => {
-            let mut int_sum = 0i64;
+            let mut int_sum = HotVal::Int(0);
             let mut float_sum = 0.0f64;
             let mut is_float = false;
             for item in items {
                 match item.as_hot() {
-                    Some(HotVal::Int(i)) => {
-                        int_sum += i;
-                        float_sum += *i as f64;
-                    }
                     Some(HotVal::Float(f)) => {
                         is_float = true;
                         float_sum += f;
                     }
-                    _ => {}
+                    Some(h) => {
+                        if let Some(i) = h.int_value() {
+                            float_sum += i as f64;
+                            if !is_float {
+                                let total = int_sum.int_value().unwrap_or_default();
+                                int_sum = int_op(BinOp::Add, total, i)
+                                    .map_err(|m| Flow::Err(rt.diag(span, m, None)))?;
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             Ok(RtVal::Data(if is_float {
                 HotVal::Float(float_sum)
             } else {
-                HotVal::Int(int_sum)
+                int_sum
             }))
         }
         _ => rt.err_hint(
@@ -1264,7 +1270,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     let ix = args
                         .first()
                         .and_then(RtVal::as_hot)
-                        .and_then(HotVal::as_int)
+                        .and_then(saturating_int)
                         .unwrap_or(-1);
                     return Ok(RtVal::Data(if ix >= 0 && (ix as usize) < items.len() {
                         HotVal::some(items[ix as usize].clone())
@@ -1300,7 +1306,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             if let HotVal::Str(_) = val {
                 return Ok(RtVal::Data(val));
             }
-            if !matches!(val, HotVal::Opaque(_)) {
+            if !matches!(val, HotVal::Opaque(_)) || val.is_int() {
                 return Ok(RtVal::Data(HotVal::str(val.display())));
             }
         }
@@ -1368,7 +1374,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 let n = args
                     .first()
                     .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
+                    .and_then(saturating_int)
                     .ok_or_else(|| Flow::Err(rt.diag(span, "`.repeat()` expects a count", None)))?
                     .max(0);
                 rt.check_str(s.len() as u128 * n as u128, span)?;
@@ -1487,91 +1493,11 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
 
     // Numeric methods.
-    if let HotVal::Int(i) = val {
-        match method {
-            "abs" => return Ok(RtVal::Data(HotVal::Int(i.abs()))),
-            "min" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(i);
-                return Ok(RtVal::Data(HotVal::Int(i.min(o))));
-            }
-            "max" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(i);
-                return Ok(RtVal::Data(HotVal::Int(i.max(o))));
-            }
-            "clamp" => {
-                let lo = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(i);
-                let hi = args
-                    .get(1)
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(i);
-                return Ok(RtVal::Data(HotVal::Int(i.clamp(lo, hi))));
-            }
-            "saturating_sub" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(HotVal::Int((i - o).max(0))));
-            }
-            "saturating_add" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(HotVal::Int(i.saturating_add(o))));
-            }
-            "wrapping_add" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(HotVal::Int(i.wrapping_add(o))));
-            }
-            "wrapping_sub" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(HotVal::Int(i.wrapping_sub(o))));
-            }
-            "wrapping_mul" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(HotVal::Int(i.wrapping_mul(o))));
-            }
-            "checked_sub" => {
-                let o = args
-                    .first()
-                    .and_then(RtVal::as_hot)
-                    .and_then(HotVal::as_int)
-                    .unwrap_or(0);
-                return Ok(RtVal::Data(if i >= o {
-                    HotVal::some(HotVal::Int(i - o))
-                } else {
-                    HotVal::none()
-                }));
-            }
-            _ => {}
+    if let Some(i) = val.int_value() {
+        if let Some(out) = int_method(i, method, &args) {
+            return out
+                .map(RtVal::Data)
+                .map_err(|m| Flow::Err(rt.diag(span, m, None)));
         }
     }
     if let HotVal::Float(f) = val {
@@ -1821,6 +1747,320 @@ pub(crate) fn int_binop(op: BinOp, a: i64, b: i64) -> Option<Result<HotVal, &'st
     }))
 }
 
+/// A built-in method of the integers, on one of the engine's integers: `None` when `method` is
+/// not one of them. Two operands that fit in `i64` keep the behaviour of the earlier releases;
+/// an operand above `i64::MAX` is unsigned, as in [`int_op`].
+fn int_method<B: UiBackend>(
+    i: i128,
+    method: &str,
+    args: &[RtVal<B>],
+) -> Option<Result<HotVal, String>> {
+    let arg = |k: usize| {
+        args.get(k)
+            .and_then(RtVal::as_hot)
+            .and_then(HotVal::int_value)
+            .ok_or_else(|| format!("`.{method}()` expects an integer argument"))
+    };
+    let wide = |o: i128| i > i128::from(i64::MAX) || o > i128::from(i64::MAX);
+    let run = || -> Result<HotVal, String> {
+        Ok(match method {
+            "abs" if i < 0 => int_neg(i)?,
+            "abs" => int_val(i),
+            "min" => int_val(i.min(arg(0)?)),
+            "max" => int_val(i.max(arg(0)?)),
+            "clamp" => {
+                let (lo, hi) = (arg(0)?, arg(1)?);
+                if lo > hi {
+                    return Err(format!(
+                        "`.clamp({lo}, {hi})`: the minimum is above the maximum"
+                    ));
+                }
+                int_val(i.clamp(lo, hi))
+            }
+            "saturating_sub" => int_val((i - arg(0)?).max(0)),
+            "saturating_add" => {
+                let o = arg(0)?;
+                if wide(o) {
+                    int_val((i + o).clamp(0, i128::from(u64::MAX)))
+                } else {
+                    HotVal::Int((i as i64).saturating_add(o as i64))
+                }
+            }
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
+                let o = arg(0)?;
+                let f: fn(u64, u64) -> u64 = match method {
+                    "wrapping_add" => u64::wrapping_add,
+                    "wrapping_sub" => u64::wrapping_sub,
+                    _ => u64::wrapping_mul,
+                };
+                // Two's complement: the same bits for `i64` and `u64`, read back as the type.
+                let bits = f(i as u64, o as u64);
+                if wide(o) {
+                    HotVal::from_u64(bits)
+                } else {
+                    HotVal::Int(bits as i64)
+                }
+            }
+            "checked_sub" => {
+                let o = arg(0)?;
+                if i >= o {
+                    HotVal::some(int_val(i - o))
+                } else {
+                    HotVal::none()
+                }
+            }
+            "checked_add" | "checked_mul" | "checked_div" | "checked_rem" => {
+                let op = match method {
+                    "checked_add" => BinOp::Add,
+                    "checked_mul" => BinOp::Mul,
+                    "checked_div" => BinOp::Div,
+                    _ => BinOp::Rem,
+                };
+                match int_op(op, i, arg(0)?) {
+                    Ok(v) => HotVal::some(v),
+                    Err(_) => HotVal::none(),
+                }
+            }
+            _ => return Err(format!("unknown method `.{method}()` on an integer")),
+        })
+    };
+    matches!(
+        method,
+        "abs"
+            | "min"
+            | "max"
+            | "clamp"
+            | "saturating_sub"
+            | "saturating_add"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "checked_sub"
+            | "checked_add"
+            | "checked_mul"
+            | "checked_div"
+            | "checked_rem"
+    )
+    .then(run)
+}
+
+/// An integer as an `i64`, saturating a value above `i64::MAX` (a count, an index or a bound,
+/// where such a value is out of range anyway); a `Float` with no fraction counts too.
+pub(crate) fn saturating_int(h: &HotVal) -> Option<i64> {
+    h.as_i128()
+        .map(|v| v.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
+/// The message for an integer the engine cannot hold.
+pub(crate) fn wide_int_error(what: &str) -> String {
+    format!("`{what}` does not fit the engine's integers (64 bits: from `i64::MIN` to `u64::MAX`)")
+}
+
+fn overflow_msg(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "attempt to add with overflow",
+        BinOp::Sub => "attempt to subtract with overflow",
+        BinOp::Mul => "attempt to multiply with overflow",
+        BinOp::Div => "attempt to divide with overflow",
+        BinOp::Rem => "attempt to calculate the remainder with overflow",
+        BinOp::Shl => "attempt to shift left with overflow",
+        BinOp::Shr => "attempt to shift right with overflow",
+        _ => "integer overflow",
+    }
+}
+
+/// `op` on two of the engine's integers (`i64::MIN` to `u64::MAX`): the one definition of
+/// integer arithmetic, shared by the VM, const folding and the built-in methods.
+///
+/// The engine does not track integer types. Two values that fit in `i64` compute as `i64`
+/// (checked for overflow, bitwise operators on their bits). A value above `i64::MAX` can only be
+/// of an unsigned type, so an operation with one computes as `u64`: checked for overflow (a
+/// negative operand is one), bitwise operators on the two's complement bits.
+pub(crate) fn int_op(op: BinOp, a: i128, b: i128) -> Result<HotVal, &'static str> {
+    if let (Ok(x), Ok(y)) = (i64::try_from(a), i64::try_from(b)) {
+        if let Some(res) = int_binop(op, x, y) {
+            return res;
+        }
+        let shift = |f: fn(i64, u32) -> Option<i64>| {
+            u32::try_from(y)
+                .ok()
+                .and_then(|s| f(x, s))
+                .map(HotVal::Int)
+                .ok_or(overflow_msg(op))
+        };
+        return match op {
+            BinOp::BitAnd => Ok(HotVal::Int(x & y)),
+            BinOp::BitOr => Ok(HotVal::Int(x | y)),
+            BinOp::BitXor => Ok(HotVal::Int(x ^ y)),
+            BinOp::Shl => shift(i64::checked_shl),
+            BinOp::Shr => shift(i64::checked_shr),
+            _ => Err("invalid integer operator"),
+        };
+    }
+    let msg = overflow_msg(op);
+    let u = |v: i128| u64::try_from(v).map_err(|_| msg);
+    // The low 64 bits, as `as u64` reads them.
+    let bits = |v: i128| v as u64;
+    let shift = |v: i128| u32::try_from(v).ok().filter(|s| *s < u64::BITS).ok_or(msg);
+    let r = match op {
+        BinOp::Eq => return Ok(HotVal::Bool(a == b)),
+        BinOp::Ne => return Ok(HotVal::Bool(a != b)),
+        BinOp::Lt => return Ok(HotVal::Bool(a < b)),
+        BinOp::Le => return Ok(HotVal::Bool(a <= b)),
+        BinOp::Gt => return Ok(HotVal::Bool(a > b)),
+        BinOp::Ge => return Ok(HotVal::Bool(a >= b)),
+        BinOp::Add => u(a)?.checked_add(u(b)?).ok_or(msg)?,
+        BinOp::Sub => u(a)?.checked_sub(u(b)?).ok_or(msg)?,
+        BinOp::Mul => u(a)?.checked_mul(u(b)?).ok_or(msg)?,
+        BinOp::Div if b == 0 => return Err("division by zero"),
+        BinOp::Div => u(a)? / u(b)?,
+        BinOp::Rem if b == 0 => return Err("remainder by zero"),
+        BinOp::Rem => u(a)? % u(b)?,
+        BinOp::BitAnd => bits(a) & bits(b),
+        BinOp::BitOr => bits(a) | bits(b),
+        BinOp::BitXor => bits(a) ^ bits(b),
+        BinOp::Shl => u(a)? << shift(b)?,
+        BinOp::Shr => u(a)? >> shift(b)?,
+        BinOp::And | BinOp::Or => return Err("invalid integer operator"),
+    };
+    Ok(HotVal::from_u64(r))
+}
+
+/// Unary `-` on one of the engine's integers: a value above `i64::MAX` is unsigned, and
+/// negating `i64::MIN` overflows, as in Rust.
+pub(crate) fn int_neg(v: i128) -> Result<HotVal, &'static str> {
+    i64::try_from(v)
+        .ok()
+        .and_then(i64::checked_neg)
+        .map(HotVal::Int)
+        .ok_or("attempt to negate with overflow")
+}
+
+/// `!` on one of the engine's integers (on its bits; a value above `i64::MAX` is a `u64`).
+pub(crate) fn int_not(v: i128) -> HotVal {
+    match i64::try_from(v) {
+        Ok(i) => HotVal::Int(!i),
+        Err(_) => HotVal::from_u64(!(v as u64)),
+    }
+}
+
+/// The integer `v` (in the engine's range by construction).
+pub(crate) fn int_val(v: i128) -> HotVal {
+    HotVal::from_i128(v).unwrap_or(HotVal::Int(v as i64))
+}
+
+/// Whether `name` is a primitive integer type.
+pub(crate) fn is_int_type(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+    )
+}
+
+/// `MIN`, `MAX` and `BITS` of a primitive integer type (`u64::MAX`, `std::i32::MIN`), when
+/// `segs` names one: its value, or why the engine cannot hold it.
+pub(crate) fn int_type_const(segs: &[String]) -> Option<Result<HotVal, String>> {
+    let [prefix @ .., ty, name] = segs else {
+        return None;
+    };
+    if !is_int_type(ty) || !matches!(prefix, [] | [_]) {
+        return None;
+    }
+    if let [p] = prefix {
+        if p != "std" && p != "core" {
+            return None;
+        }
+    }
+    let (min, max, bits): (i128, u128, i64) = match ty.as_str() {
+        "i8" => (i8::MIN.into(), i8::MAX as u128, 8),
+        "i16" => (i16::MIN.into(), i16::MAX as u128, 16),
+        "i32" => (i32::MIN.into(), i32::MAX as u128, 32),
+        "i64" | "isize" => (i64::MIN.into(), i64::MAX as u128, 64),
+        "i128" => (i128::MIN, i128::MAX as u128, 128),
+        "u8" => (0, u8::MAX.into(), 8),
+        "u16" => (0, u16::MAX.into(), 16),
+        "u32" => (0, u32::MAX.into(), 32),
+        "u64" | "usize" => (0, u64::MAX.into(), 64),
+        _ => (0, u128::MAX, 128),
+    };
+    let what = format!("{ty}::{name}");
+    Some(match name.as_str() {
+        "MIN" => HotVal::from_i128(min).ok_or_else(|| wide_int_error(&what)),
+        "MAX" => i128::try_from(max)
+            .ok()
+            .and_then(HotVal::from_i128)
+            .ok_or_else(|| wide_int_error(&what)),
+        "BITS" => Ok(HotVal::Int(bits)),
+        _ => return None,
+    })
+}
+
+/// An `as` cast of plain data to type `ty`, as Rust does it: integer to integer truncates to
+/// the target width (or extends it), float to integer saturates. `Ok(None)` when `ty` is not a
+/// number type (the value is kept as it is).
+pub(crate) fn cast_hot(h: &HotVal, ty: &str) -> Result<Option<HotVal>, String> {
+    let cannot = || format!("cannot cast {} to `{ty}`", h.type_name());
+    if matches!(ty, "f32" | "f64") {
+        return h
+            .as_float()
+            .map(|f| Some(HotVal::Float(f)))
+            .ok_or_else(cannot);
+    }
+    if !is_int_type(ty) {
+        return Ok(None);
+    }
+    let v: i128 = match h {
+        HotVal::Float(f) => {
+            let f = *f;
+            let out = match ty {
+                "i8" => HotVal::Int(i64::from(f as i8)),
+                "i16" => HotVal::Int(i64::from(f as i16)),
+                "i32" => HotVal::Int(i64::from(f as i32)),
+                "i64" | "isize" => HotVal::Int(f as i64),
+                "u8" => HotVal::Int(i64::from(f as u8)),
+                "u16" => HotVal::Int(i64::from(f as u16)),
+                "u32" => HotVal::Int(i64::from(f as u32)),
+                "u64" | "usize" => HotVal::from_u64(f as u64),
+                "i128" => HotVal::from_i128(f as i128)
+                    .ok_or_else(|| wide_int_error(&format!("{f} as {ty}")))?,
+                _ => i128::try_from(f as u128)
+                    .ok()
+                    .and_then(HotVal::from_i128)
+                    .ok_or_else(|| wide_int_error(&format!("{f} as {ty}")))?,
+            };
+            return Ok(Some(out));
+        }
+        HotVal::Bool(b) => i128::from(*b),
+        HotVal::Char(c) => i128::from(u32::from(*c)),
+        other => other.int_value().ok_or_else(cannot)?,
+    };
+    // The low 64 bits, as `as` reads them.
+    let bits = v as u64;
+    Ok(Some(match ty {
+        "i8" => HotVal::Int(i64::from(bits as i8)),
+        "i16" => HotVal::Int(i64::from(bits as i16)),
+        "i32" => HotVal::Int(i64::from(bits as i32)),
+        "i64" | "isize" => HotVal::Int(bits as i64),
+        "u8" => HotVal::Int(i64::from(bits as u8)),
+        "u16" => HotVal::Int(i64::from(bits as u16)),
+        "u32" => HotVal::Int(i64::from(bits as u32)),
+        "u64" | "usize" => HotVal::from_u64(bits),
+        "i128" => int_val(v),
+        _ if v < 0 => return Err(wide_int_error(&format!("{v} as {ty}"))),
+        _ => int_val(v),
+    }))
+}
+
 pub(crate) fn apply_binop<B: UiBackend>(
     backend: &B,
     op: BinOp,
@@ -1834,9 +2074,9 @@ pub(crate) fn apply_binop<B: UiBackend>(
             rhs.kind_name()
         ));
     };
-    if let (HotVal::Int(a), HotVal::Int(b)) = (l, r) {
-        if let Some(res) = int_binop(op, *a, *b) {
-            return res.map(RtVal::Data).map_err(String::from);
+    if !matches!(op, BinOp::And | BinOp::Or) {
+        if let (Some(a), Some(b)) = (l.int_value(), r.int_value()) {
+            return int_op(op, a, b).map(RtVal::Data).map_err(String::from);
         }
     }
     if matches!(l, HotVal::Opaque(_)) || matches!(r, HotVal::Opaque(_)) {
@@ -1977,45 +2217,9 @@ pub(crate) fn cast_val<B: UiBackend>(v: RtVal<B>, ty: &str) -> Result<RtVal<B>, 
     let Some(h) = v.as_hot() else {
         return Err(format!("cannot cast {} to `{ty}`", v.kind_name()));
     };
-    match ty {
-        "f32" | "f64" => h
-            .as_float()
-            .map(|f| RtVal::Data(HotVal::Float(f)))
-            .ok_or_else(|| format!("cannot cast {} to `{ty}`", h.type_name())),
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
-            let i = match h {
-                HotVal::Int(i) => *i,
-                HotVal::Float(f) => {
-                    // Float to integer saturates at the target's bounds, as in Rust.
-                    let f = *f;
-                    return Ok(RtVal::Data(HotVal::Int(match ty {
-                        "i8" => f as i8 as i64,
-                        "i16" => f as i16 as i64,
-                        "i32" => f as i32 as i64,
-                        "u8" => f as u8 as i64,
-                        "u16" => f as u16 as i64,
-                        "u32" => f as u32 as i64,
-                        "u64" | "usize" => (f as u64).min(i64::MAX as u64) as i64,
-                        _ => f as i64,
-                    })));
-                }
-                HotVal::Bool(b) => i64::from(*b),
-                HotVal::Char(c) => *c as i64,
-                _ => return Err(format!("cannot cast {} to `{ty}`", h.type_name())),
-            };
-            // Integer to integer truncates to the target width, as in Rust. Values are 64-bit,
-            // so a `u64` above `i64::MAX` cannot be represented and keeps its bits.
-            Ok(RtVal::Data(HotVal::Int(match ty {
-                "i8" => i as i8 as i64,
-                "i16" => i as i16 as i64,
-                "i32" => i as i32 as i64,
-                "u8" => i as u8 as i64,
-                "u16" => i as u16 as i64,
-                "u32" => i as u32 as i64,
-                _ => i,
-            })))
-        }
-        _ => Ok(v),
+    match cast_hot(h, ty)? {
+        Some(out) => Ok(RtVal::Data(out)),
+        None => Ok(v),
     }
 }
 
@@ -2062,19 +2266,17 @@ pub(crate) fn format_rt_val<B: UiBackend>(val: &RtVal<B>, spec: &FmtArg) -> Stri
 /// `!` (`neg` false) or unary `-` (`neg` true) on a value. Negating `i64::MIN` is an overflow
 /// error, as in Rust's debug builds.
 pub(crate) fn apply_unary<B: UiBackend>(neg: bool, v: &RtVal<B>) -> Result<RtVal<B>, String> {
+    let int = v.as_hot().and_then(HotVal::int_value);
     if neg {
-        match v.as_hot() {
-            Some(HotVal::Int(i)) => i
-                .checked_neg()
-                .map(|n| RtVal::Data(HotVal::Int(n)))
-                .ok_or_else(|| "attempt to negate with overflow".to_string()),
-            Some(HotVal::Float(f)) => Ok(RtVal::Data(HotVal::Float(-f))),
+        match (v.as_hot(), int) {
+            (_, Some(i)) => int_neg(i).map(RtVal::Data).map_err(String::from),
+            (Some(HotVal::Float(f)), _) => Ok(RtVal::Data(HotVal::Float(-f))),
             _ => Err(format!("cannot negate {}", v.kind_name())),
         }
     } else {
-        match v.as_hot() {
-            Some(HotVal::Bool(b)) => Ok(RtVal::Data(HotVal::Bool(!b))),
-            Some(HotVal::Int(i)) => Ok(RtVal::Data(HotVal::Int(!i))),
+        match (v.as_hot(), int) {
+            (Some(HotVal::Bool(b)), _) => Ok(RtVal::Data(HotVal::Bool(!b))),
+            (_, Some(i)) => Ok(RtVal::Data(int_not(i))),
             _ => Err(format!("cannot apply `!` to {}", v.kind_name())),
         }
     }

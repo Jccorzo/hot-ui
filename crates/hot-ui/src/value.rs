@@ -149,7 +149,10 @@ pub enum HotVal {
     Unit,
     /// A `bool`.
     Bool(bool),
-    /// Any integer type, widened.
+    /// Any integer type, widened, from `i64::MIN` to `i64::MAX`. An unsigned value above
+    /// `i64::MAX` (a `u64`, `usize` or `u128`) does not fit here: build it with
+    /// [`HotVal::from_u64`] or [`HotVal::from_i128`], and read any integer with
+    /// [`HotVal::as_i128`] or [`HotVal::as_u64`].
     Int(i64),
     /// `f32` or `f64`, widened.
     Float(f64),
@@ -236,6 +239,65 @@ impl HotVal {
         HotVal::Opaque(OpaqueVal::new(v))
     }
 
+    /// The integer `v`: an `Int` when it fits in `i64`, otherwise the engine's form for an
+    /// unsigned value above `i64::MAX` (which [`HotVal::as_u64`] and [`HotVal::as_i128`] read,
+    /// and which prints, compares and computes as that number).
+    pub fn from_u64(v: u64) -> Self {
+        match i64::try_from(v) {
+            Ok(i) => HotVal::Int(i),
+            Err(_) => HotVal::Opaque(OpaqueVal::new(WideUint(v))),
+        }
+    }
+
+    /// The integer `v`, when it is one the engine holds (from `i64::MIN` to `u64::MAX`).
+    pub fn from_i128(v: i128) -> Option<Self> {
+        if let Ok(i) = i64::try_from(v) {
+            return Some(HotVal::Int(i));
+        }
+        u64::try_from(v).ok().map(HotVal::from_u64)
+    }
+
+    /// The value of an integer (`Int`, or an unsigned integer above `i64::MAX`), or of a `Float`
+    /// with no fraction that is in that range.
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            HotVal::Int(i) => Some(i128::from(*i)),
+            HotVal::Float(f) if f.fract() == 0.0 => {
+                let v = *f as i128;
+                (v >= i128::from(i64::MIN) && v <= i128::from(u64::MAX) && v as f64 == *f)
+                    .then_some(v)
+            }
+            _ => self.wide_uint().map(i128::from),
+        }
+    }
+
+    /// The value of a non-negative integer as a `u64` (see [`HotVal::as_i128`]).
+    pub fn as_u64(&self) -> Option<u64> {
+        self.as_i128().and_then(|v| u64::try_from(v).ok())
+    }
+
+    /// The value when this is an integer (an `Int`, or an unsigned integer above `i64::MAX`):
+    /// a `Float` is not one.
+    pub(crate) fn int_value(&self) -> Option<i128> {
+        match self {
+            HotVal::Int(i) => Some(i128::from(*i)),
+            _ => self.wide_uint().map(i128::from),
+        }
+    }
+
+    /// Whether this is an integer of any width.
+    pub(crate) fn is_int(&self) -> bool {
+        matches!(self, HotVal::Int(_)) || self.wide_uint().is_some()
+    }
+
+    /// The value of an unsigned integer above `i64::MAX`.
+    fn wide_uint(&self) -> Option<u64> {
+        match self {
+            HotVal::Opaque(o) => o.downcast_ref::<WideUint>().map(|w| w.0),
+            _ => None,
+        }
+    }
+
     /// The text of a `Str`, `None` otherwise.
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -252,7 +314,8 @@ impl HotVal {
         }
     }
 
-    /// The value of an `Int` (or a `Float` with no fraction).
+    /// The value of an `Int` (or a `Float` with no fraction). An integer above `i64::MAX` has
+    /// no `i64` value: read it with [`HotVal::as_i128`] or [`HotVal::as_u64`].
     pub fn as_int(&self) -> Option<i64> {
         match self {
             HotVal::Int(i) => Some(*i),
@@ -266,7 +329,7 @@ impl HotVal {
         match self {
             HotVal::Float(f) => Some(*f),
             HotVal::Int(i) => Some(*i as f64),
-            _ => None,
+            _ => self.wide_uint().map(|u| u as f64),
         }
     }
 
@@ -354,6 +417,7 @@ impl HotVal {
             HotVal::Opt(_) => "Option",
             HotVal::Struct { .. } => "struct",
             HotVal::Enum { .. } => "enum",
+            HotVal::Opaque(_) if self.is_int() => "integer",
             HotVal::Opaque(_) => "host value",
         }
     }
@@ -373,7 +437,10 @@ impl HotVal {
             }
             HotVal::Char(c) => c.to_string(),
             HotVal::Str(s) => s.to_string(),
-            other => format!("{other:?}"),
+            other => match other.wide_uint() {
+                Some(u) => u.to_string(),
+                None => format!("{other:?}"),
+            },
         }
     }
 }
@@ -423,7 +490,10 @@ impl fmt::Debug for HotVal {
                     s.finish()
                 }
             },
-            HotVal::Opaque(o) => write!(f, "<{}>", o.type_name()),
+            HotVal::Opaque(o) => match self.wide_uint() {
+                Some(u) => write!(f, "{u}"),
+                None => write!(f, "<{}>", o.type_name()),
+            },
         }
     }
 }
@@ -455,7 +525,14 @@ impl PartialEq for HotVal {
                     fields: f2,
                 },
             ) => (t1.is_empty() || t2.is_empty() || t1 == t2) && v1 == v2 && f1 == f2,
-            (Opaque(a), Opaque(b)) => a.same(b),
+            (Opaque(a), Opaque(b)) => match (self.wide_uint(), other.wide_uint()) {
+                (Some(x), Some(y)) => x == y,
+                _ => a.same(b),
+            },
+            // An integer above `i64::MAX` against a float, as `Int` against a float.
+            (Opaque(_), Float(_)) | (Float(_), Opaque(_)) => {
+                matches!((self.as_float(), other.as_float()), (Some(a), Some(b)) if a == b)
+            }
             _ => false,
         }
     }
@@ -469,6 +546,14 @@ impl PartialOrd for HotVal {
             (Float(_) | Int(_), Float(_) | Int(_)) => {
                 self.as_float()?.partial_cmp(&other.as_float()?)
             }
+            _ if self.is_int() && other.is_int() => {
+                self.int_value()?.partial_cmp(&other.int_value()?)
+            }
+            (Float(_) | Int(_) | Opaque(_), Float(_) | Int(_) | Opaque(_))
+                if self.as_float().is_some() && other.as_float().is_some() =>
+            {
+                self.as_float()?.partial_cmp(&other.as_float()?)
+            }
             (Str(a), Str(b)) => a.partial_cmp(b),
             (Char(a), Char(b)) => a.partial_cmp(b),
             (Bool(a), Bool(b)) => a.partial_cmp(b),
@@ -479,6 +564,12 @@ impl PartialOrd for HotVal {
         }
     }
 }
+
+/// An unsigned integer above `i64::MAX`, which [`HotVal::Int`] cannot hold. It travels as
+/// [`HotVal::Opaque`] (so `HotVal` keeps its variants); [`HotVal::from_u64`] builds it and every
+/// integer operation of the engine reads it as its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WideUint(u64);
 
 /// A host value carried through the interpreter without being looked into: an `Rc<dyn Any>`
 /// with the value's type name for messages.
@@ -588,16 +679,22 @@ macro_rules! int_value {
         }
     )*};
 }
-int_value!(i8, i16, i32, i64, isize, u8, u16, u32, usize);
+int_value!(i8, i16, i32, i64, isize, u8, u16, u32);
 
-impl HotValue for u64 {
-    fn to_hot(&self) -> HotVal {
-        HotVal::Int(*self as i64)
-    }
-    fn from_hot(v: &HotVal) -> Option<Self> {
-        v.as_int().map(|i| i as u64)
-    }
+macro_rules! wide_int_value {
+    ($($t:ty),*) => {$(
+        impl HotValue for $t {
+            fn to_hot(&self) -> HotVal {
+                HotVal::from_i128(*self as i128)
+                    .expect("a value of a type of at most 64 bits fits the engine's integers")
+            }
+            fn from_hot(v: &HotVal) -> Option<Self> {
+                v.as_i128().and_then(|i| <$t>::try_from(i).ok())
+            }
+        }
+    )*};
 }
+wide_int_value!(u64, usize);
 
 impl HotValue for f32 {
     fn to_hot(&self) -> HotVal {

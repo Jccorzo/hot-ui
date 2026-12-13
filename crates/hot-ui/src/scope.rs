@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ir::{BinOp, ExprIr, ExprKind, HotFnIr, LitIr, Span, UnOp};
+use crate::rt;
 use crate::types::{TypeDecl, TypeHint};
+use crate::value::HotVal;
 
 /// Why an item of a file cannot be interpreted, and where. Recorded when the file is reloaded;
 /// reported only when a run actually uses the item.
@@ -453,15 +455,9 @@ fn fold_expr(
             Some(k) => lookup(&k)?,
             None => None,
         },
-        ExprKind::Unary { op, expr } => match (op, fold_expr(expr, lookup)?) {
-            (UnOp::Neg, Some(LitIr::Int(i))) => Some(LitIr::Int(
-                i.checked_neg()
-                    .ok_or_else(|| "overflow in const arithmetic".to_string())?,
-            )),
-            (UnOp::Neg, Some(LitIr::Float(f))) => Some(LitIr::Float(-f)),
-            (UnOp::Not, Some(LitIr::Bool(b))) => Some(LitIr::Bool(!b)),
-            (UnOp::Not, Some(LitIr::Int(i))) => Some(LitIr::Int(!i)),
-            _ => None,
+        ExprKind::Unary { op, expr } => match fold_expr(expr, lookup)? {
+            Some(l) => fold_unary(*op, &l)?,
+            None => None,
         },
         ExprKind::Binary { op, lhs, rhs } => {
             let (Some(l), Some(r)) = (fold_expr(lhs, lookup)?, fold_expr(rhs, lookup)?) else {
@@ -477,74 +473,60 @@ fn fold_expr(
     })
 }
 
-fn fold_cast(v: LitIr, ty: &str) -> Option<LitIr> {
-    match ty {
-        "f32" | "f64" => match v {
-            LitIr::Int(i) => Some(LitIr::Float(i as f64)),
-            LitIr::Float(f) => Some(LitIr::Float(f)),
-            _ => None,
+const CONST_OVERFLOW: &str = "overflow in const arithmetic";
+
+/// Unary `-` and `!` on a folded literal, as the VM computes them.
+fn fold_unary(op: UnOp, l: &LitIr) -> Result<Option<LitIr>, String> {
+    let v = l.value();
+    Ok(match (op, &v) {
+        (UnOp::Neg, HotVal::Float(f)) => Some(LitIr::Float(-f)),
+        (UnOp::Not, HotVal::Bool(b)) => Some(LitIr::Bool(!b)),
+        (UnOp::Neg, _) => match v.int_value() {
+            Some(i) => LitIr::of_value(&rt::int_neg(i).map_err(|_| CONST_OVERFLOW.to_string())?),
+            None => None,
         },
-        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize" => {
-            match v {
-                LitIr::Int(i) => Some(LitIr::Int(i)),
-                LitIr::Float(f) => Some(LitIr::Int(f as i64)),
-                LitIr::Bool(b) => Some(LitIr::Int(i64::from(b))),
-                LitIr::Char(c) => Some(LitIr::Int(i64::from(u32::from(c)))),
-                LitIr::Str(_) => None,
-            }
-        }
+        (UnOp::Not, _) => v.int_value().and_then(|i| LitIr::of_value(&rt::int_not(i))),
         _ => None,
+    })
+}
+
+/// An `as` cast of a folded literal, as the VM computes it. A cast the VM refuses is left to
+/// run where the const is used, which reports it there.
+fn fold_cast(v: LitIr, ty: &str) -> Option<LitIr> {
+    match rt::cast_hot(&v.value(), ty) {
+        Ok(Some(out)) => LitIr::of_value(&out),
+        Ok(None) | Err(_) => None,
     }
 }
 
+/// A binary operator on two folded literals, as the VM computes it.
 fn fold_binop(op: BinOp, l: &LitIr, r: &LitIr) -> Result<Option<LitIr>, String> {
-    let overflow = || "overflow in const arithmetic".to_string();
-    Ok(Some(match (l, r) {
-        (LitIr::Int(a), LitIr::Int(b)) => {
-            let (a, b) = (*a, *b);
-            match op {
-                BinOp::Add => LitIr::Int(a.checked_add(b).ok_or_else(overflow)?),
-                BinOp::Sub => LitIr::Int(a.checked_sub(b).ok_or_else(overflow)?),
-                BinOp::Mul => LitIr::Int(a.checked_mul(b).ok_or_else(overflow)?),
-                BinOp::Div | BinOp::Rem if b == 0 => {
-                    return Err("division by zero in const arithmetic".into())
-                }
-                BinOp::Div => LitIr::Int(a.checked_div(b).ok_or_else(overflow)?),
-                BinOp::Rem => LitIr::Int(a.checked_rem(b).ok_or_else(overflow)?),
-                BinOp::BitAnd => LitIr::Int(a & b),
-                BinOp::BitOr => LitIr::Int(a | b),
-                BinOp::BitXor => LitIr::Int(a ^ b),
-                BinOp::Shl | BinOp::Shr => {
-                    let s = u32::try_from(b).map_err(|_| overflow())?;
-                    LitIr::Int(if op == BinOp::Shl {
-                        a.checked_shl(s).ok_or_else(overflow)?
-                    } else {
-                        a.checked_shr(s).ok_or_else(overflow)?
-                    })
-                }
-                BinOp::Eq => LitIr::Bool(a == b),
-                BinOp::Ne => LitIr::Bool(a != b),
-                BinOp::Lt => LitIr::Bool(a < b),
-                BinOp::Le => LitIr::Bool(a <= b),
-                BinOp::Gt => LitIr::Bool(a > b),
-                BinOp::Ge => LitIr::Bool(a >= b),
-                BinOp::And | BinOp::Or => return Ok(None),
-            }
+    let (lv, rv) = (l.value(), r.value());
+    if let (Some(a), Some(b)) = (lv.int_value(), rv.int_value()) {
+        if matches!(op, BinOp::And | BinOp::Or) {
+            return Ok(None);
         }
-        (LitIr::Bool(a), LitIr::Bool(b)) => LitIr::Bool(match op {
+        return match rt::int_op(op, a, b) {
+            Ok(v) => Ok(LitIr::of_value(&v)),
+            Err(m) if m.ends_with("by zero") => Err("division by zero in const arithmetic".into()),
+            Err(_) => Err(CONST_OVERFLOW.into()),
+        };
+    }
+    Ok(Some(match (&lv, &rv) {
+        (HotVal::Bool(a), HotVal::Bool(b)) => LitIr::Bool(match op {
             BinOp::And | BinOp::BitAnd => *a && *b,
             BinOp::Or | BinOp::BitOr => *a || *b,
             BinOp::BitXor | BinOp::Ne => a != b,
             BinOp::Eq => a == b,
             _ => return Ok(None),
         }),
-        (LitIr::Float(_) | LitIr::Int(_), LitIr::Float(_) | LitIr::Int(_)) => {
-            let as_f = |v: &LitIr| match v {
-                LitIr::Int(i) => *i as f64,
-                LitIr::Float(f) => *f,
-                _ => 0.0,
+        _ => {
+            let (Some(a), Some(b)) = (lv.as_float(), rv.as_float()) else {
+                return Ok(None);
             };
-            let (a, b) = (as_f(l), as_f(r));
+            if !matches!(lv, HotVal::Float(_)) && !matches!(rv, HotVal::Float(_)) {
+                return Ok(None);
+            }
             match op {
                 BinOp::Add => LitIr::Float(a + b),
                 BinOp::Sub => LitIr::Float(a - b),
@@ -560,7 +542,6 @@ fn fold_binop(op: BinOp, l: &LitIr, r: &LitIr) -> Result<Option<LitIr>, String> 
                 _ => return Ok(None),
             }
         }
-        _ => return Ok(None),
     }))
 }
 

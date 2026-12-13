@@ -435,6 +435,18 @@ impl Lower<'_> {
     fn expr(&self, e: &syn::Expr) -> LResult<ExprIr> {
         let span = span_of(e.span());
         let kind = match e {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::ByteStr(b),
+                ..
+            }) => ExprKind::Array(
+                b.value()
+                    .into_iter()
+                    .map(|byte| ExprIr {
+                        kind: ExprKind::Lit(LitIr::Int(i64::from(byte))),
+                        span,
+                    })
+                    .collect(),
+            ),
             syn::Expr::Lit(l) => ExprKind::Lit(self.lit(&l.lit)?),
             syn::Expr::Path(p) => {
                 if p.qself.is_some() {
@@ -481,9 +493,31 @@ impl Lower<'_> {
                     syn::UnOp::Deref(_) => UnOp::Deref,
                     _ => return self.err(e.span(), "unsupported unary operator"),
                 };
-                ExprKind::Unary {
-                    op,
-                    expr: Box::new(self.expr(&u.expr)?),
+                // A negated integer literal is checked against its type's negative bound, and
+                // `-9223372036854775808` is `i64::MIN` itself (its digits alone do not fit).
+                if let (
+                    UnOp::Neg,
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Int(i),
+                        ..
+                    }),
+                ) = (op, &*u.expr)
+                {
+                    match self.int_lit(i, true, e.span())? {
+                        LitIr::Int(v) if v < 0 && v != i64::MIN => ExprKind::Unary {
+                            op,
+                            expr: Box::new(ExprIr {
+                                kind: ExprKind::Lit(LitIr::Int(-v)),
+                                span: span_of(i.span()),
+                            }),
+                        },
+                        lit => ExprKind::Lit(lit),
+                    }
+                } else {
+                    ExprKind::Unary {
+                        op,
+                        expr: Box::new(self.expr(&u.expr)?),
+                    }
                 }
             }
             syn::Expr::Reference(r) => ExprKind::Ref(Box::new(self.expr(&r.expr)?)),
@@ -986,8 +1020,11 @@ impl Lower<'_> {
                             expr,
                             ..
                         })) => match &**expr {
+                            syn::Expr::Lit(syn::ExprLit {
+                                lit: syn::Lit::Int(i),
+                                ..
+                            }) => Ok(Some(self.int_lit(i, true, i.span())?)),
                             syn::Expr::Lit(l) => Ok(Some(match self.lit(&l.lit)? {
-                                LitIr::Int(i) => LitIr::Int(-i),
                                 LitIr::Float(f) => LitIr::Float(-f),
                                 other => other,
                             })),
@@ -1017,18 +1054,100 @@ impl Lower<'_> {
 
     fn lit(&self, l: &syn::Lit) -> LResult<LitIr> {
         Ok(match l {
-            syn::Lit::Int(i) => match i.base10_parse::<i64>() {
-                Ok(v) => LitIr::Int(v),
-                Err(e) => return self.err(l.span(), format!("integer literal: {e}")),
-            },
-            syn::Lit::Float(f) => match f.base10_parse::<f64>() {
-                Ok(v) => LitIr::Float(v),
-                Err(e) => return self.err(l.span(), format!("float literal: {e}")),
-            },
+            syn::Lit::Int(i) => return self.int_lit(i, false, i.span()),
+            syn::Lit::Float(f) => {
+                let v = match f.base10_parse::<f64>() {
+                    Ok(v) => v,
+                    Err(e) => return self.err(l.span(), format!("float literal: {e}")),
+                };
+                let ty = if f.suffix() == "f32" { "f32" } else { "f64" };
+                let fits = if ty == "f32" {
+                    v.abs() <= f64::from(f32::MAX)
+                } else {
+                    v.is_finite()
+                };
+                if !fits {
+                    return self.err(
+                        l.span(),
+                        format!(
+                            "literal out of range for `{ty}`: the literal `{}` does not fit \
+                             into the type `{ty}`",
+                            f.token()
+                        ),
+                    );
+                }
+                LitIr::Float(v)
+            }
             syn::Lit::Str(s) => LitIr::Str(s.value()),
             syn::Lit::Bool(b) => LitIr::Bool(b.value),
             syn::Lit::Char(c) => LitIr::Char(c.value()),
+            syn::Lit::Byte(b) => LitIr::Int(i64::from(b.value())),
             _ => return self.err(l.span(), "this literal is not supported"),
+        })
+    }
+
+    /// An integer literal (negated when `negated`, or when its digits carry the sign, as a
+    /// pattern's do), checked against the range of its suffix's type and against the integers
+    /// the engine holds (`i64::MIN` to `u64::MAX`). An unsuffixed literal takes the type the
+    /// code around it gives it, which the engine does not know, so only the second check applies.
+    fn int_lit(&self, i: &syn::LitInt, negated: bool, at: PmSpan) -> LResult<LitIr> {
+        let digits = i.base10_digits();
+        let (negated, digits) = match digits.strip_prefix('-') {
+            Some(rest) => (!negated, rest),
+            None => (negated, digits),
+        };
+        let text = format!("{}{}", if negated { "-" } else { "" }, i.token());
+        let Ok(magnitude) = digits.parse::<u128>() else {
+            return self.err(at, format!("integer literal is too large: `{text}`"));
+        };
+        let suffix = i.suffix();
+        let bounds: Option<(u128, u128)> = match suffix {
+            "i8" => Some((i8::MAX as u128, 1 << 7)),
+            "i16" => Some((i16::MAX as u128, 1 << 15)),
+            "i32" => Some((i32::MAX as u128, 1 << 31)),
+            "i64" | "isize" => Some((i64::MAX as u128, 1 << 63)),
+            "i128" => Some((i128::MAX as u128, 1 << 127)),
+            "u8" => Some((u8::MAX.into(), 0)),
+            "u16" => Some((u16::MAX.into(), 0)),
+            "u32" => Some((u32::MAX.into(), 0)),
+            "u64" | "usize" => Some((u64::MAX.into(), 0)),
+            "u128" => Some((u128::MAX, 0)),
+            _ => None,
+        };
+        if let Some((max, min_magnitude)) = bounds {
+            if negated && suffix.starts_with('u') {
+                return self.err(
+                    at,
+                    format!("cannot apply unary operator `-` to type `{suffix}`: `{text}`"),
+                );
+            }
+            let limit = if negated { min_magnitude } else { max };
+            if magnitude > limit {
+                let range = if suffix.starts_with('u') {
+                    format!("0..={max}")
+                } else {
+                    format!("-{min_magnitude}..={max}")
+                };
+                return self.err(
+                    at,
+                    format!(
+                        "literal out of range for `{suffix}`: the literal `{text}` does not fit \
+                         into the type `{suffix}` whose range is `{range}`"
+                    ),
+                );
+            }
+        }
+        let domain = i128::from(i64::MIN)..=i128::from(u64::MAX);
+        let value = i128::try_from(magnitude)
+            .ok()
+            .map(|m| if negated { -m } else { m })
+            .filter(|v| domain.contains(v));
+        let Some(value) = value else {
+            return self.err(at, crate::rt::wide_int_error(&text));
+        };
+        Ok(match i64::try_from(value) {
+            Ok(v) => LitIr::Int(v),
+            Err(_) => LitIr::UInt(value as u64),
         })
     }
 }

@@ -13,7 +13,7 @@
 //!
 //! | Declared type | [`HotVal`] |
 //! | --- | --- |
-//! | integers of any width | `Int` (a `u64`, `usize` or `u128` above `i64::MAX` keeps its bits, as `as u64` does in the VM) |
+//! | integers of any width | `Int`; a `u64`, `usize` or `u128` above `i64::MAX` is the integer [`HotVal::from_u64`] builds (read it with [`HotVal::as_u64`]) |
 //! | `f32`, `f64` | `Float` |
 //! | `String`, `&str`, `Rc<str>` .. | `Str` |
 //! | `Vec<T>`, `[T; N]` | `List` |
@@ -24,8 +24,8 @@
 //! | a struct with named fields | `Struct` |
 //! | a tuple struct, a unit struct, an enum | `Enum` (as the VM builds them) |
 //!
-//! `u128` and `i128` values must fit the 64 bits interpreted integers hold; a larger one in the
-//! input is an error, not a wrapped value.
+//! Interpreted integers run from `i64::MIN` to `u64::MAX`: a `u128` or `i128` value outside that
+//! range in the input is an error, not a wrapped value.
 //!
 //! Decoding reads untrusted input: every failure is a [`WireError`], never a panic, and
 //! [`WireLimits`] bounds the input size, the nesting depth, each collection's length and the
@@ -256,7 +256,10 @@ impl fmt::Display for WireError {
             WireError::OutOfRange { path, ty, value } => {
                 write!(f, "{}{value} does not fit `{ty}`", at(path))?;
                 if ty == "u128" || ty == "i128" {
-                    write!(f, " in the 64 bits interpreted integers hold")?;
+                    write!(
+                        f,
+                        " in the 64 bits interpreted integers hold (from `i64::MIN` to `u64::MAX`)"
+                    )?;
                 }
                 Ok(())
             }
@@ -701,6 +704,7 @@ fn describe(v: &HotVal) -> String {
         HotVal::Enum { ty, variant, .. } if ty.is_empty() => format!("`{variant}`"),
         HotVal::Enum { ty, variant, .. } => format!("`{ty}::{variant}`"),
         HotVal::Int(i) => format!("integer {i}"),
+        other if other.is_int() => format!("integer {}", other.display()),
         HotVal::Str(s) => format!("string {:?}", &**s),
         other => other.type_name().to_string(),
     }
@@ -924,7 +928,7 @@ impl<'a> Enc<'a> {
                 None => Err(self.mismatch::<S>(format!("`{}`", hint.display()))),
             },
             TypeHint::Int { bits } => {
-                let Some(i) = v.as_int() else {
+                let Some(i) = v.as_i128() else {
                     return Err(self.mismatch::<S>(format!("`{}`", hint.display())));
                 };
                 let range = || {
@@ -938,12 +942,12 @@ impl<'a> Enc<'a> {
                     8 => s.serialize_i8(i8::try_from(i).map_err(|_| range())?),
                     16 => s.serialize_i16(i16::try_from(i).map_err(|_| range())?),
                     32 => s.serialize_i32(i32::try_from(i).map_err(|_| range())?),
-                    128 => s.serialize_i128(i128::from(i)),
-                    _ => s.serialize_i64(i),
+                    128 => s.serialize_i128(i),
+                    _ => s.serialize_i64(i64::try_from(i).map_err(|_| range())?),
                 }
             }
             TypeHint::UInt { bits } => {
-                let Some(i) = v.as_int() else {
+                let Some(i) = v.as_i128() else {
                     return Err(self.mismatch::<S>(format!("`{}`", hint.display())));
                 };
                 let range = || {
@@ -957,9 +961,8 @@ impl<'a> Enc<'a> {
                     8 => s.serialize_u8(u8::try_from(i).map_err(|_| range())?),
                     16 => s.serialize_u16(u16::try_from(i).map_err(|_| range())?),
                     32 => s.serialize_u32(u32::try_from(i).map_err(|_| range())?),
-                    // An integer above `i64::MAX` is held by its bits, as `as u64` does.
-                    128 => s.serialize_u128(u128::from(i as u64)),
-                    _ => s.serialize_u64(i as u64),
+                    128 => s.serialize_u128(u128::try_from(i).map_err(|_| range())?),
+                    _ => s.serialize_u64(u64::try_from(i).map_err(|_| range())?),
                 }
             }
             TypeHint::Vec(item) => {
@@ -1356,8 +1359,7 @@ fn orderable_in(reg: &TypeRegistry, module: &str, hint: &TypeHint, depth: u32) -
     }
 }
 
-/// The order `Ord` gives two keys of the [`orderable`] type `hint` (an unsigned integer above
-/// `i64::MAX` is held by its bits, so unsigned keys compare as `u64`).
+/// The order `Ord` gives two keys of the [`orderable`] type `hint`.
 fn cmp_keys(reg: &TypeRegistry, module: &str, hint: &TypeHint, a: &HotVal, b: &HotVal) -> Ordering {
     let seq = |h: &TypeHint, xs: &[HotVal], ys: &[HotVal]| {
         for (x, y) in xs.iter().zip(ys) {
@@ -1369,7 +1371,11 @@ fn cmp_keys(reg: &TypeRegistry, module: &str, hint: &TypeHint, a: &HotVal, b: &H
         xs.len().cmp(&ys.len())
     };
     match (hint, a, b) {
-        (TypeHint::UInt { .. }, HotVal::Int(x), HotVal::Int(y)) => (*x as u64).cmp(&(*y as u64)),
+        (TypeHint::Int { .. } | TypeHint::UInt { .. }, _, _)
+            if a.int_value().is_some() && b.int_value().is_some() =>
+        {
+            a.int_value().cmp(&b.int_value())
+        }
         (TypeHint::Box(h), _, _) => cmp_keys(reg, module, h, a, b),
         (TypeHint::Vec(h) | TypeHint::Array(h, _), HotVal::List(xs), HotVal::List(ys)) => {
             seq(h, xs, ys)
@@ -1663,25 +1669,21 @@ struct Prim<'a> {
 impl Prim<'_> {
     fn int<E: de::Error>(&self, v: i128) -> Result<HotVal, E> {
         let (lo, hi): (i128, i128) = match *self.hint {
-            TypeHint::Int { bits: 0 | 64 | 128 } => (i64::MIN.into(), i64::MAX.into()),
+            TypeHint::Int { bits: 0 | 64 } => (i64::MIN.into(), i64::MAX.into()),
+            TypeHint::Int { bits: 128 } => (i64::MIN.into(), u64::MAX.into()),
             TypeHint::Int { bits } => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
             TypeHint::UInt { bits: 0 | 64 | 128 } => (0, u64::MAX.into()),
             TypeHint::UInt { bits } => (0, (1i128 << bits) - 1),
             _ => (0, -1),
         };
-        if v < lo || v > hi {
-            return Err(self.dec.fail(WireError::OutOfRange {
+        match HotVal::from_i128(v).filter(|_| v >= lo && v <= hi) {
+            Some(out) => Ok(out),
+            None => Err(self.dec.fail(WireError::OutOfRange {
                 path: String::new(),
                 ty: self.hint.display(),
                 value: v.to_string(),
-            }));
+            })),
         }
-        // An unsigned value above `i64::MAX` is held by its bits, as `as u64` does.
-        Ok(HotVal::Int(if v > i128::from(i64::MAX) {
-            v as u64 as i64
-        } else {
-            v as i64
-        }))
     }
 
     fn float<E: de::Error>(&self, f: f64) -> Result<HotVal, E> {
