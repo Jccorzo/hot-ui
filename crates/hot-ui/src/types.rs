@@ -68,6 +68,40 @@ pub enum TypeHint {
 }
 
 impl TypeHint {
+    /// The type as Rust spells it (`Vec<String>`, `Option<i64>`).
+    pub fn display(&self) -> String {
+        let int = |signed: bool, bits: u8| match bits {
+            0 if signed => "isize".to_string(),
+            0 => "usize".to_string(),
+            b if signed => format!("i{b}"),
+            b => format!("u{b}"),
+        };
+        match self {
+            TypeHint::Unit => "()".into(),
+            TypeHint::Bool => "bool".into(),
+            TypeHint::Char => "char".into(),
+            TypeHint::Int { bits } => int(true, *bits),
+            TypeHint::UInt { bits } => int(false, *bits),
+            TypeHint::Float { bits } => format!("f{bits}"),
+            TypeHint::Str => "String".into(),
+            TypeHint::Vec(h) => format!("Vec<{}>", h.display()),
+            TypeHint::Option(h) => format!("Option<{}>", h.display()),
+            TypeHint::Box(h) => format!("Box<{}>", h.display()),
+            TypeHint::Tuple(hs) => format!(
+                "({})",
+                hs.iter()
+                    .map(TypeHint::display)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            TypeHint::Array(h, n) => format!("[{}; {n}]", h.display()),
+            TypeHint::HashMap(k, v) => format!("HashMap<{}, {}>", k.display(), v.display()),
+            TypeHint::BTreeMap(k, v) => format!("BTreeMap<{}, {}>", k.display(), v.display()),
+            TypeHint::Named(path) => path.join("::"),
+            TypeHint::Other(s) => s.clone(),
+        }
+    }
+
     /// The hint for a `syn` type.
     pub fn from_syn(ty: &syn::Type) -> TypeHint {
         match ty {
@@ -367,6 +401,8 @@ pub struct TypeRegistry {
     defs: Vec<Rc<TypeDef>>,
     current: FxHashMap<(Rc<str>, Rc<str>), TypeId>,
     aliases: FxHashMap<(Rc<str>, Rc<str>), TypeHint>,
+    /// Whether a declaration was ever changed or removed (until then no value can be stale).
+    changed: bool,
 }
 
 impl TypeRegistry {
@@ -433,6 +469,7 @@ impl TypeRegistry {
         };
         if let Some(old) = self.current.get(&key) {
             self.defs[old.0 as usize].superseded.set(Some(id));
+            self.changed = true;
         }
         self.defs.push(Rc::new(TypeDef {
             id,
@@ -450,7 +487,151 @@ impl TypeRegistry {
     /// Forgets that `module` declares `name` (the declaration was removed). Old versions stay
     /// readable by id.
     pub fn remove(&mut self, module: &str, name: &str) {
-        self.current.remove(&(Rc::from(module), Rc::from(name)));
+        if self
+            .current
+            .remove(&(Rc::from(module), Rc::from(name)))
+            .is_some()
+        {
+            self.changed = true;
+        }
+    }
+
+    /// Whether `id` is the version of its type that its module declares now.
+    pub fn is_current(&self, id: TypeId) -> bool {
+        self.get(id)
+            .is_some_and(|d| self.current.get(&(d.module.clone(), d.name.clone())) == Some(&id))
+    }
+
+    /// Whether `value` holds a struct built from a version of its type that is no longer
+    /// current (changed or removed by a later upsert).
+    pub fn is_stale(&self, value: &HotVal) -> bool {
+        if !self.changed {
+            return false;
+        }
+        self.stale_in(value)
+    }
+
+    fn stale_in(&self, value: &HotVal) -> bool {
+        match value {
+            HotVal::Struct(s) => {
+                s.shape()
+                    .is_some_and(|shape| !self.is_current(TypeId(shape.type_id)))
+                    || s.fields.iter().any(|(_, v)| self.stale_in(v))
+            }
+            HotVal::List(items) => items.iter().any(|v| self.stale_in(v)),
+            HotVal::Tuple(items) => items.iter().any(|v| self.stale_in(v)),
+            HotVal::Opt(Some(v)) => self.stale_in(v),
+            HotVal::Enum { fields, .. } => match fields {
+                EnumFields::Unit => false,
+                EnumFields::Tuple(v) => v.iter().any(|x| self.stale_in(x)),
+                EnumFields::Named(v) => v.iter().any(|(_, x)| self.stale_in(x)),
+            },
+            _ => false,
+        }
+    }
+
+    /// Carries a value that outlived an upsert over to the types declared now, refusing what
+    /// cannot be carried: `Ok(None)` when nothing in it is stale, `Ok(Some(new))` when it was
+    /// migrated (fields matched by name, new fields from their defaults, removed fields
+    /// dropped), and `Err(why)` when a kept field's value no longer fits its declared type or
+    /// the struct's type was removed.
+    pub fn migrate_checked(&self, value: &HotVal) -> Result<Option<HotVal>, String> {
+        if !self.is_stale(value) {
+            return Ok(None);
+        }
+        self.migrate_strict(value).map(Some)
+    }
+
+    fn migrate_strict(&self, value: &HotVal) -> Result<HotVal, String> {
+        match value {
+            HotVal::Struct(s) => {
+                let fields = s
+                    .fields
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), self.migrate_strict(v)?)))
+                    .collect::<Result<Vec<(Rc<str>, HotVal)>, String>>()?;
+                let Some(shape) = s.shape() else {
+                    return Ok(HotVal::Struct(Rc::new(StructVal::new(
+                        s.name.clone(),
+                        fields,
+                    ))));
+                };
+                let old = TypeId(shape.type_id);
+                let new = self.latest(old);
+                let def = self
+                    .get(new)
+                    .filter(|_| self.is_current(new))
+                    .ok_or_else(|| format!("type `{}` no longer exists", shape.type_name))?;
+                let Some(new_shape) = &def.shape else {
+                    return Err(format!(
+                        "`{}` is no longer a struct with named fields",
+                        def.name
+                    ));
+                };
+                let vals = def
+                    .kind_fields()
+                    .iter()
+                    .map(|f| match fields.iter().find(|(k, _)| **k == *f.name) {
+                        Some((_, v)) if hint_fits(self, &def.module, &f.hint, v) => Ok(v.clone()),
+                        Some((_, v)) => Err(format!(
+                            "field `{}` of `{}` is now `{}`, and the kept value {} does not fit",
+                            f.name,
+                            def.name,
+                            f.hint.display(),
+                            match v {
+                                HotVal::Str(s) => format!("{:?}", &**s),
+                                v => v.display(),
+                            }
+                        )),
+                        None => f.hint.default_value(self, &def.module).ok_or_else(|| {
+                            format!(
+                                "new field `{}` of `{}` has no default value",
+                                f.name, def.name
+                            )
+                        }),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(HotVal::Struct(Rc::new(StructVal::with_shape(
+                    new_shape.clone(),
+                    vals,
+                ))))
+            }
+            HotVal::List(items) => Ok(HotVal::list(
+                items
+                    .iter()
+                    .map(|v| self.migrate_strict(v))
+                    .collect::<Result<_, _>>()?,
+            )),
+            HotVal::Opt(Some(v)) => Ok(HotVal::some(self.migrate_strict(v)?)),
+            HotVal::Tuple(items) => Ok(HotVal::tuple(
+                items
+                    .iter()
+                    .map(|v| self.migrate_strict(v))
+                    .collect::<Result<_, _>>()?,
+            )),
+            HotVal::Enum {
+                ty,
+                variant,
+                fields,
+            } => Ok(HotVal::Enum {
+                ty: ty.clone(),
+                variant: variant.clone(),
+                fields: match fields {
+                    EnumFields::Unit => EnumFields::Unit,
+                    EnumFields::Tuple(v) => EnumFields::Tuple(
+                        v.iter()
+                            .map(|x| self.migrate_strict(x))
+                            .collect::<Result<_, _>>()?,
+                    ),
+                    EnumFields::Named(v) => EnumFields::Named(
+                        v.iter()
+                            .map(|(k, x)| Ok((k.clone(), self.migrate_strict(x)?)))
+                            .collect::<Result<_, String>>()?,
+                    ),
+                },
+            }),
+            other => Ok(other.clone()),
+        }
     }
 
     /// The names of the types `module` currently declares.
@@ -603,5 +784,64 @@ impl TypeDef {
             TypeKind::Struct { fields } => fields.list(),
             TypeKind::Enum { .. } => &[],
         }
+    }
+}
+
+/// Whether `value` can stand for a value of type `hint` (declared in `module`). Types the
+/// registry cannot check (named host types, generic parameters) accept anything.
+fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) -> bool {
+    match (hint, value) {
+        (TypeHint::Unit, HotVal::Unit) => true,
+        (TypeHint::Bool, HotVal::Bool(_)) => true,
+        (TypeHint::Char, HotVal::Char(_)) => true,
+        (TypeHint::Int { .. } | TypeHint::UInt { .. }, HotVal::Int(_)) => true,
+        (TypeHint::Float { .. }, HotVal::Float(_)) => true,
+        (TypeHint::Str, HotVal::Str(_)) => true,
+        (TypeHint::Box(h), v) => hint_fits(reg, module, h, v),
+        (TypeHint::Vec(h) | TypeHint::Array(h, _), HotVal::List(items)) => {
+            items.iter().all(|v| hint_fits(reg, module, h, v))
+        }
+        (TypeHint::Option(_), HotVal::Opt(None)) => true,
+        (TypeHint::Option(h), HotVal::Opt(Some(v))) => hint_fits(reg, module, h, v),
+        (TypeHint::Tuple(hs), HotVal::Tuple(items)) => {
+            hs.len() == items.len()
+                && hs
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(h, v)| hint_fits(reg, module, h, v))
+        }
+        (TypeHint::Named(path), v) => match path.as_slice() {
+            [name] => match (reg.lookup(module, name), v) {
+                // A struct of this module: the value must be that struct (any version).
+                (Some(id), HotVal::Struct(s)) => s.shape().is_none_or(|shape| {
+                    reg.latest(TypeId(shape.type_id)) == id || *shape.type_name == **name
+                }),
+                (Some(id), HotVal::Enum { ty, .. }) => reg.get(id).is_some_and(|d| *d.name == **ty),
+                (Some(_), _) => false,
+                (None, _) => match reg
+                    .aliases
+                    .get(&(Rc::from(module), Rc::from(name.as_str())))
+                {
+                    Some(target) => hint_fits(reg, module, target, v),
+                    None => true,
+                },
+            },
+            _ => true,
+        },
+        (
+            TypeHint::Unit
+            | TypeHint::Bool
+            | TypeHint::Char
+            | TypeHint::Int { .. }
+            | TypeHint::UInt { .. }
+            | TypeHint::Float { .. }
+            | TypeHint::Str
+            | TypeHint::Vec(_)
+            | TypeHint::Array(..)
+            | TypeHint::Option(_)
+            | TypeHint::Tuple(_),
+            _,
+        ) => false,
+        _ => true,
     }
 }

@@ -1364,7 +1364,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         Ok(RtVal::Data(s.fields[i].1.clone()))
                     }
-                    None => self.fail(span, format!("unknown field `.{member}` on struct")),
+                    None if s.shape().is_none() => Err(Flow::Err(self.mk_diag(
+                        span,
+                        format!(
+                            "`{}` has no field `.{member}` in the layout the compiled code built",
+                            s.name
+                        ),
+                        Some(format!(
+                            "If `{member}` was added to `{}` in source, recompile: values the \
+                             compiled app passes in keep the layout they were compiled with.",
+                            s.name
+                        )),
+                    ))),
+                    None => self.fail(span, format!("unknown field `.{member}` on `{}`", s.name)),
                 }
             }
             RtVal::Data(HotVal::Opaque(o)) => match self.backend.opaque_field(&o, member) {
@@ -2271,6 +2283,20 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
         span: Span,
     ) -> EResult<(RtVal<B>, Option<RtVal<B>>)> {
         self.run_closure_nested(closure, args, span)
+    }
+
+    fn migrate_state(&self, value: &HotVal) -> Result<Option<HotVal>, String> {
+        let Some(shared) = self.frames.last().and_then(|f| f.module.engine()) else {
+            return Ok(None);
+        };
+        let types = shared.types.borrow();
+        types.migrate_checked(value)
+    }
+
+    fn report(&self, diag: HotDiagnostic) {
+        if let Some(f) = self.frames.last() {
+            f.module.record_error(&diag);
+        }
     }
 }
 

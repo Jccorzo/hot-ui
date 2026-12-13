@@ -309,3 +309,79 @@ fn a_runaway_loop_after_a_reload_keeps_the_previous_frame(cx: &mut TestAppContex
         hot_ui::all_diagnostics()
     );
 }
+
+/// The control deck with a keyed `DeckNote` declared in the file: `fields` is the struct's
+/// field list and `label` the expression its aria label shows.
+#[cfg(feature = "hot-ui")]
+fn deck_with_note(fields: &str, label: &str) -> String {
+    let src = deck_source()
+        .replace(
+            "    let _ = window;\n",
+            "    let note = window.use_keyed_state(\"deck-note\", cx, |_, _| DeckNote::default());\n    \
+             let note_now = note.read(cx).clone();\n    let note_cb = note.clone();\n",
+        )
+        .replace(
+            ".aria_label(\"Uplink control deck\")",
+            &format!(
+                ".aria_label({label})\n        .child(div().id(\"deck-note\").test_support().child(\"note\").on_click(move |_, _w, cx| {{ \
+                 note_cb.update(cx, |n, cx| {{ n.clicks += 1; cx.notify(); }}); }}))"
+            ),
+        );
+    format!("{src}\n#[derive(Clone, Default)]\nstruct DeckNote {{ {fields} }}\n")
+}
+
+#[cfg(feature = "hot-ui")]
+#[gpui_kit::test]
+fn keyed_state_survives_a_reload_that_adds_a_field_to_its_struct(cx: &mut TestAppContext) {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hot_ui::HotRegistry::global().reset_for_test();
+    let reload = |src: &str| {
+        hot_ui::HotRegistry::reload_file_for_test(
+            env!("CARGO_MANIFEST_DIR"),
+            "src/ui/control_deck.rs",
+            src,
+        )
+        .expect("control deck reloads")
+    };
+    reload(&deck_with_note(
+        "clicks: i64",
+        "format!(\"deck {}\", note_now.clicks)",
+    ));
+    let (window, _deck) = open_deck(cx);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("deck-note", cx);
+        window.render_frame(cx);
+        window.click("deck-note", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("meridian-control-deck").label(), Some("deck 2"));
+    })
+    .unwrap();
+
+    // The struct gains a field in the watched file: the count survives, the new field takes
+    // its default, and nothing is reported.
+    reload(&deck_with_note(
+        "clicks: i64, tag: String",
+        "format!(\"deck {} [{}]\", note_now.clicks, note_now.tag)",
+    ));
+    cx.update_window(window, |_, window, cx| {
+        window.refresh();
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("deck 2 []")
+        );
+        window.click("deck-note", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("meridian-control-deck").label(),
+            Some("deck 3 []")
+        );
+    })
+    .unwrap();
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
+}

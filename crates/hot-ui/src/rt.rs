@@ -132,6 +132,14 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
         span: Span,
     ) -> EResult<(RtVal<B>, Option<RtVal<B>>)>;
 
+    /// Carries a keyed state's value over to the types the running module declares now:
+    /// `Ok(None)` when it is current, `Ok(Some(new))` when it was migrated, `Err(why)` when it
+    /// cannot be (see [`crate::types::TypeRegistry::migrate_checked`]).
+    fn migrate_state(&self, value: &HotVal) -> Result<Option<HotVal>, String>;
+
+    /// Records a diagnostic without failing the run.
+    fn report(&self, diag: HotDiagnostic);
+
     /// Runs a closure value with `args`.
     fn call_rt_closure(
         &mut self,
@@ -505,8 +513,32 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 ))
             })?;
         let backend = rt.backend();
-        let mut ctx = rt.ctx();
-        let state = backend.use_keyed_state(&handle, init_val, &mut ctx);
+        let state = {
+            let mut ctx = rt.ctx();
+            backend.use_keyed_state(&handle, init_val.clone(), &mut ctx)
+        };
+        // A value stored before a reload that changed its type is migrated once, here, at the
+        // first read after the reload, and stored back.
+        let stored = {
+            let mut ctx = rt.ctx();
+            backend.read_state(&state, &mut ctx)
+        };
+        let replacement = match rt.migrate_state(&stored) {
+            Ok(None) => None,
+            Ok(Some(migrated)) => Some(migrated),
+            Err(why) => {
+                rt.report(rt.diag(
+                    span,
+                    format!("keyed state `{key_str}` was reset to its initializer: {why}"),
+                    Some("Its type changed in a way its stored value cannot follow.".into()),
+                ));
+                Some(init_val)
+            }
+        };
+        if let Some(value) = replacement {
+            let mut ctx = rt.ctx();
+            backend.write_state(&state, value, false, &mut ctx);
+        }
         return Ok(RtVal::State(state));
     }
     let backend = rt.backend();

@@ -3,4 +3,4 @@ Ok(())
 == tree
 div#compiled(Ledger)
 == diagnostics
-golden.rs:7:19: unknown field `.missing` on struct
+golden.rs:7:19: `Props` has no field `.missing` in the layout the compiled code built (If `missing` was added to `Props` in source, recompile: values the compiled app passes in keep the layout they were compiled with.)
