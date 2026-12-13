@@ -81,6 +81,8 @@ pub(crate) struct EngineShared {
     pub output: RefCell<Option<crate::engine::OutputSink>>,
     /// Which methods of `window` and `cx` guest code may call (all when unset).
     pub context_filter: RefCell<Option<crate::engine::ContextFilter>>,
+    /// Tasks of this engine made and not yet ended (see [`coro::HotTask`]).
+    pub live_tasks: Rc<std::cell::Cell<u32>>,
 }
 
 impl EngineShared {
@@ -98,6 +100,7 @@ impl EngineShared {
             sandboxed: std::cell::Cell::new(false),
             output: RefCell::new(None),
             context_filter: RefCell::new(None),
+            live_tasks: Rc::default(),
         }
     }
 
@@ -347,6 +350,9 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     batches: u64,
     /// This run is a step of a spawned task: `.await` of a host future suspends it.
     task: bool,
+    /// In a task step: how many tasks spawned it, one from another (0 for a task spawned
+    /// outside any task).
+    task_chain: u32,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -387,6 +393,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             fused: 0,
             batches: 0,
             task: false,
+            task_chain: 0,
         }
     }
 
@@ -2736,7 +2743,25 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 "`window.spawn` needs the window: call it where `window` is",
             );
         }
-        let task = coro::HotTask::new(c, window, span);
+        // The one place a task is made: its engine's live count and its chain are checked here.
+        let chain = if self.task { self.task_chain + 1 } else { 0 };
+        if chain >= self.limits.max_task_chain {
+            return Err(self.limit(HotEvalError::TaskChainExceeded {
+                span,
+                max: self.limits.max_task_chain,
+            }));
+        }
+        let live = c.inner.module.engine().map(|s| s.live_tasks.clone());
+        if live
+            .as_ref()
+            .is_some_and(|n| n.get() >= self.limits.max_live_tasks)
+        {
+            return Err(self.limit(HotEvalError::LiveTaskLimitExceeded {
+                span,
+                max: self.limits.max_live_tasks,
+            }));
+        }
+        let task = coro::HotTask::new(c, window, span, chain, live);
         self.alloc(128, span)?;
         Ok(RtVal::Data(HotVal::opaque(coro::TaskHandle(Rc::new(
             RefCell::new(Some(task)),
@@ -3584,6 +3609,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
     cx: &mut B::Cx,
     step: StepIn<B>,
     span: Span,
+    chain: u32,
 ) -> StepOut<B> {
     let mut vm = Vm::new(
         backend,
@@ -3595,6 +3621,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
         cx,
     );
     vm.task = true;
+    vm.task_chain = chain;
     let res = match step {
         StepIn::Start(entry) => vm.start_task(&entry, span),
         StepIn::Resume(mut co, input) => {

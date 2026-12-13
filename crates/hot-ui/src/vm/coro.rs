@@ -14,7 +14,7 @@
 //! [`crate::EvalLimits::max_callback_ops`] fuel; a step that trips a limit ends the task with a
 //! diagnostic.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -92,16 +92,44 @@ pub struct HotTask<B: UiBackend> {
     module: Rc<VmModule>,
     needs_window: bool,
     span: Span,
+    /// How many tasks spawned this one, one from another.
+    chain: u32,
+    /// Counts this task among its engine's live tasks until it ends or is dropped.
+    live: Option<LiveTask>,
+}
+
+/// One live task in its engine's count ([`crate::EvalLimits::max_live_tasks`]).
+struct LiveTask(Rc<Cell<u32>>);
+
+impl LiveTask {
+    fn new(count: Rc<Cell<u32>>) -> Self {
+        count.set(count.get().saturating_add(1));
+        LiveTask(count)
+    }
+}
+
+impl Drop for LiveTask {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
 }
 
 impl<B: UiBackend> HotTask<B> {
-    pub(crate) fn new(entry: Rc<HotClosure<B>>, needs_window: bool, span: Span) -> Self {
+    pub(crate) fn new(
+        entry: Rc<HotClosure<B>>,
+        needs_window: bool,
+        span: Span,
+        chain: u32,
+        live: Option<Rc<Cell<u32>>>,
+    ) -> Self {
         let module = entry.inner.module.clone();
         HotTask {
             state: TaskState::Created(entry),
             module,
             needs_window,
             span,
+            chain,
+            live: live.map(LiveTask::new),
         }
     }
 
@@ -131,6 +159,21 @@ impl<B: UiBackend> HotTask<B> {
     /// that already started, or resuming a suspended one without the output it waits for,
     /// fails it.
     pub fn resume(
+        &mut self,
+        backend: &B,
+        window: Option<&mut B::Window>,
+        cx: &mut B::Cx,
+        input: Option<Result<HotVal, String>>,
+    ) -> TaskStep {
+        let step = self.step(backend, window, cx, input);
+        if self.is_done() {
+            // An ended task is no longer live.
+            self.live = None;
+        }
+        step
+    }
+
+    fn step(
         &mut self,
         backend: &B,
         window: Option<&mut B::Window>,
@@ -168,7 +211,15 @@ impl<B: UiBackend> HotTask<B> {
             self.state = TaskState::Cancelled;
             return TaskStep::Cancelled;
         }
-        match run_task_step(backend, &self.module, window, cx, step, self.span) {
+        match run_task_step(
+            backend,
+            &self.module,
+            window,
+            cx,
+            step,
+            self.span,
+            self.chain,
+        ) {
             StepOut::Wait(co, fut) => {
                 self.state = TaskState::Suspended(co);
                 TaskStep::Wait(fut)
@@ -190,6 +241,7 @@ impl<B: UiBackend> HotTask<B> {
         if !self.is_done() {
             self.state = TaskState::Cancelled;
         }
+        self.live = None;
     }
 
     fn fail(&mut self, msg: &str) -> TaskStep {

@@ -48,7 +48,11 @@ struct World {
 
 impl World {
     fn new(src: &str) -> Self {
-        let mut engine = HotEngine::new(EvalLimits::DEFAULT);
+        Self::with_limits(src, EvalLimits::DEFAULT)
+    }
+
+    fn with_limits(src: &str, limits: EvalLimits) -> Self {
+        let mut engine = HotEngine::new(limits);
         engine.upsert_module("app", src).expect("compiles");
         let (backend, gates) = backend();
         World {
@@ -566,4 +570,62 @@ impl hot_ui::UiBackend for NoAsync {
     fn error_element(&self, d: &HotDiagnostic, _: &mut hot_ui::Ctx<'_, Self>) -> String {
         d.one_line()
     }
+}
+
+const MANY: &str = r#"
+pub fn start(window: &mut Window, cx: &mut App) {
+    for i in 0..5 {
+        cx.spawn(async move |cx| { let _ = fetch(i).await; }).detach();
+    }
+}
+pub fn one(window: &mut Window, cx: &mut App) {
+    cx.spawn(async move |cx| { let _ = fetch(9).await; }).detach();
+}
+"#;
+
+#[test]
+fn spawning_more_live_tasks_than_the_limit_is_a_diagnostic_at_the_spawn() {
+    let mut w = World::with_limits(MANY, EvalLimits::DEFAULT.with_max_live_tasks(3));
+    let d = w.call("start").expect_err("the fourth spawn is refused");
+    assert_eq!(
+        (d.line, d.col),
+        place_of(MANY, "cx.spawn(async move |cx| { let _ = fetch(i)")
+    );
+    assert!(d.message.contains("live tasks") && d.hint.unwrap().contains("max_live_tasks"));
+    assert_eq!(
+        w.run(),
+        3,
+        "the three tasks made before it wait on their futures"
+    );
+    assert!(w.call("one").is_err(), "still three live tasks");
+    for i in 0..3 {
+        w.open(i, Ok(HotVal::Unit));
+    }
+    assert_eq!(w.run(), 0, "they end");
+    w.call("one")
+        .expect("a task can be spawned again once others ended");
+    assert_eq!(w.run(), 1);
+}
+
+const RESPAWN: &str = r#"
+fn next(cx: &mut App, n: i64) {
+    cx.spawn(async move |cx| { next(cx, n + 1); }).detach();
+}
+pub fn start(window: &mut Window, cx: &mut App) { next(cx, 0); }
+"#;
+
+#[test]
+fn a_task_that_spawns_its_successor_forever_ends_at_the_chain_limit() {
+    let mut w = World::with_limits(RESPAWN, EvalLimits::DEFAULT.with_max_task_chain(50));
+    w.call("start").expect("starts");
+    assert_eq!(w.run(), 0, "the chain ended");
+    assert_eq!(w.cx.ended.iter().filter(|e| **e == "done").count(), 49);
+    assert_eq!(w.cx.ended.iter().filter(|e| **e == "failed").count(), 1);
+    let errors = w.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let (line, col) = place_of(RESPAWN, "cx.spawn(");
+    assert!(
+        errors[0].starts_with(&format!("app.rs:{line}:{col}:")) && errors[0].contains("task chain"),
+        "{errors:?}"
+    );
 }

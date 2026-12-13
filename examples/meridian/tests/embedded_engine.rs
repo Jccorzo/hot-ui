@@ -279,7 +279,15 @@ pub fn arm(cx: &mut App) -> i64 {
 fn arm(cx: &mut TestAppContext, engine: &HotEngine) -> Result<Option<String>, String> {
     cx.update(|cx| {
         engine
-            .call(&vm_backend(), "timer", "arm", vec![RtVal::Cx], None, None, cx)
+            .call(
+                &vm_backend(),
+                "timer",
+                "arm",
+                vec![RtVal::Cx],
+                None,
+                None,
+                cx,
+            )
             .map(|v| v.as_hot().map(|h| h.display()))
             .map_err(|d| d.one_line())
     })
@@ -300,7 +308,69 @@ fn the_embedder_decides_whether_guest_code_reaches_the_executor(cx: &mut TestApp
     closed.upsert_module("timer", TIMER).expect("compiles");
     let err = arm(cx, &closed).expect_err("refused");
     assert!(
-        err.starts_with("timer.rs:4:18:") && err.contains("`cx.background_executor()` is not allowed"),
+        err.starts_with("timer.rs:4:18:")
+            && err.contains("`cx.background_executor()` is not allowed"),
         "{err}"
     );
+}
+
+/// A task that spawns its successor, forever, and tasks that stay alive on a timer.
+const TASKS: &str = "
+use std::time::Duration;
+fn next(cx: &mut App, n: i64) {
+    cx.spawn(async move |cx| {
+        let _ = cx.update(|cx| next(cx, n + 1));
+    })
+    .detach();
+}
+pub fn respawn(cx: &mut App) -> i64 { next(cx, 0); 0 }
+pub fn sleepers(cx: &mut App) -> i64 {
+    for _ in 0..3 {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+        })
+        .detach();
+    }
+    3
+}";
+
+fn call_tasks(cx: &mut TestAppContext, engine: &HotEngine, f: &str) -> Result<i64, String> {
+    cx.update(|cx| {
+        engine
+            .call(&vm_backend(), "tasks", f, vec![RtVal::Cx], None, None, cx)
+            .map(|v| v.as_hot().and_then(HotVal::as_int).unwrap_or(-1))
+            .map_err(|d| d.one_line())
+    })
+}
+
+#[gpui_kit::test]
+fn task_limits_hold_on_gpuis_executor(cx: &mut TestAppContext) {
+    cx.update(init);
+    let limits = EvalLimits::DEFAULT
+        .with_max_task_chain(20)
+        .with_max_live_tasks(2);
+    let mut engine = HotEngine::new(limits);
+    engine.upsert_module("tasks", TASKS).expect("compiles");
+
+    // The chain of successors ends at its limit, with one diagnostic at the spawn.
+    assert_eq!(call_tasks(cx, &engine, "respawn"), Ok(0));
+    cx.run_until_parked();
+    let errors: Vec<String> = engine
+        .take_callback_errors()
+        .iter()
+        .map(|d| d.one_line())
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("tasks.rs:4:5:") && errors[0].contains("task chain"),
+        "{errors:?}"
+    );
+
+    // Two tasks wait on their timers; the third spawn is refused while they live.
+    let err = call_tasks(cx, &engine, "sleepers").expect_err("the third is refused");
+    assert!(err.contains("live tasks"), "{err}");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    let err = call_tasks(cx, &engine, "sleepers").expect_err("two at most again");
+    assert!(err.contains("live tasks"), "{err}");
 }
