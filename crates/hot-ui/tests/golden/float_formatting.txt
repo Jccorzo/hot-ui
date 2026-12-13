@@ -1,0 +1,6 @@
+== reload
+Err("golden.rs:7:27: unsupported format spec `{:e}`")
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:7:27: unsupported format spec `{:e}`

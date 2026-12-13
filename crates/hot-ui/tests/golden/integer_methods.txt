@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:7:20: unknown method `.pow()` on integer (Did you mean '.pop()'?)

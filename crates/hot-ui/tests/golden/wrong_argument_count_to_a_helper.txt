@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:7:19: hot function signature changed: compiled caller passed 1 args, source now has 2 (Recompile once after changing a #[hot_ui] function's parameters.)

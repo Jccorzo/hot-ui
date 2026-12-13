@@ -1,0 +1,12 @@
+== reload
+Ok(())
+== tree
+div#count(clicks 0)
+== diagnostics
+== events
+click count
+actions []
+repaints 1
+== tree after events
+div#count(clicks 2)
+== diagnostics after events

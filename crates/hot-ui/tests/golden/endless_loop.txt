@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:6:28: limit exceeded: render fuel (100000 operations) exhausted; an endless loop? (change `EvalLimits::max_render_ops` with `HotRegistry::set_limits` or `WatchConfig::limits` if this is not a mistake)

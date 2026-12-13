@@ -1,0 +1,14 @@
+== reload
+Ok(())
+== tree
+div#root(div#one();div#two();div#three())
+== diagnostics
+== events
+click one
+click two
+click three
+actions [Click, Select(3), Rename { next: "Ledger!" }]
+repaints 0
+== tree after events
+div#root(div#one();div#two();div#three())
+== diagnostics after events

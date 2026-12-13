@@ -1,0 +1,15 @@
+== reload
+Ok(())
+== tree
+div#deck(switch#sw(Arm);radio_group#rg-2();button_group#bg();toggle_group#tg())
+== diagnostics
+== events
+fire sw.on_change true
+fire rg-2.on_change 1
+fire bg.on_click [0, 2]
+fire tg.on_click [true, false, true]
+actions [Select(1), Select(1), Select(2), Select(2)]
+repaints 0
+== tree after events
+div#deck(switch#sw(Arm);radio_group#rg-2();button_group#bg();toggle_group#tg())
+== diagnostics after events

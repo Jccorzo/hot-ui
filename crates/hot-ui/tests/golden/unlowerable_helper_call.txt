@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:7:19: `risky` cannot run in a hot view: `unsafe` is not supported (line 2, column 21) (unannotated helpers are interpreted when they use the supported subset; move this call into compiled code or simplify the helper)

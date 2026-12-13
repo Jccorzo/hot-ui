@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:8:19: unknown method `.double()` on struct

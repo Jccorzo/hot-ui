@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:2:26: limit exceeded: call depth (more than 64 nested calls); runaway recursion? (change `EvalLimits::max_call_depth` with `HotRegistry::set_limits` or `WatchConfig::limits` if this is not a mistake)

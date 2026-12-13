@@ -1,0 +1,13 @@
+== reload
+Ok(())
+== tree
+div#bad()
+== diagnostics
+== events
+click bad
+actions []
+repaints 0
+== tree after events
+div#bad()
+== diagnostics after events
+golden.rs:11:21: division by zero

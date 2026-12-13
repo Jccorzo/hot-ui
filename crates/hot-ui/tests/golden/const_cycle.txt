@@ -1,0 +1,6 @@
+== reload
+Ok(())
+== tree
+div#compiled(Ledger)
+== diagnostics
+golden.rs:8:19: `const A` cannot be used in a hot view: it depends on itself (A -> B -> A) (line 2, column 7)
