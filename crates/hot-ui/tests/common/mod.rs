@@ -39,6 +39,9 @@ pub struct FakeCx {
     /// Tasks handed over by `.detach()`, run by [`run_tasks`].
     #[cfg(feature = "dev")]
     pub tasks: Vec<FakeTask>,
+    /// How each task [`run_tasks`] saw end did end (`done`, `failed` or `cancelled`), in order.
+    #[cfg(feature = "dev")]
+    pub ended: Vec<&'static str>,
 }
 
 /// A detached task and the host future it waits on.
@@ -52,8 +55,14 @@ pub struct FakeTask {
 /// The test backend's executor: one thread, no timers. Runs every detached task (and every
 /// task those spawn) until each has ended or waits on a host future that is not ready; returns
 /// how many tasks still wait. Tests resolve the futures by hand ([`Gate`]) and run it again.
+/// `window` is `None` once the window is gone: a task that needs it is then resumed without
+/// it, and [`hot_ui::HotTask::resume`] decides what that means.
 #[cfg(feature = "dev")]
-pub fn run_tasks(backend: &FakeBackend, window: &mut FakeWindow, cx: &mut FakeCx) -> usize {
+pub fn run_tasks(
+    backend: &FakeBackend,
+    mut window: Option<&mut FakeWindow>,
+    cx: &mut FakeCx,
+) -> usize {
     use std::task::{Context, Poll, Waker};
     let mut waiting = Vec::new();
     loop {
@@ -76,10 +85,19 @@ pub fn run_tasks(backend: &FakeBackend, window: &mut FakeWindow, cx: &mut FakeCx
                 continue;
             }
             t.started = true;
-            let win = t.task.needs_window().then_some(&mut *window);
-            if let hot_ui::TaskStep::Wait(fut) = t.task.resume(backend, win, cx, input) {
-                t.waiting = Some(fut);
-                cx.tasks.push(t);
+            let win = match window.as_deref_mut() {
+                Some(w) if t.task.needs_window() => Some(w),
+                _ => None,
+            };
+            match t.task.resume(backend, win, cx, input) {
+                hot_ui::TaskStep::Wait(fut) => {
+                    t.waiting = Some(fut);
+                    cx.tasks.push(t);
+                }
+                hot_ui::TaskStep::Done(_) => cx.ended.push("done"),
+                hot_ui::TaskStep::Failed(_) => cx.ended.push("failed"),
+                hot_ui::TaskStep::Cancelled => cx.ended.push("cancelled"),
+                _ => cx.ended.push("other"),
             }
         }
     }

@@ -135,6 +135,7 @@ pub fn render_sync_button(window: &mut Window, cx: &mut App) -> AnyElement {
 - `async fn` helpers, `async { .. }` blocks and `async` closures work anywhere in the file, and `.await` works inside them. Awaiting interpreted async code runs it on the spot; awaiting a host future (a timer, a request) suspends the task until the future is ready.
 - Inside a task, `cx.update(|cx| ..)` runs a closure in the app context, and in a window task `cx.update(|window, cx| ..)` returns `Ok(value)`, as `AsyncWindowContext::update` does. Keyed state updates (`state.update(cx, ..)`) take the task's `cx` directly.
 - A task keeps the version of the file it started in until it ends: saving the file while a task waits does not change the code it resumes in. The next task runs the new code.
+- A window task needs its window for every step. If the window closes while the task waits, the task is cancelled: the rest of it never runs, and nothing is reported, since a closed window is not an error in the file. (A compiled task would instead get `Err` from `cx.update(|window, cx| ..)`; write the task so that doing nothing is the right outcome, as `let _ = cx.update(..)` does.)
 - Each step of a task (from its start, or from one host future to the next) is one callback run with its own `max_callback_ops` of fuel. A step that trips a limit, or a host future that fails, ends the task with a diagnostic at the line where it happened, recorded like any callback error. What earlier steps did stays done.
 
 What is not supported, each reported as a diagnostic with its `file:line:col`:
@@ -144,7 +145,7 @@ What is not supported, each reported as a diagnostic with its `file:line:col`:
 - Awaiting the same future twice, calling a future as a function, and `.await` outside `async` code (a compile error, as in Rust).
 - `#[hot_ui]` functions themselves cannot be `async`: render synchronously and spawn from a callback.
 
-Your own async functions become awaitable with `HostTable::register_async_fn("api::fetch_order", |args, ctx| Ok(async move { .. }))`, or by returning `hot_ui::host_future(..)` from any host function. The future resolves to a `HotVal`, or to an error message that fails the task at its `.await`. The GPUI bridge provides `cx.background_executor().timer(duration)`; backends other than GPUI run tasks through `UiBackend::spawn`, whose default refuses with a diagnostic at the `.detach()` (see `HotTask::resume` for the executor's side).
+Your own async functions become awaitable with `HostTable::register_async_fn("api::fetch_order", |args, ctx| Ok(async move { .. }))`, or by returning `hot_ui::host_future(..)` from any host function. The future resolves to a `HotVal`, or to an error message that fails the task at its `.await`. The GPUI bridge provides `cx.background_executor().timer(duration)`; backends other than GPUI run tasks through `UiBackend::spawn`, whose default refuses with a diagnostic at the `.detach()` (see `HotTask::resume` for the executor's side: an executor that has lost a task's window resumes it without one, and the task ends cancelled).
 
 ## When a save does not parse
 

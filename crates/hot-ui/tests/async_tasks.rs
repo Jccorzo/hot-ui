@@ -1,8 +1,9 @@
 //! Interpreted async code on the test backend: `cx.spawn(async move |cx| ..).detach()` and
 //! `window.spawn(cx, ..)`, `.await` on host futures and on interpreted `async fn`s and blocks,
 //! keyed state updated from a task, a task pinned to the module version it started in, fuel per
-//! step, cancellation, and the forms that are diagnostics. The executor is `common::run_tasks`:
-//! one thread, no timers; the tests open each host future's gate by hand.
+//! step, cancellation (by hand, or of a window task whose window is gone), and the forms that
+//! are diagnostics. The executor is `common::run_tasks`: one thread, no timers; the tests open
+//! each host future's gate by hand.
 
 #![cfg(feature = "dev")]
 
@@ -40,6 +41,8 @@ struct World {
     backend: FakeBackend,
     gates: Gates,
     window: FakeWindow,
+    /// Whether the window is still open; once it is closed the executor runs without it.
+    window_open: bool,
     cx: FakeCx,
 }
 
@@ -53,6 +56,7 @@ impl World {
             backend,
             gates,
             window: FakeWindow::default(),
+            window_open: true,
             cx: FakeCx::default(),
         }
     }
@@ -74,7 +78,8 @@ impl World {
 
     /// Runs the tasks; returns how many still wait.
     fn run(&mut self) -> usize {
-        run_tasks(&self.backend, &mut self.window, &mut self.cx)
+        let window = self.window_open.then_some(&mut self.window);
+        run_tasks(&self.backend, window, &mut self.cx)
     }
 
     fn state(&self, key: &str) -> HotVal {
@@ -308,6 +313,61 @@ pub fn start(window: &mut Window, cx: &mut App) {
         "the update repainted the window"
     );
     assert!(w.errors().is_empty());
+}
+
+/// A window task with two steps after its start, each inside `cx.update(|window, cx| ..)`.
+const TWO_WINDOW_STEPS: &str = r#"
+// `fetch` is the host's async function `api::fetch`.
+pub fn start(window: &mut Window, cx: &mut App) {
+    let out = window.use_keyed_state("out", cx, |_, _| 0);
+    window
+        .spawn(cx, async move |cx| {
+            let n = fetch(1).await;
+            let _ = cx.update(|window, cx| out.update(cx, |o, _| *o = n));
+            let m = fetch(2).await;
+            let _ = cx.update(|window, cx| out.update(cx, |o, _| *o += m));
+        })
+        .detach();
+}
+"#;
+
+#[test]
+fn a_window_task_whose_window_is_gone_before_its_first_step_is_cancelled() {
+    let mut w = World::new(TWO_WINDOW_STEPS);
+    w.call("start").expect("start runs");
+    assert_eq!(w.cx.tasks.len(), 1);
+
+    // The window closes before the executor first runs the task.
+    w.window_open = false;
+    assert_eq!(w.run(), 0, "the task ended");
+    assert_eq!(w.cx.ended, vec!["cancelled"]);
+    assert!(w.gates.borrow().is_empty(), "its body never ran");
+    assert_eq!(w.state("out"), HotVal::Int(0));
+    assert!(
+        w.errors().is_empty(),
+        "a closed window is not an error in the file"
+    );
+}
+
+#[test]
+fn a_window_task_whose_window_goes_away_between_steps_is_cancelled() {
+    let mut w = World::new(TWO_WINDOW_STEPS);
+    w.call("start").expect("start runs");
+    assert_eq!(w.run(), 1);
+    w.open(0, Ok(HotVal::Int(5)));
+    assert_eq!(w.run(), 1, "the second step waits on `fetch(2)`");
+    assert_eq!(w.state("out"), HotVal::Int(5));
+
+    // The window closes while the task waits; its future then ends.
+    w.window_open = false;
+    w.open(1, Ok(HotVal::Int(7)));
+    assert_eq!(w.run(), 0, "the task ended");
+    assert_eq!(w.cx.ended, vec!["cancelled"]);
+    assert_eq!(w.state("out"), HotVal::Int(5), "the last step never ran");
+    assert!(
+        w.errors().is_empty(),
+        "a closed window is not an error in the file"
+    );
 }
 
 #[test]

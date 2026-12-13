@@ -63,6 +63,7 @@
 - A boolean argument such as `.disabled(..)` or `.checked(..)` that is not a bool is a diagnostic instead of a silent default.
 - A const cycle is a diagnostic at the use instead of a stack overflow.
 - Deep recursion in a debug build is reported as the call-depth limit instead of overflowing the thread's stack.
+- A window task resumed without its window (the window closed while it waited) is cancelled without a diagnostic, the same outcome as the GPUI bridge's; it used to fail and report an error against the `window.spawn` line.
 
 ### Moving from 0.1
 

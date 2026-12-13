@@ -105,8 +105,9 @@ impl<B: UiBackend> HotTask<B> {
         }
     }
 
-    /// Whether the task was made by `window.spawn(cx, ..)`: every step needs that window (an
-    /// executor that cannot reach the window any more cancels the task).
+    /// Whether the task was made by `window.spawn(cx, ..)`: every step needs that window. An
+    /// executor that cannot reach the window any more resumes the task without it (or calls
+    /// [`HotTask::cancel`]); either way the task ends cancelled, and nothing is reported.
     pub fn needs_window(&self) -> bool {
         self.needs_window
     }
@@ -124,8 +125,11 @@ impl<B: UiBackend> HotTask<B> {
     /// `Err` fails the task at that `.await`). The step is one callback run, in `window` (when
     /// the task needs one) and `cx`.
     ///
-    /// Resuming a task that has ended returns how it ended. Starting a task that already
-    /// started, or resuming a suspended one without the output it waits for, fails it.
+    /// A task made by `window.spawn` resumed with no `window` (the window is gone) is cancelled:
+    /// the step does not run and no diagnostic is recorded, since a closed window is not an
+    /// error in the file. Resuming a task that has ended returns how it ended. Starting a task
+    /// that already started, or resuming a suspended one without the output it waits for,
+    /// fails it.
     pub fn resume(
         &mut self,
         backend: &B,
@@ -160,7 +164,9 @@ impl<B: UiBackend> HotTask<B> {
             (TaskState::Running, _) => return self.fail("the task was resumed while it ran"),
         };
         if self.needs_window && window.is_none() {
-            return self.fail("the task was made by `window.spawn` and resumed without its window");
+            // Its window is gone: the task can never run another step.
+            self.state = TaskState::Cancelled;
+            return TaskStep::Cancelled;
         }
         match run_task_step(backend, &self.module, window, cx, step, self.span) {
             StepOut::Wait(co, fut) => {
