@@ -15,6 +15,7 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod coro;
+pub(crate) mod link;
 #[doc(hidden)]
 pub mod op;
 pub(crate) mod slot;
@@ -70,6 +71,9 @@ pub(crate) struct EngineShared {
     /// calls to other watched files go through [`crate::HotRegistry`].
     #[cfg(feature = "dev")]
     pub registry: bool,
+    /// Counts the changes to the set of modules (a module installed, replaced or removed):
+    /// what a call site remembers about another module is good for one value of it.
+    pub link_epoch: std::cell::Cell<u64>,
 }
 
 impl EngineShared {
@@ -83,6 +87,7 @@ impl EngineShared {
             errors: Default::default(),
             #[cfg(feature = "dev")]
             registry: false,
+            link_epoch: std::cell::Cell::new(0),
         }
     }
 
@@ -1169,7 +1174,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::MakeStruct => {
                         let span = proto.span_at(pc - 1);
-                        let v = self.make_struct(&proto, bx, span)?;
+                        let v = self.make_struct(&module, &proto, bx, span)?;
                         self.push(v);
                     }
                     Op::MakeRange => {
@@ -1480,7 +1485,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     // ---- paths and calls ----
 
+    /// The const `segs` names in `module` itself, as a local path (`NAME`, `self::NAME`,
+    /// `Type::NAME`).
     fn scope_const(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<Option<PathOut<B>>> {
+        let Some((key, item)) = module.scope.resolve_const_local(segs) else {
+            return Ok(None);
+        };
+        self.const_item(module, key, item, span)
+    }
+
+    /// The const a longer path names in `module`, read without the leading segments
+    /// (`a::Type::NAME` as `Type::NAME`), as earlier versions did: what a path that name
+    /// resolution does not reach falls back to.
+    fn scope_const_by_suffix(
         &mut self,
         module: &Rc<VmModule>,
         segs: &[String],
@@ -1489,6 +1511,39 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let Some((key, item)) = module.scope.resolve_const(segs) else {
             return Ok(None);
         };
+        self.const_item(module, key, item, span)
+    }
+
+    /// The const `segs` names: one of `module` itself, or one of another module that name
+    /// resolution reaches (`use theme::GAP;`, `crate::theme::GAP`, `Order::LIMIT` of an
+    /// imported `Order`). `Err` when the path goes into the engine and does not resolve.
+    fn linked_const(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<ConstOut<B>> {
+        if let Some(out) = self.scope_const(module, segs, span)? {
+            return Ok(ConstOut::Found(out));
+        }
+        Ok(match link::value(module, segs) {
+            link::ValueLink::Const(owner, path) => match self.scope_const(&owner, &path, span)? {
+                Some(out) => ConstOut::Found(out),
+                None => ConstOut::Failed(format!("no const `{}`", segs.join("::"))),
+            },
+            link::ValueLink::Value(v) => ConstOut::Found(PathOut::Value(RtVal::Data(v))),
+            link::ValueLink::Failed(why) => ConstOut::Failed(why),
+            link::ValueLink::Unknown(import) => ConstOut::Unknown(import),
+        })
+    }
+
+    fn const_item(
+        &mut self,
+        module: &Rc<VmModule>,
+        key: String,
+        item: &ScopeConst,
+        span: Span,
+    ) -> EResult<Option<PathOut<B>>> {
         match item {
             ScopeConst::Ready(ExprIr {
                 kind: ExprKind::Lit(lit),
@@ -1534,10 +1589,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(v) = self.backend.path_value(segs) {
             return Ok(PathOut::Value(v));
         }
-        if let Some((m, rest)) = self.other_module(module, segs) {
-            if let Some(out) = self.scope_const(&m, &rest, span)? {
-                return Ok(out);
+        let import = match self.linked_const(module, segs, span)? {
+            ConstOut::Found(out) => return Ok(out),
+            ConstOut::Failed(why) => {
+                return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")))
             }
+            ConstOut::Unknown(import) => import,
+        };
+        if let Some(out) = self.scope_const_by_suffix(module, segs, span)? {
+            return Ok(out);
         }
         let upper = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
         if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
@@ -1551,39 +1611,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 "", &segs[0],
             ))));
         }
-        self.fail(
+        Err(Flow::Err(self.mk_diag(
             span,
             format!("unknown variable or path `{}`", segs.join("::")),
-        )
-    }
-
-    /// For an engine module: the module a path or `use` alias points into, and the rest of the
-    /// path inside it.
-    fn other_module(
-        &self,
-        module: &Rc<VmModule>,
-        segs: &[String],
-    ) -> Option<(Rc<VmModule>, Vec<String>)> {
-        let shared = module.engine()?;
-        let mut full: Vec<String> = match module.scope.uses().get(&segs[0]) {
-            Some(target) => target
-                .iter()
-                .cloned()
-                .chain(segs[1..].iter().cloned())
-                .collect(),
-            None => segs.to_vec(),
-        };
-        while matches!(
-            full.first().map(String::as_str),
-            Some("crate" | "super" | "self")
-        ) {
-            full.remove(0);
-        }
-        if full.len() < 2 {
-            return None;
-        }
-        let m = shared.modules.borrow().get(full[0].as_str()).cloned()?;
-        Some((m, full[1..].to_vec()))
+            import.map(|p| import_hint(&segs[0], &p)),
+        )))
     }
 
     fn resolve_call(
@@ -1608,7 +1640,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
         if !is_core_ctor {
-            match module.scope.resolve_fn(segs) {
+            match module.scope.resolve_fn_local(segs) {
                 Some(Ok(ir)) => {
                     let p = module.proto(ir).map_err(Flow::Err)?;
                     return Ok(CallOut::Fn(module.clone(), p, args));
@@ -1623,16 +1655,36 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 .map(CallOut::Value)
                 .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
         }
+        let mut import = None;
         if !is_core_ctor {
-            if let Some((m, rest)) = self.other_module(module, segs) {
-                match m.scope.resolve_fn(&rest) {
-                    Some(Ok(ir)) => {
-                        let p = m.proto(ir).map_err(Flow::Err)?;
-                        return Ok(CallOut::Fn(m.clone(), p, args));
-                    }
-                    Some(Err(why)) => return Err(self.not_lowerable(segs, why, span)),
-                    None => {}
+            match link::call(module, segs) {
+                link::CallLink::Fn(m, Ok(ir)) => {
+                    let p = m.proto(&ir).map_err(Flow::Err)?;
+                    return Ok(CallOut::Fn(m, p, args));
                 }
+                link::CallLink::Fn(_, Err(why)) => return Err(self.not_lowerable(segs, &why, span)),
+                link::CallLink::Ctor(path) => {
+                    return rt::ctor_call(self, &path, args, span).map(CallOut::Value)
+                }
+                link::CallLink::Value(v) if args.is_empty() => {
+                    return Ok(CallOut::Value(RtVal::Data(v)))
+                }
+                link::CallLink::Value(_) => {
+                    return self.fail(span, "`default()` takes no arguments");
+                }
+                link::CallLink::Failed(why) => {
+                    return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")))
+                }
+                link::CallLink::Unknown(i) => import = i,
+            }
+            // A longer path read without its leading segments, as earlier versions did.
+            match module.scope.resolve_fn(segs) {
+                Some(Ok(ir)) => {
+                    let p = module.proto(ir).map_err(Flow::Err)?;
+                    return Ok(CallOut::Fn(module.clone(), p, args));
+                }
+                Some(Err(why)) => return Err(self.not_lowerable(segs, why, span)),
+                None => {}
             }
             #[cfg(feature = "dev")]
             if let Some(shared) = module.engine().filter(|s| s.is_registry()) {
@@ -1648,7 +1700,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 if f == "default" && args.is_empty() && module.has_types {
                     let types = shared.types.borrow();
                     if let Some(v) = types
-                        .lookup(&module.name, ty)
+                        .lookup_declared(&module.name, ty)
                         .and_then(|id| types.default_value(id))
                     {
                         return Ok(CallOut::Value(RtVal::Data(v)));
@@ -1656,7 +1708,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
         }
-        rt::ctor_call(self, segs, args, span).map(CallOut::Value)
+        match rt::ctor_call(self, segs, args, span) {
+            Err(Flow::Err(mut d))
+                if import.is_some() && d.message.starts_with("unknown function") =>
+            {
+                d.hint = import.map(|p| import_hint(&segs[0], &p));
+                Err(Flow::Err(d))
+            }
+            other => other.map(CallOut::Value),
+        }
     }
 
     /// The calls at the start of `run` the backend folds, when there are at least two.
@@ -1747,14 +1807,39 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         recv: &HotVal,
         method: &str,
     ) -> EResult<Declared> {
-        if !module.scope.has_assoc_named(method) {
-            return Ok(Declared::Builtin);
-        }
         let Some(ty) = recv.type_name_declared() else {
             return Ok(Declared::Builtin);
         };
+        let local = module.scope.has_assoc_named(method);
+        if !local
+            && !module
+                .engine()
+                .is_some_and(|e| e.types.borrow().names().any_assoc_named(method))
+        {
+            return Ok(Declared::Builtin);
+        }
         let segs = [ty.to_string(), method.to_string()];
-        match module.scope.resolve_fn(&segs) {
+        let found = if local {
+            module.scope.resolve_fn(&segs)
+        } else {
+            None
+        };
+        let (module, found) = match found {
+            Some(f) => (module.clone(), Some(f.cloned().map_err(Clone::clone))),
+            // Declared with the type, in the module that declares it.
+            None => match link::method_owner(module, recv, ty) {
+                Some(owner) => {
+                    let f = owner
+                        .scope
+                        .resolve_fn(&segs)
+                        .map(|f| f.cloned().map_err(Clone::clone));
+                    (owner, f)
+                }
+                None => (module.clone(), None),
+            },
+        };
+        let module = &module;
+        match found.as_ref().map(|f| f.as_ref()) {
             None => Ok(Declared::Builtin),
             Some(Err(not)) => Ok(Declared::CannotRun(not.reason.clone())),
             // An associated function without `self` is not a method.
@@ -1939,8 +2024,38 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn make_struct(&mut self, proto: &Proto, ix: usize, span: Span) -> EResult<RtVal<B>> {
+    fn make_struct(
+        &mut self,
+        module: &Rc<VmModule>,
+        proto: &Proto,
+        ix: usize,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
         let desc = &proto.structs[ix];
+        // What the path names: a struct of this module (its shape is known at compile time),
+        // or one name resolution reaches in another module (re-linked when modules change).
+        let linked = if desc.shape.is_none() || desc.has_rest {
+            link::struct_link(module, desc)
+        } else {
+            None
+        };
+        let (shape, type_default, canonical) = match &linked {
+            Some(link::TypeLink::Struct { shape, default, .. }) => {
+                (shape.clone(), default.clone(), None)
+            }
+            Some(link::TypeLink::Variant { ty, variant }) => {
+                (None, None, Some((ty.clone(), variant.clone())))
+            }
+            Some(link::TypeLink::Failed(why)) => {
+                return self.fail(
+                    span,
+                    format!("cannot resolve `{}`: {why}", desc.path.join("::")),
+                )
+            }
+            Some(link::TypeLink::Unknown) | None => {
+                (desc.shape.clone(), desc.type_default.clone(), None)
+            }
+        };
         let rest = if desc.has_rest {
             Some(self.pop())
         } else {
@@ -1966,8 +2081,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             Some(HotVal::Struct(rs)) => Some(rs.clone()),
             _ => None,
         };
-        if let Some(shape) = &desc.shape {
-            let default = match &desc.type_default {
+        if let Some(shape) = &shape {
+            let default = match &type_default {
                 Some(HotVal::Struct(d)) => Some(d.clone()),
                 _ => None,
             };
@@ -2024,6 +2139,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
         }
+        if let Some((ty, variant)) = canonical {
+            return Ok(RtVal::Data(HotVal::Enum {
+                ty,
+                variant,
+                fields: EnumFields::Named(map),
+            }));
+        }
         let path = &desc.path;
         if path.len() >= 2 {
             Ok(RtVal::Data(HotVal::Enum {
@@ -2042,10 +2164,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
     ) -> EResult<Option<RtVal<B>>> {
-        match self.scope_const(module, segs, Span::default())? {
-            Some(PathOut::Value(v)) => Ok(Some(v)),
-            Some(PathOut::Frame(m, p)) => Ok(Some(self.run_fn_nested(m, p, Span::default())?)),
-            None => Ok(self.backend.host().const_value(segs).map(RtVal::Data)),
+        match self.linked_const(module, segs, Span::default())? {
+            ConstOut::Found(PathOut::Value(v)) => Ok(Some(v)),
+            ConstOut::Found(PathOut::Frame(m, p)) => {
+                Ok(Some(self.run_fn_nested(m, p, Span::default())?))
+            }
+            _ => Ok(self.backend.host().const_value(segs).map(RtVal::Data)),
         }
     }
 
@@ -2608,9 +2732,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(v) = rt::int_type_const(segs) {
             return Ok(v.ok());
         }
-        let v = match self.scope_const(module, segs, Span::default()) {
-            Ok(Some(PathOut::Value(v))) => Some(v),
-            Ok(Some(PathOut::Frame(m, p))) => self.run_fn_nested(m, p, Span::default()).ok(),
+        let v = match self.linked_const(module, segs, Span::default()) {
+            Ok(ConstOut::Found(PathOut::Value(v))) => Some(v),
+            Ok(ConstOut::Found(PathOut::Frame(m, p))) => {
+                self.run_fn_nested(m, p, Span::default()).ok()
+            }
             _ => None,
         };
         Ok(v.and_then(|v| v.into_hot().ok()))
@@ -2628,6 +2754,31 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             Pat::Const(segs) => {
                 let cv = self.const_pattern_value(module, segs)?;
                 cv.is_some_and(|cv| val.as_hot().is_some_and(|b| &cv == b))
+            }
+            Pat::BindOrPath(slot, segs) => {
+                let named = match link::value(module, segs) {
+                    link::ValueLink::Value(v) => Some(v),
+                    link::ValueLink::Const(owner, path) => {
+                        self.const_pattern_value(&owner, &path)?
+                    }
+                    _ => None,
+                };
+                match named {
+                    Some(HotVal::Enum {
+                        ty,
+                        variant,
+                        fields: EnumFields::Unit,
+                    }) => matches!(
+                        val.as_hot(),
+                        Some(HotVal::Enum { ty: t, variant: v, fields: EnumFields::Unit })
+                            if **v == *variant && (t.is_empty() || ty.is_empty() || **t == *ty)
+                    ),
+                    Some(cv) => val.as_hot().is_some_and(|b| &cv == b),
+                    None => {
+                        self.stack[base + *slot as usize] = Slot::from_rt(val);
+                        true
+                    }
+                }
             }
             Pat::Bind(slot, sub) => {
                 if let Some(sub) = sub {
@@ -2685,8 +2836,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     fields: EnumFields::Unit,
                 }) = val.as_hot()
                 {
-                    let ty_ok = segs.len() < 2 || ty.is_empty() || **ty == *segs[segs.len() - 2];
-                    return Ok(ty_ok && &**variant == last);
+                    return Ok(self.variant_pat_matches(module, segs, ty, variant));
                 }
                 if let Some(cv) = self.const_pattern_value(module, segs)? {
                     return Ok(val.as_hot().is_some_and(|b| &cv == b));
@@ -2715,8 +2865,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     fields: EnumFields::Tuple(items),
                 }) = val
                 {
-                    let ty_ok = path.len() < 2 || ty.is_empty() || *ty == *path[path.len() - 2];
-                    if ty_ok && &*variant == last {
+                    if self.variant_pat_matches(module, path, &ty, &variant) {
                         let items = items.into_iter().map(RtVal::Data).collect();
                         return self.bind_seq(module, base, elems, items);
                     }
@@ -2728,7 +2877,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let found: Option<Vec<(Rc<str>, HotVal)>> = match val {
                     RtVal::Data(HotVal::Struct(st)) => {
                         if !st.name.is_empty() && &*st.name != last {
-                            return Ok(false);
+                            // A struct imported under another name (`use a::Order as O;`).
+                            let renamed = matches!(
+                                link::type_path(module, path),
+                                link::TypeLink::Struct { name, .. } if name == st.name
+                            );
+                            if !renamed {
+                                return Ok(false);
+                            }
                         }
                         Some(st.fields.clone())
                     }
@@ -2737,8 +2893,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         variant,
                         fields: EnumFields::Named(sf),
                     }) => {
-                        let ty_ok = path.len() < 2 || ty.is_empty() || *ty == *path[path.len() - 2];
-                        if !ty_ok || &*variant != last {
+                        if !self.variant_pat_matches(module, path, &ty, &variant) {
                             return Ok(false);
                         }
                         Some(sf)
@@ -2759,6 +2914,39 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 true
             }
         })
+    }
+
+    /// Whether the pattern path `path` names variant `variant` of enum `ty`. The path's own
+    /// names decide when they match; an imported name (`use Status as State;`,
+    /// `use Status::Ready as R;`) is resolved.
+    fn variant_pat_matches(
+        &self,
+        module: &Rc<VmModule>,
+        path: &[String],
+        ty: &str,
+        variant: &str,
+    ) -> bool {
+        let last = path.last().map(String::as_str).unwrap_or("");
+        let written_ty = (path.len() >= 2).then(|| path[path.len() - 2].as_str());
+        let names_match = last == variant && written_ty.is_none_or(|t| ty.is_empty() || t == ty);
+        if names_match {
+            return true;
+        }
+        // Another variant of the same enum, written plainly: no need to resolve.
+        if written_ty == Some(ty)
+            || (written_ty.is_none() && last != variant && !self.imports(module, last))
+        {
+            return false;
+        }
+        matches!(
+            link::type_path(module, path),
+            link::TypeLink::Variant { ty: t, variant: v } if (ty.is_empty() || *t == *ty) && *v == *variant
+        )
+    }
+
+    /// Whether `module` brings `name` in with a `use` (not a glob).
+    fn imports(&self, module: &Rc<VmModule>, name: &str) -> bool {
+        module.scope.uses().contains_key(name)
     }
 
     fn bind_seq(
@@ -2807,6 +2995,25 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
     }
+}
+
+/// The hint for a path whose first segment `name` a `use` imports from `path`, which names
+/// nothing loaded.
+fn import_hint(name: &str, path: &str) -> String {
+    let root = path.split("::").next().unwrap_or(path);
+    format!(
+        "`{name}` is imported from `{path}`, and no module `{root}` is loaded: upsert it (or \
+         register the host item)"
+    )
+}
+
+/// What a const path names (see `Vm::linked_const`).
+enum ConstOut<B: UiBackend> {
+    Found(PathOut<B>),
+    /// The path goes into the engine and does not resolve: why.
+    Failed(String),
+    /// Nothing in the engine; the path a `use` gave its first segment, if any.
+    Unknown(Option<String>),
 }
 
 enum PathOut<B: UiBackend> {

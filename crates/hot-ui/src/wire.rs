@@ -68,7 +68,9 @@ use serde::ser::{self, Serialize, SerializeMap, SerializeSeq, SerializeTuple, Se
 
 use crate::diag::HotDiagnostic;
 use crate::serde_attrs::{RenameRule, SerdeField};
-use crate::types::{FieldDef, FieldsDef, TypeDef, TypeHint, TypeId, TypeKind, TypeRegistry};
+use crate::types::{
+    FieldDef, FieldsDef, TypeDef, TypeHint, TypeId, TypeKind, TypeRef, TypeRegistry,
+};
 use crate::value::{EnumFields, HotVal, StructVal};
 
 /// Bounds on what one decode may read and build. Decoding checks each before it allocates.
@@ -609,10 +611,12 @@ impl<'a> Cx<'a> {
         })
     }
 
-    /// Resolves `Box`, `Rc`, aliases and names to what is encoded.
+    /// Resolves `Box`, `Rc`, aliases and names to what is encoded. A name is resolved in
+    /// `module` as the engine resolves it (declared, imported with `use`, or a path); an
+    /// alias's target in the module that declares the alias.
     fn resolve<E: CustomError>(
         &self,
-        module: &'a str,
+        mut module: &'a str,
         mut hint: &'a TypeHint,
         self_def: Option<&'a TypeDef>,
     ) -> Result<Resolved<'a>, E> {
@@ -628,16 +632,15 @@ impl<'a> Cx<'a> {
                             return self.def(d).map(Resolved::Def);
                         }
                     }
-                    let found = self.reg.lookup(module, name).or_else(|| {
-                        (segs.len() > 1)
-                            .then(|| self.reg.lookup(&segs[..segs.len() - 1].join("::"), name))
-                            .flatten()
-                    });
-                    if let Some(def) = found.and_then(|id| self.reg.get(id)) {
-                        return self.def(def).map(Resolved::Def);
-                    }
-                    match self.reg.alias(module, name) {
-                        Some(target) => hint = target,
+                    match self.reg.resolve_type(module, segs) {
+                        Some(TypeRef::Def(id)) => match self.reg.get(id) {
+                            Some(def) => return self.def(def).map(Resolved::Def),
+                            None => return Err(self.unknown(hint)),
+                        },
+                        Some(TypeRef::Alias(m, target)) => {
+                            module = m;
+                            hint = target;
+                        }
                         None => return Err(self.unknown(hint)),
                     }
                 }
@@ -1352,9 +1355,10 @@ fn orderable_in(reg: &TypeRegistry, module: &str, hint: &TypeHint, depth: u32) -
             orderable_in(reg, module, h, d)
         }
         TypeHint::Tuple(hs) => hs.iter().all(|h| orderable_in(reg, module, h, d)),
-        TypeHint::Named(segs) if segs.len() == 1 && reg.lookup(module, &segs[0]).is_none() => reg
-            .alias(module, &segs[0])
-            .is_some_and(|t| orderable_in(reg, module, t, d)),
+        TypeHint::Named(segs) => match reg.resolve_type(module, segs) {
+            Some(TypeRef::Alias(m, t)) => orderable_in(reg, m, t, d),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1393,9 +1397,9 @@ fn cmp_keys(reg: &TypeRegistry, module: &str, hint: &TypeHint, a: &HotVal, b: &H
             }
             Ordering::Equal
         }
-        (TypeHint::Named(segs), _, _) if segs.len() == 1 => match reg.alias(module, &segs[0]) {
-            Some(t) => cmp_keys(reg, module, t, a, b),
-            None => Ordering::Equal,
+        (TypeHint::Named(segs), _, _) => match reg.resolve_type(module, segs) {
+            Some(TypeRef::Alias(m, t)) => cmp_keys(reg, m, t, a, b),
+            _ => Ordering::Equal,
         },
         _ => a.partial_cmp(b).unwrap_or(Ordering::Equal),
     }
@@ -2170,19 +2174,18 @@ impl<'a> Fields<'a> {
 
     fn is_option(&self, hint: &TypeHint) -> bool {
         let mut h = hint;
+        let mut module: &str = &self.def.module;
         for _ in 0..32 {
             match h {
                 TypeHint::Option(_) => return true,
                 TypeHint::Box(inner) => h = inner,
-                TypeHint::Named(segs) if segs.len() == 1 => {
-                    if self.dec.cx.reg.lookup(&self.def.module, &segs[0]).is_some() {
-                        return false;
+                TypeHint::Named(segs) => match self.dec.cx.reg.resolve_type(module, segs) {
+                    Some(TypeRef::Alias(m, t)) => {
+                        module = m;
+                        h = t;
                     }
-                    match self.dec.cx.reg.alias(&self.def.module, &segs[0]) {
-                        Some(t) => h = t,
-                        None => return false,
-                    }
-                }
+                    _ => return false,
+                },
                 _ => return false,
             }
         }

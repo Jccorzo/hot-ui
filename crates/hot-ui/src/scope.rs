@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ir::{BinOp, ExprIr, ExprKind, HotFnIr, LitIr, Span, UnOp};
+use crate::resolve::Import;
 use crate::rt;
 use crate::types::{TypeDecl, TypeHint};
 use crate::value::HotVal;
@@ -69,6 +70,10 @@ pub struct FileScope {
     types: Vec<TypeDecl>,
     aliases: Vec<(String, TypeHint)>,
     uses: HashMap<String, Vec<String>>,
+    /// Every `use`, globs included, with its place (embedded engines only).
+    imports: Vec<Import>,
+    /// The names of the inline `mod name { .. }` blocks, whose items belong to the file.
+    inline_mods: Vec<String>,
 }
 
 fn next_scope_version() -> u64 {
@@ -92,6 +97,8 @@ impl FileScope {
             types: Vec::new(),
             aliases: Vec::new(),
             uses: HashMap::new(),
+            imports: Vec::new(),
+            inline_mods: Vec::new(),
         }
     }
 
@@ -108,6 +115,37 @@ impl FileScope {
     /// The `use` imports: local name to full path.
     pub fn uses(&self) -> &HashMap<String, Vec<String>> {
         &self.uses
+    }
+
+    /// Every `use` (globs included) with its place, in source order.
+    pub(crate) fn imports(&self) -> &[Import] {
+        &self.imports
+    }
+
+    /// The names of the inline `mod name { .. }` blocks.
+    pub(crate) fn inline_mods(&self) -> &[String] {
+        &self.inline_mods
+    }
+
+    /// The names of the free functions (entry and helper).
+    pub(crate) fn fn_names(&self) -> impl Iterator<Item = &str> {
+        self.entry_fns
+            .keys()
+            .chain(self.helper_fns.keys())
+            .map(String::as_str)
+    }
+
+    /// The names of the top-level consts.
+    pub(crate) fn const_names_top(&self) -> impl Iterator<Item = &str> {
+        self.consts
+            .keys()
+            .filter(|k| !k.contains("::"))
+            .map(String::as_str)
+    }
+
+    /// The names of the associated functions.
+    pub(crate) fn assoc_names(&self) -> impl Iterator<Item = &str> {
+        self.assoc_names.iter().map(String::as_str)
     }
 
     /// The source file.
@@ -212,6 +250,30 @@ impl FileScope {
         })
     }
 
+    /// The function a path names in this file when it is written as a local path: `name`,
+    /// `self::name`, `Type::name` or `self::Type::name`. Longer paths go through name
+    /// resolution ([`crate::resolve`]).
+    pub(crate) fn resolve_fn_local(
+        &self,
+        segs: &[String],
+    ) -> Option<Result<&Arc<HotFnIr>, &NotLowerable>> {
+        match segs {
+            [_] | [_, _] => self.resolve_fn(segs),
+            [first, rest @ ..] if first == "self" && rest.len() == 2 => self.resolve_fn(rest),
+            _ => None,
+        }
+    }
+
+    /// The const a path names in this file when it is written as a local path (`NAME`,
+    /// `self::NAME`, `Type::NAME`, `self::Type::NAME`).
+    pub(crate) fn resolve_const_local(&self, segs: &[String]) -> Option<(String, &ScopeConst)> {
+        match segs {
+            [_] | [_, _] => self.resolve_const(segs),
+            [first, rest @ ..] if first == "self" && rest.len() == 2 => self.resolve_const(rest),
+            _ => None,
+        }
+    }
+
     /// Whether an inherent `impl` block of this file declares a function named `name`.
     pub(crate) fn has_assoc_named(&self, name: &str) -> bool {
         self.assoc_names.contains(name)
@@ -249,6 +311,8 @@ pub(crate) struct ScopeBuilder {
     pub(crate) types: Vec<TypeDecl>,
     pub(crate) aliases: Vec<(String, TypeHint)>,
     pub(crate) uses: HashMap<String, Vec<String>>,
+    pub(crate) imports: Vec<Import>,
+    pub(crate) inline_mods: Vec<String>,
 }
 
 impl ScopeBuilder {
@@ -268,6 +332,8 @@ impl ScopeBuilder {
             self.aliases.push((name, hint));
         }
         self.uses.extend(more.uses);
+        self.imports.extend(more.imports);
+        self.inline_mods.extend(more.inline_mods);
     }
 
     pub(crate) fn build(self, path: &Path) -> FileScope {
@@ -297,6 +363,8 @@ impl ScopeBuilder {
         scope.types = self.types;
         scope.aliases = self.aliases;
         scope.uses = self.uses;
+        scope.imports = self.imports;
+        scope.inline_mods = self.inline_mods;
         scope
     }
 }

@@ -339,6 +339,8 @@ pub(crate) struct StructDesc {
     /// The declared type the literal builds, when the module declares it.
     pub shape: Option<Rc<StructShape>>,
     pub type_default: Option<HotVal>,
+    /// What the path names, as of a link epoch (see [`crate::vm::link::struct_link`]).
+    pub link: std::cell::RefCell<Option<(u64, crate::vm::link::TypeLink)>>,
 }
 
 /// Where a `{name}` placeholder reads its value.
@@ -365,6 +367,9 @@ pub(crate) enum Pat {
     Bind(u16, Option<Box<Pat>>),
     /// A name that is a const of the module: compares.
     Const(Rc<[String]>),
+    /// A capitalized name that a `use` may bring in as a unit variant, unit struct or const
+    /// (`use Status::*;` then `Open =>`): compares when it names one now, binds otherwise.
+    BindOrPath(u16, Rc<[String]>),
     Lit(HotVal),
     Range(Option<HotVal>, Option<HotVal>, bool),
     Tuple(Vec<Pat>),

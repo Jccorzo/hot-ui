@@ -216,15 +216,10 @@ impl TypeHint {
                 let v = item.default_in(registry, module, d)?;
                 HotVal::list(vec![v; *n])
             }
-            TypeHint::Named(segs) => {
-                let name = segs.last()?;
-                match registry.lookup(module, name) {
-                    Some(id) => registry.default_value(id)?,
-                    None => registry
-                        .alias(module, name)?
-                        .default_in(registry, module, d)?,
-                }
-            }
+            TypeHint::Named(segs) => match registry.resolve_type(module, segs)? {
+                TypeRef::Def(id) => registry.default_value(id)?,
+                TypeRef::Alias(m, target) => target.default_in(registry, m, d)?,
+            },
             TypeHint::Result(..) | TypeHint::Other(_) => return None,
         })
     }
@@ -415,6 +410,16 @@ pub struct TypeRegistry {
     aliases: FxHashMap<(Rc<str>, Rc<str>), TypeHint>,
     /// Whether a declaration was ever changed or removed (until then no value can be stale).
     changed: bool,
+    /// What each module declares and imports: how a name used in a module is resolved.
+    names: crate::resolve::Names,
+}
+
+/// What a type name means in a module: a struct or enum, or an alias (with the module that
+/// declares it, where its target's names are resolved).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TypeRef<'a> {
+    Def(TypeId),
+    Alias(&'a str, &'a TypeHint),
 }
 
 impl TypeRegistry {
@@ -436,9 +441,95 @@ impl TypeRegistry {
         self.aliases.retain(|(m, _), _| &**m != module);
     }
 
-    /// What alias `name` of `module` stands for.
+    /// What alias `name` stands for in `module`: an alias `module` declares, or one it
+    /// imports with `use` (see [`TypeRegistry::lookup`] for the names accepted).
     pub fn alias(&self, module: &str, name: &str) -> Option<&TypeHint> {
-        self.aliases.get(&(Rc::from(module), Rc::from(name)))
+        let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+        match self.resolve_type(module, &segs)? {
+            TypeRef::Alias(_, hint) => Some(hint),
+            TypeRef::Def(_) => None,
+        }
+    }
+
+    /// What the type path `segs` names in `module`: a type or alias it declares, one it imports
+    /// with `use`, or one a path reaches (`models::Order`, `crate::models::Order`,
+    /// `super::Order`). The one place type names are resolved.
+    pub(crate) fn resolve_type(&self, module: &str, segs: &[String]) -> Option<TypeRef<'_>> {
+        if let [name] = segs {
+            if let Some(found) = self.declared(module, name) {
+                return Some(found);
+            }
+        }
+        use crate::resolve::{Kind, Ns, Resolution, Target};
+        match self.names.resolve(module, segs, Ns::Type) {
+            Resolution::Found(Target::Item {
+                module: m,
+                name,
+                kind: Kind::Struct { .. } | Kind::Enum | Kind::Alias,
+                rest,
+            }) if rest.is_empty() => self.declared(&m, &name),
+            Resolution::Found(_) | Resolution::Failed(_) => None,
+            // A module the registry has no names for (types declared directly), by its name.
+            Resolution::Unknown { .. } => match segs {
+                [prefix @ .., name] if !prefix.is_empty() => {
+                    self.declared(&prefix.join("::"), name)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// The current id of the struct or enum `name` that `module` itself declares (what code
+    /// compiled for one version of the module may depend on).
+    pub(crate) fn lookup_declared(&self, module: &str, name: &str) -> Option<TypeId> {
+        self.current
+            .get(&(Rc::from(module), Rc::from(name)))
+            .copied()
+    }
+
+    /// The modules that declare a struct or enum named `name`.
+    pub(crate) fn modules_declaring(&self, name: &str) -> Vec<Rc<str>> {
+        self.current
+            .keys()
+            .filter(|(_, n)| &**n == name)
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+
+    /// The type or alias `name` that `module` itself declares.
+    fn declared(&self, module: &str, name: &str) -> Option<TypeRef<'_>> {
+        let key = (Rc::from(module), Rc::from(name));
+        if let Some(id) = self.current.get(&key) {
+            return Some(TypeRef::Def(*id));
+        }
+        self.aliases
+            .get_key_value(&key)
+            .map(|((m, _), hint)| TypeRef::Alias(m, hint))
+    }
+
+    /// The names module `module` declares and imports (replacing what it had), with the
+    /// associated functions it declares.
+    pub(crate) fn set_names(
+        &mut self,
+        module: &str,
+        names: crate::resolve::ModuleNames,
+        assoc: Vec<String>,
+    ) {
+        self.names.set(module, names, assoc);
+    }
+
+    /// How names are resolved in the modules.
+    pub(crate) fn names(&self) -> &crate::resolve::Names {
+        &self.names
+    }
+
+    /// Forgets module `module`: its types (old versions stay readable by id), aliases and names.
+    pub(crate) fn remove_module(&mut self, module: &str) {
+        for name in self.names_in(module) {
+            self.remove(module, &name);
+        }
+        self.clear_aliases(module);
+        self.names.remove(module);
     }
 
     /// Declares `type Name = ...;` of `module` from its target type.
@@ -659,11 +750,16 @@ impl TypeRegistry {
             .collect()
     }
 
-    /// The current id of type `name` in `module`.
+    /// The current id of the struct or enum `name` names in `module`: one the module declares,
+    /// one it imports with `use` (`use crate::models::Order;`, `use models::Order as O;`, a glob,
+    /// a `pub use` re-export), or a path (`models::Order`, `crate::models::Order`,
+    /// `super::Order`), resolved as the engine resolves names in that module.
     pub fn lookup(&self, module: &str, name: &str) -> Option<TypeId> {
-        self.current
-            .get(&(Rc::from(module), Rc::from(name)))
-            .copied()
+        let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+        match self.resolve_type(module, &segs)? {
+            TypeRef::Def(id) => Some(id),
+            TypeRef::Alias(..) => None,
+        }
     }
 
     /// The declaration version `id`.
@@ -838,23 +934,18 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
                     .zip(items.iter())
                     .all(|(h, v)| hint_fits(reg, module, h, v))
         }
-        (TypeHint::Named(path), v) => match path.as_slice() {
-            [name] => match (reg.lookup(module, name), v) {
-                // A struct of this module: the value must be that struct (any version).
-                (Some(id), HotVal::Struct(s)) => s.shape().is_none_or(|shape| {
-                    reg.latest(TypeId(shape.type_id)) == id || *shape.type_name == **name
-                }),
-                (Some(id), HotVal::Enum { ty, .. }) => reg.get(id).is_some_and(|d| *d.name == **ty),
-                (Some(_), _) => false,
-                (None, _) => match reg
-                    .aliases
-                    .get(&(Rc::from(module), Rc::from(name.as_str())))
-                {
-                    Some(target) => hint_fits(reg, module, target, v),
-                    None => true,
-                },
-            },
-            _ => true,
+        (TypeHint::Named(path), v) => match (reg.resolve_type(module, path), v) {
+            // A declared struct: the value must be that struct (any version).
+            (Some(TypeRef::Def(id)), HotVal::Struct(s)) => s.shape().is_none_or(|shape| {
+                reg.latest(TypeId(shape.type_id)) == id
+                    || reg.get(id).is_some_and(|d| d.name == shape.type_name)
+            }),
+            (Some(TypeRef::Def(id)), HotVal::Enum { ty, .. }) => {
+                reg.get(id).is_some_and(|d| *d.name == **ty)
+            }
+            (Some(TypeRef::Def(_)), _) => false,
+            (Some(TypeRef::Alias(m, target)), v) => hint_fits(reg, m, target, v),
+            (None, _) => true,
         },
         (
             TypeHint::Unit

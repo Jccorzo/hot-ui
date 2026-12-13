@@ -175,6 +175,20 @@ impl HotEngine {
         Ok(*self.ids.entry(rc_name).or_insert(next))
     }
 
+    /// Removes module `name`, its types and its names: paths into it stop resolving (a module
+    /// that imports from it gets a diagnostic when the path runs) until a module of that name is
+    /// upserted again. Values and closures made from it stay usable. Returns whether there was
+    /// such a module.
+    pub fn remove_module(&mut self, name: &str) -> bool {
+        self.parsed.remove(name);
+        let removed = self.shared.modules.borrow_mut().remove(name).is_some();
+        if removed {
+            self.shared.types.borrow_mut().remove_module(name);
+            self.shared.link_epoch.set(self.shared.link_epoch.get() + 1);
+        }
+        removed
+    }
+
     /// The id of module `name`.
     pub fn module_id(&self, name: &str) -> Option<ModuleId> {
         self.ids.get(name).copied()
@@ -207,9 +221,10 @@ impl HotEngine {
     }
 
     /// Compiles every function of `module` now instead of at its first call, and returns how
-    /// many there are, or every function that cannot run (unsupported syntax, or too large) with
-    /// its location. Upserting never fails for those: a function that cannot run only fails when
-    /// it is called.
+    /// many there are, or every function that cannot run (unsupported syntax, or too large) and
+    /// every `use` that does not resolve, with its location. Upserting never fails for those: a
+    /// function that cannot run only fails when it is called, and a `use` of a module that is
+    /// not loaded yet resolves once that module is upserted.
     pub fn compile_all(&self, module: &str) -> Result<usize, Vec<HotDiagnostic>> {
         let m = self.module(module).map_err(|d| vec![d])?;
         let mut errors = Vec::new();
@@ -231,6 +246,16 @@ impl HotEngine {
             if let Err(d) = res {
                 errors.push(d);
             }
+        }
+        let imports = self.shared.types.borrow().names().import_errors(module);
+        for (at, message) in imports {
+            errors.push(HotDiagnostic {
+                file: m.file.to_path_buf(),
+                line: at.line,
+                col: at.col,
+                message,
+                hint: None,
+            });
         }
         if errors.is_empty() {
             Ok(count)
@@ -382,10 +407,16 @@ pub(crate) fn install(
         for decl in scope.types() {
             types.declare_decl(name, decl);
         }
+        types.set_names(
+            name,
+            crate::resolve::ModuleNames::of_scope(&scope),
+            scope.assoc_names().map(str::to_string).collect(),
+        );
     }
     let rc_name: Rc<str> = Rc::from(name);
     let module = Rc::new(VmModule::new(rc_name.clone(), scope, shared));
     shared.modules.borrow_mut().insert(rc_name, module.clone());
+    shared.link_epoch.set(shared.link_epoch.get() + 1);
     module
 }
 

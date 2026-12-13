@@ -211,6 +211,13 @@ fn collect_items_mode(
         path,
         self_ty: None,
     };
+    // Collects the `use`s of the function bodies, taken at the end by the call that started
+    // collecting (an inline `mod` adds to its module's list).
+    let collecting = engine
+        && BLOCK_USES.with(|b| {
+            let mut b = b.borrow_mut();
+            b.is_none() && b.insert(Vec::new()).is_empty()
+        });
     for item in items {
         match item {
             syn::Item::Fn(f) if !engine && has_hot_attr(&f.attrs) => {
@@ -247,6 +254,9 @@ fn collect_items_mode(
             }
             syn::Item::Mod(m) if !has_cfg_test_attr(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
+                    if engine {
+                        out.inline_mods.push(m.ident.to_string());
+                    }
                     collect_items_mode(path, inner, collect_helpers, engine, out, errors);
                 }
             }
@@ -262,10 +272,44 @@ fn collect_items_mode(
                 out.aliases
                     .push((name, crate::types::TypeHint::from_syn(&alias.ty)));
             }
-            syn::Item::Use(u) if engine => collect_use(&u.tree, &mut Vec::new(), &mut out.uses),
+            syn::Item::Use(u) if engine => {
+                let mut imports = Vec::new();
+                collect_use(
+                    &u.tree,
+                    &mut Vec::new(),
+                    u.leading_colon.is_some(),
+                    false,
+                    &mut imports,
+                );
+                add_imports(out, imports);
+            }
             _ => {}
         }
     }
+    if collecting {
+        // The `use`s written inside the function bodies lowered above.
+        let block_uses = BLOCK_USES.with(|b| b.borrow_mut().take());
+        if let Some(imports) = block_uses {
+            add_imports(out, imports);
+        }
+    }
+}
+
+/// Records `imports` in `out`: every one with its place, and the named ones by name.
+fn add_imports(out: &mut ScopeBuilder, imports: Vec<crate::resolve::Import>) {
+    for imp in &imports {
+        if let Some(local) = &imp.local {
+            out.uses.insert(local.clone(), imp.path.clone());
+        }
+    }
+    out.imports.extend(imports);
+}
+
+std::thread_local! {
+    /// The `use`s met inside function bodies while an embedded engine's items are lowered:
+    /// they apply to the whole module.
+    static BLOCK_USES: std::cell::RefCell<Option<Vec<crate::resolve::Import>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
@@ -276,34 +320,57 @@ fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
-/// Records the names a `use` tree brings into scope, with the full path of each.
+/// Records the names a `use` tree brings into scope, with the path of each and its place.
 fn collect_use(
     tree: &syn::UseTree,
     prefix: &mut Vec<String>,
-    out: &mut std::collections::HashMap<String, Vec<String>>,
+    absolute: bool,
+    in_block: bool,
+    out: &mut Vec<crate::resolve::Import>,
 ) {
+    let import = |local: Option<String>, path: Vec<String>, at: PmSpan| crate::resolve::Import {
+        local,
+        path,
+        absolute,
+        span: span_of(at),
+        in_block,
+    };
     match tree {
         syn::UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
-            collect_use(&p.tree, prefix, out);
+            collect_use(&p.tree, prefix, absolute, in_block, out);
             prefix.pop();
+        }
+        // `use a::b::{self}` imports `b`.
+        syn::UseTree::Name(n) if n.ident == "self" => {
+            if let Some(last) = prefix.last() {
+                out.push(import(Some(last.clone()), prefix.clone(), n.ident.span()));
+            }
         }
         syn::UseTree::Name(n) => {
             let mut full = prefix.clone();
             full.push(n.ident.to_string());
-            out.insert(n.ident.to_string(), full);
+            out.push(import(Some(n.ident.to_string()), full, n.ident.span()));
         }
+        // `use a::Trait as _;` brings no name into scope.
+        syn::UseTree::Rename(r) if r.rename == "_" => {}
         syn::UseTree::Rename(r) => {
             let mut full = prefix.clone();
-            full.push(r.ident.to_string());
-            out.insert(r.rename.to_string(), full);
+            if r.ident != "self" {
+                full.push(r.ident.to_string());
+            }
+            out.push(import(Some(r.rename.to_string()), full, r.ident.span()));
         }
         syn::UseTree::Group(g) => {
             for t in &g.items {
-                collect_use(t, prefix, out);
+                collect_use(t, prefix, absolute, in_block, out);
             }
         }
-        syn::UseTree::Glob(_) => {}
+        syn::UseTree::Glob(g) => {
+            if !prefix.is_empty() {
+                out.push(import(None, prefix.clone(), g.star_token.span));
+            }
+        }
     }
 }
 
@@ -804,7 +871,19 @@ impl Lower<'_> {
                     init: Some(self.expr(&c.expr)?),
                     diverge: None,
                 }),
-                syn::Stmt::Item(syn::Item::Use(_)) => {}
+                // In an embedded engine's module it applies to the whole module (see
+                // `collect_items_mode`); a watched file resolves paths without it.
+                syn::Stmt::Item(syn::Item::Use(u)) => BLOCK_USES.with(|b| {
+                    if let Some(out) = b.borrow_mut().as_mut() {
+                        collect_use(
+                            &u.tree,
+                            &mut Vec::new(),
+                            u.leading_colon.is_some(),
+                            true,
+                            out,
+                        );
+                    }
+                }),
                 syn::Stmt::Item(item) => {
                     return self.err(
                         item.span(),

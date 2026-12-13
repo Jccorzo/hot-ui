@@ -360,6 +360,15 @@ impl<'c, 'a> Gen<'c, 'a> {
         Ok(slot)
     }
 
+    /// Whether an identifier pattern may be a unit variant, unit struct or const a `use`
+    /// brings in: a capitalized name the module imports, or any capitalized name when the
+    /// module has a glob import.
+    fn may_be_imported_path(&self, name: &str) -> bool {
+        name.starts_with(|c: char| c.is_ascii_uppercase())
+            && (self.ctx.scope.uses().contains_key(name)
+                || self.ctx.scope.imports().iter().any(|i| i.local.is_none()))
+    }
+
     fn is_scope_const(&self, name: &str) -> bool {
         self.ctx
             .scope
@@ -414,7 +423,7 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn type_shape(&self, name: &str) -> Option<Rc<StructShape>> {
         let (types, module) = self.ctx.types?;
-        let id = types.lookup(module, name)?;
+        let id = types.lookup_declared(module, name)?;
         types.get(id)?.shape.clone()
     }
 
@@ -469,6 +478,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             PatIr::Rest => Pat::Rest,
             PatIr::Ident { name, sub: None } if self.is_scope_const(name) => {
                 Pat::Const(Rc::from(vec![name.clone()]))
+            }
+            PatIr::Ident { name, sub: None } if self.may_be_imported_path(name) => {
+                let slot = self.bind(name, None)?;
+                Pat::BindOrPath(slot, Rc::from(vec![name.clone()]))
             }
             PatIr::Ident { name, sub } => {
                 let sub = match sub {
@@ -724,7 +737,8 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let (shape, type_default) = if path.len() == 1 {
                     let shape = self.type_shape(&path[0]);
                     let def = self.ctx.types.and_then(|(t, m)| {
-                        t.lookup(m, &path[0]).and_then(|id| t.default_value(id))
+                        t.lookup_declared(m, &path[0])
+                            .and_then(|id| t.default_value(id))
                     });
                     (shape, def)
                 } else {
@@ -739,6 +753,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     has_rest: rest.is_some(),
                     shape,
                     type_default,
+                    link: Default::default(),
                 });
                 let ix = (self.structs.len() - 1) as u32;
                 self.emit(Op::MakeStruct, 0, ix, span)?;

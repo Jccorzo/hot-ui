@@ -43,6 +43,8 @@ pub mod lower;
 #[cfg(feature = "dev")]
 pub mod registry;
 #[cfg(feature = "vm")]
+pub(crate) mod resolve;
+#[cfg(feature = "vm")]
 pub(crate) mod rt;
 #[cfg(feature = "vm")]
 pub mod scope;

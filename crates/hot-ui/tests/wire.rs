@@ -1057,3 +1057,89 @@ fn unknown_types_are_errors_not_guesses() {
         ));
     });
 }
+
+both!(SHARED {
+    #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+    pub struct Sku {
+        pub code: String,
+    }
+    pub type Key = u64;
+});
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct Basket {
+    pub id: Key,
+    pub skus: Vec<Sku>,
+    pub keyed: BTreeMap<Key, Sku>,
+}
+
+/// `Basket` as a module that imports `Sku` and `Key` (as `K`) from `shared` declares it.
+const BASKET: &str = r#"
+use crate::shared::{Sku, Key as K};
+use crate::shared;
+#[derive(Serialize, Deserialize, Default)]
+pub struct Basket { pub id: K, pub skus: Vec<Sku>, pub keyed: BTreeMap<K, shared::Sku> }
+pub fn sample() -> Basket {
+    Basket { id: 18446744073709551615, skus: vec![Sku { code: "a".to_string() }], ..Default::default() }
+}
+"#;
+
+#[test]
+fn names_imported_with_use_encode_like_the_compiled_type() {
+    let mut e = HotEngine::new(EvalLimits::DEFAULT);
+    e.upsert_module("shared", SHARED).unwrap();
+    e.upsert_module("basket", BASKET).unwrap();
+    let value = Basket {
+        id: u64::MAX,
+        skus: vec![Sku { code: "a".into() }, Sku { code: "b".into() }],
+        keyed: BTreeMap::from([(2, Sku { code: "x".into() }), (1, Sku { code: "y".into() })]),
+    };
+    let bytes = postcard::to_allocvec(&value).unwrap();
+    let json = serde_json::to_string(&value).unwrap();
+    e.with_types(|reg| {
+        let id = reg.lookup("basket", "Basket").expect("Basket");
+        let hv = decode_postcard(reg, WireType::Declared(id), &bytes, &limits()).unwrap();
+        assert_eq!(
+            encode_postcard(reg, WireType::Declared(id), &hv).unwrap(),
+            bytes
+        );
+        assert_eq!(encode_json(reg, WireType::Declared(id), &hv).unwrap(), json);
+        assert_eq!(
+            decode_json(reg, WireType::Declared(id), &json, &limits()).unwrap(),
+            hv
+        );
+        // A type as written in the importing module.
+        for written in ["Sku", "shared::Sku", "crate::shared::Sku"] {
+            let path = written.split("::").map(String::from).collect();
+            let hint = TypeHint::Vec(Box::new(TypeHint::Named(path)));
+            let ty = WireType::Hint {
+                module: "basket",
+                hint: &hint,
+            };
+            let skus = postcard::to_allocvec(&value.skus).unwrap();
+            let hv = decode_postcard(reg, ty, &skus, &limits())
+                .unwrap_or_else(|e| panic!("{written}: {e}"));
+            assert_eq!(encode_postcard(reg, ty, &hv).unwrap(), skus, "{written}");
+        }
+        let key = TypeHint::Named(vec!["K".into()]);
+        let ty = WireType::Hint {
+            module: "basket",
+            hint: &key,
+        };
+        let hv = decode_json(reg, ty, &u64::MAX.to_string(), &limits()).unwrap();
+        assert_eq!(hv.as_u64(), Some(u64::MAX));
+    });
+    let built = call(&e, "basket", "sample");
+    e.with_types(|reg| {
+        let id = reg.lookup("basket", "Basket").unwrap();
+        let expected = Basket {
+            id: u64::MAX,
+            skus: vec![Sku { code: "a".into() }],
+            keyed: BTreeMap::new(),
+        };
+        assert_eq!(
+            encode_postcard(reg, WireType::Declared(id), &built).unwrap(),
+            postcard::to_allocvec(&expected).unwrap()
+        );
+    });
+}
