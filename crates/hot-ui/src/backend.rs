@@ -49,6 +49,23 @@ pub trait UiBackend: Clone + 'static {
         ctx: &mut Ctx<'_, Self>,
     ) -> Result<RtVal<Self>, String>;
 
+    /// Applies `method` to an element under construction where it stands, without moving it,
+    /// when the backend can (a style or a child, say). Returns `Ok(true)` when it did; `Ok(false)`
+    /// leaves `node` and `args` as they were, and the call goes to [`UiBackend::node_method`].
+    ///
+    /// Elements can be large, so a backend whose builders work through `&mut` access saves a
+    /// copy of the element per call by implementing this. The default does nothing in place.
+    fn node_method_in_place(
+        &self,
+        node: &mut Self::Node,
+        method: &str,
+        args: &mut Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<bool, String> {
+        let _ = (node, method, args, ctx);
+        Ok(false)
+    }
+
     /// Calls `method` on a host value (an opaque value or an enum the host knows, such as an
     /// icon). `Ok(None)` when the backend has no such method for the value.
     fn value_method(

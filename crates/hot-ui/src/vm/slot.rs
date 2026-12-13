@@ -1,0 +1,104 @@
+//! The values on the VM's stack.
+//!
+//! A backend's elements can be large (a GPUI `Div` is well over a kilobyte), and every value of
+//! [`RtVal`] is as large as its largest variant, so a stack of `RtVal`s copies a whole element
+//! each time any value is pushed, popped or stored. A [`Slot`] keeps plain data inline and
+//! boxes everything else: moving a slot copies a few words, and an element stays in its box
+//! while its methods change it in place.
+
+use crate::backend::{RtVal, UiBackend};
+use crate::value::HotVal;
+
+/// One value on the VM's stack (an operand or a local).
+pub(crate) enum Slot<B: UiBackend> {
+    /// Plain data.
+    Data(HotVal),
+    /// An element under construction.
+    Node(Box<B::Node>),
+    /// Any other value that is not plain data (closures, elements, lists of elements, ...).
+    Other(Box<RtVal<B>>),
+    /// A value moved out of its local.
+    Moved,
+}
+
+impl<B: UiBackend> Slot<B> {
+    /// The slot holding `v`.
+    #[inline]
+    pub(crate) fn from_rt(v: RtVal<B>) -> Self {
+        match v {
+            RtVal::Data(h) => Slot::Data(h),
+            RtVal::Node(n) => Slot::Node(Box::new(n)),
+            RtVal::Moved => Slot::Moved,
+            other => Slot::Other(Box::new(other)),
+        }
+    }
+
+    /// The value the slot holds.
+    #[inline]
+    pub(crate) fn into_rt(self) -> RtVal<B> {
+        match self {
+            Slot::Data(h) => RtVal::Data(h),
+            Slot::Node(n) => RtVal::Node(*n),
+            Slot::Other(b) => *b,
+            Slot::Moved => RtVal::Moved,
+        }
+    }
+
+    /// A copy when the value can be copied (anything but elements).
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        match self {
+            Slot::Data(h) => Some(Slot::Data(h.clone())),
+            Slot::Other(b) => b.try_clone().map(|v| Slot::Other(Box::new(v))),
+            Slot::Node(_) | Slot::Moved => None,
+        }
+    }
+
+    /// The boolean the slot holds.
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Slot::Data(h) => h.as_bool(),
+            Slot::Other(b) => b.as_bool(),
+            _ => None,
+        }
+    }
+
+    /// What kind of value the slot holds, for messages.
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
+            Slot::Data(h) => h.type_name(),
+            Slot::Node(_) => "element builder",
+            Slot::Other(b) => b.kind_name(),
+            Slot::Moved => "moved value",
+        }
+    }
+
+    /// The value as an `RtVal` that can be changed where it stands (plain data and elements
+    /// are boxed the first time; the slot keeps that form).
+    pub(crate) fn rt_mut(&mut self) -> &mut RtVal<B> {
+        if !matches!(self, Slot::Other(_)) {
+            let v = std::mem::replace(self, Slot::Moved).into_rt();
+            *self = Slot::Other(Box::new(v));
+        }
+        match self {
+            Slot::Other(b) => b,
+            _ => unreachable!("boxed above"),
+        }
+    }
+
+    /// Puts plain data and elements back in their unboxed forms after [`Slot::rt_mut`].
+    pub(crate) fn normalize(&mut self) {
+        if matches!(self, Slot::Other(b) if matches!(**b, RtVal::Data(_) | RtVal::Node(_) | RtVal::Moved))
+        {
+            let v = std::mem::replace(self, Slot::Moved).into_rt();
+            *self = Slot::from_rt(v);
+        }
+    }
+
+    /// The value as an `RtVal`, when the slot holds a boxed one.
+    pub(crate) fn other(&self) -> Option<&RtVal<B>> {
+        match self {
+            Slot::Other(b) => Some(b),
+            _ => None,
+        }
+    }
+}

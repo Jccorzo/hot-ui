@@ -36,6 +36,10 @@ pub(super) struct KitPart {
     pub setup: TokenStream2,
     /// Arms of the node transition (`(BuiltNode::Div(d), "method") => ..`).
     pub transitions: TokenStream2,
+    /// The methods those arms intercept.
+    pub transition_methods: Vec<&'static str>,
+    /// Arms of `HotCustomNode::apply_method_in_place` (`KitNode::X(el) => ..`).
+    pub in_place: TokenStream2,
     /// Method names for hints.
     pub methods: Vec<&'static str>,
     /// Function paths for hints.
@@ -51,6 +55,8 @@ impl KitPart {
         self.items.extend(other.items);
         self.setup.extend(other.setup);
         self.transitions.extend(other.transitions);
+        self.transition_methods.extend(other.transition_methods);
+        self.in_place.extend(other.in_place);
         self.methods.extend(other.methods);
         self.fns.extend(other.fns);
     }
@@ -476,6 +482,8 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
         items,
         setup,
         transitions,
+        transition_methods,
+        in_place,
         mut methods,
         mut fns,
     } = all;
@@ -524,6 +532,18 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
                     #dispatch
                 }
             }
+
+            fn apply_method_in_place(
+                &mut self,
+                method: &str,
+                args: &mut ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+                ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                match self {
+                    #in_place
+                    _ => ::std::result::Result::Ok(false),
+                }
+            }
         }
 
         #items
@@ -537,7 +557,7 @@ pub(super) fn expand(kit: &Path) -> TokenStream2 {
         pub fn install_gpui_kit_extensions() {
             static ONCE: ::std::sync::Once = ::std::sync::Once::new();
             ONCE.call_once(|| {
-                register_node_transition(::std::sync::Arc::new(|node, method, args, ctx| {
+                register_node_transition_for(&[#(#transition_methods),*], ::std::sync::Arc::new(|node, method, args, ctx| {
                     match (node, method) {
                         #transitions
                         (other, _) => {

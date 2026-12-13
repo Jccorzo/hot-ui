@@ -42,6 +42,8 @@ struct BenchReport {
     frame_hot_interpreted_us: f64,
     frame_overhead_us: f64,
     frame_overhead_pct: f64,
+    rtval_size_bytes: usize,
+    built_node_size_bytes: usize,
 }
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -206,14 +208,35 @@ fn main() {
                 window.refresh();
                 window.render_frame(cx);
             }
+            let _ = hot_ui::vm::stats::take();
             let t0 = Instant::now();
             for _ in 0..FRAME_ITERS {
                 window.refresh();
                 window.render_frame(cx);
             }
-            t0.elapsed().as_secs_f64() * 1_000_000.0 / FRAME_ITERS as f64
+            let us = t0.elapsed().as_secs_f64() * 1_000_000.0 / FRAME_ITERS as f64;
+            let stats = hot_ui::vm::stats::take();
+            eprintln!("vm stats per frame: {:?} / {FRAME_ITERS}", stats);
+            us
         })
         .unwrap();
+
+    // For profiling: keep rendering interpreted frames for `BENCH_HOT_UI_SPIN_SECS` seconds so a
+    // sampling profiler can attach to the process.
+    if let Some(secs) = std::env::var("BENCH_HOT_UI_SPIN_SECS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+    {
+        eprintln!("spinning interpreted frames for {secs}s (pid {})", std::process::id());
+        cx.update_window(window, |_, window, cx| {
+            let t0 = Instant::now();
+            while t0.elapsed().as_secs_f64() < secs {
+                window.refresh();
+                window.render_frame(cx);
+            }
+        })
+        .unwrap();
+    }
 
     let frame_overhead_us = frame_hot_interpreted_us - frame_compiled_us;
     let frame_overhead_pct = if frame_compiled_us > 0.0 {
@@ -236,6 +259,8 @@ fn main() {
         frame_hot_interpreted_us,
         frame_overhead_us,
         frame_overhead_pct,
+        rtval_size_bytes: std::mem::size_of::<hot_ui::RtVal<hot_bridge::GpuiBackend>>(),
+        built_node_size_bytes: std::mem::size_of::<hot_bridge::BuiltNode>(),
     };
 
     println!("{}", serde_json::to_string_pretty(&report).unwrap());

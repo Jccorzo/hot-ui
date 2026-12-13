@@ -114,6 +114,8 @@ pub(crate) struct Proto {
     pub code: Vec<u32>,
     /// `(first pc, span)` runs, in pc order.
     pub lines: Vec<(u32, Span)>,
+    /// The span of every instruction, by pc (from `lines`).
+    pub spans: Box<[Span]>,
     pub consts: Vec<HotVal>,
     pub strs: Vec<Rc<str>>,
     pub paths: Vec<Rc<[String]>>,
@@ -140,7 +142,16 @@ pub(crate) struct Proto {
 
 impl Proto {
     /// The span of the instruction at `pc`.
+    #[inline]
     pub fn span_at(&self, pc: usize) -> Span {
+        match self.spans.get(pc) {
+            Some(s) => *s,
+            None => self.span_by_runs(pc),
+        }
+    }
+
+    /// The span of the instruction at `pc`, from the runs in `lines`.
+    pub fn span_by_runs(&self, pc: usize) -> Span {
         let ix = self
             .lines
             .partition_point(|(start, _)| (*start as usize) <= pc);
@@ -227,6 +238,9 @@ pub(crate) struct MethodDesc {
     pub turbofish: Option<Rc<str>>,
     /// A mutating method (`push`, `pop`, ..) on this local.
     pub mut_local: Option<u16>,
+    /// On an element, the backend may apply it in place (every method but the ones the VM runs
+    /// itself: `when`, `when_some`, `when_none`, `map`).
+    pub node_in_place: bool,
 }
 
 /// A field read or write.

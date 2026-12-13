@@ -143,10 +143,23 @@ impl<'c, 'a> Gen<'c, 'a> {
         if self.code.len() > MAX_INSTRUCTIONS {
             return Err(self.too_large());
         }
+        let spans = (0..self.code.len())
+            .map(|pc| {
+                let ix = self
+                    .lines
+                    .partition_point(|(start, _)| (*start as usize) <= pc);
+                if ix == 0 {
+                    self.span
+                } else {
+                    self.lines[ix - 1].1
+                }
+            })
+            .collect();
         Ok(Proto {
             name: self.name,
             code: self.code,
             lines: self.lines,
+            spans,
             consts: self.consts,
             strs: self.strs,
             paths: self.paths,
@@ -1025,6 +1038,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             name: Rc::from(method),
             turbofish: turbofish.map(Rc::from),
             mut_local,
+            node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
         });
         let ix = (self.methods.len() - 1) as u32;
         self.emit(Op::CallMethod, argc, ix, span)?;

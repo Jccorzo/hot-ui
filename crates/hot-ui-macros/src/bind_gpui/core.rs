@@ -121,6 +121,66 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             fn into_any_element(self: ::std::boxed::Box<Self>) -> #gpui::AnyElement;
 
             fn into_boxed_any(self: ::std::boxed::Box<Self>) -> ::std::boxed::Box<dyn ::std::any::Any>;
+
+            /// Applies `method` without moving the node (see
+            /// `hot_ui::UiBackend::node_method_in_place`); `Ok(false)` leaves it to
+            /// `apply_method`. The default applies nothing in place.
+            fn apply_method_in_place(
+                &mut self,
+                method: &str,
+                args: &mut ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+                ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                ::std::result::Result::Ok(false)
+            }
+        }
+
+        /// `Styled` through `&mut` access to an element's style, so a style method changes the
+        /// element where it stands.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub struct HotStyleMut<'a>(pub &'a mut #gpui::StyleRefinement);
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        impl #gpui::Styled for HotStyleMut<'_> {
+            fn style(&mut self) -> &mut #gpui::StyleRefinement {
+                self.0
+            }
+        }
+
+        /// `ParentElement` through `&mut` access, so `.child(..)` adds to the element where it
+        /// stands.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub struct HotParentMut<'a, T: #gpui::ParentElement>(pub &'a mut T);
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        impl<T: #gpui::ParentElement> #gpui::ParentElement for HotParentMut<'_, T> {
+            fn extend(&mut self, elements: impl ::std::iter::IntoIterator<Item = #gpui::AnyElement>) {
+                self.0.extend(elements)
+            }
+        }
+
+        /// Applies a style or parent method to `el` in place; `Ok(false)` (with `args` as they
+        /// were) for any other method.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_apply_in_place<T: #gpui::Styled + #gpui::ParentElement>(
+            el: &mut T,
+            method: &str,
+            args: &mut ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+        ) -> ::std::result::Result<bool, ::std::string::String> {
+            if apply_styled_method(HotStyleMut(el.style()), method, args)?.is_ok() {
+                return ::std::result::Result::Ok(true);
+            }
+            if method != "child" && method != "children" {
+                return ::std::result::Result::Ok(false);
+            }
+            let taken = ::std::mem::take(args);
+            match apply_parent_method(HotParentMut(el), method, taken)? {
+                ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
+                ::std::result::Result::Err((_, back)) => {
+                    *args = back;
+                    ::std::result::Result::Ok(false)
+                }
+            }
         }
 
         /// Fluent GPUI element builder node tracking exact Rust type transitions across chains.
@@ -179,8 +239,15 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         static __HOT_GPUI_TRANSITIONS: ::std::sync::OnceLock<
-            ::std::sync::RwLock<::std::vec::Vec<HotNodeTransition>>,
+            ::std::sync::RwLock<::std::vec::Vec<HotScopedTransition>>,
         > = ::std::sync::OnceLock::new();
+
+        /// A node transition with the methods it can intercept (`None`: any method).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub type HotScopedTransition = (
+            ::std::option::Option<&'static [&'static str]>,
+            HotNodeTransition,
+        );
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         static __HOT_GPUI_SETUP_VER: ::std::sync::atomic::AtomicU64 =
@@ -224,10 +291,27 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn register_node_transition(transition: HotNodeTransition) {
+            register_scoped_transition(::std::option::Option::None, transition);
+        }
+
+        /// Registers a node transition that only intercepts `methods` (calls of other methods
+        /// skip it, and style and child methods can then change an element in place).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn register_node_transition_for(
+            methods: &'static [&'static str],
+            transition: HotNodeTransition,
+        ) {
+            register_scoped_transition(::std::option::Option::Some(methods), transition);
+        }
+
+        fn register_scoped_transition(
+            methods: ::std::option::Option<&'static [&'static str]>,
+            transition: HotNodeTransition,
+        ) {
             let lock = __HOT_GPUI_TRANSITIONS
                 .get_or_init(|| ::std::sync::RwLock::new(::std::vec::Vec::new()));
             if let ::std::result::Result::Ok(mut g) = lock.write() {
-                g.push(transition);
+                g.push((methods, transition));
                 __HOT_GPUI_SETUP_VER.fetch_add(1, ::std::sync::atomic::Ordering::Release);
             }
         }
@@ -316,7 +400,7 @@ pub(super) fn backend_struct() -> TokenStream2 {
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub struct GpuiBackend {
             host: ::std::rc::Rc<hot_ui::HostTable<Self>>,
-            transitions: ::std::rc::Rc<[HotNodeTransition]>,
+            transitions: ::std::rc::Rc<[HotScopedTransition]>,
             known: ::std::rc::Rc<[HotKnownNames]>,
         }
 
@@ -341,7 +425,7 @@ pub(super) fn backend_struct() -> TokenStream2 {
                                 }
                             }
                         }
-                        let transitions: ::std::vec::Vec<HotNodeTransition> = __HOT_GPUI_TRANSITIONS
+                        let transitions: ::std::vec::Vec<HotScopedTransition> = __HOT_GPUI_TRANSITIONS
                             .get()
                             .and_then(|lock| lock.read().ok().map(|g| g.clone()))
                             .unwrap_or_default();
@@ -1844,6 +1928,31 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 ::std::option::Option::None
             }
 
+            fn node_method_in_place(
+                &self,
+                node: &mut Self::Node,
+                method: &str,
+                args: &mut ::std::vec::Vec<hot_ui::RtVal<Self>>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<bool, ::std::string::String> {
+                if method == "id" || method == "into_any_element" || method == "into_element" {
+                    return ::std::result::Result::Ok(false);
+                }
+                let intercepted = self
+                    .transitions
+                    .iter()
+                    .any(|(only, _)| only.is_none_or(|m| m.contains(&method)));
+                match node {
+                    BuiltNode::Div(d) if !intercepted => hot_apply_in_place(d, method, args),
+                    BuiltNode::StatefulDiv(s) if !intercepted => hot_apply_in_place(s, method, args),
+                    BuiltNode::Style(st) => {
+                        ::std::result::Result::Ok(apply_styled_method(HotStyleMut(st), method, args)?.is_ok())
+                    }
+                    BuiltNode::Custom(c) => c.apply_method_in_place(method, args, ctx),
+                    _ => ::std::result::Result::Ok(false),
+                }
+            }
+
             fn node_method(
                 &self,
                 node: Self::Node,
@@ -1863,7 +1972,10 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                 let (node, args) = if !matches!(node, BuiltNode::Custom(_)) && !self.transitions.is_empty() {
                     let mut cur_node = node;
                     let mut cur_args = args;
-                    for hook in self.transitions.iter() {
+                    for (only, hook) in self.transitions.iter() {
+                        if only.is_some_and(|m| !m.contains(&method)) {
+                            continue;
+                        }
                         match hook(cur_node, method, cur_args, ctx)? {
                             ::std::result::Result::Ok(res) => return ::std::result::Result::Ok(res),
                             ::std::result::Result::Err((n, a)) => {

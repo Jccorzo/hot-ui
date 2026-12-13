@@ -15,6 +15,10 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod op;
+mod slot;
+pub mod stats;
+
+use slot::Slot;
 
 use std::any::{Any, TypeId as AnyTypeId};
 use std::cell::RefCell;
@@ -230,9 +234,10 @@ enum Iter<B: UiBackend> {
 
 /// The reusable buffers of a run.
 struct Scratch<B: UiBackend> {
-    stack: Vec<RtVal<B>>,
+    stack: Vec<Slot<B>>,
     frames: Vec<Frame>,
     iters: Vec<Iter<B>>,
+    args: Vec<RtVal<B>>,
 }
 
 thread_local! {
@@ -248,6 +253,7 @@ fn take_scratch<B: UiBackend>() -> Scratch<B> {
             stack: Vec::with_capacity(256),
             frames: Vec::with_capacity(16),
             iters: Vec::new(),
+            args: Vec::new(),
         })
 }
 
@@ -255,6 +261,7 @@ fn put_scratch<B: UiBackend>(mut s: Scratch<B>) {
     s.stack.clear();
     s.frames.clear();
     s.iters.clear();
+    s.args.clear();
     SCRATCH.with(|c| {
         c.borrow_mut().insert(AnyTypeId::of::<B>(), Box::new(s));
     });
@@ -266,7 +273,7 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     window: Option<&'a mut B::Window>,
     cx: &'a mut B::Cx,
     slots: Option<&'a mut HotSlots<B::Element>>,
-    stack: Vec<RtVal<B>>,
+    stack: Vec<Slot<B>>,
     frames: Vec<Frame>,
     iters: Vec<Iter<B>>,
     limits: EvalLimits,
@@ -278,6 +285,14 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     stack_base: usize,
     tracked: Option<RtVal<B>>,
     file: Arc<Path>,
+    /// A buffer for the arguments of in-place element methods (kept between calls).
+    arg_buf: Vec<RtVal<B>>,
+    /// Element methods applied in place during this run.
+    in_place_hits: u64,
+    /// Element methods made by value, and field reads with and without a cached slot.
+    node_calls: u64,
+    field_hits: u64,
+    field_misses: u64,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -311,6 +326,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             stack_base: stack_position(),
             tracked: None,
             file,
+            arg_buf: s.args,
+            in_place_hits: 0,
+            node_calls: 0,
+            field_hits: 0,
+            field_misses: 0,
         }
     }
 
@@ -318,10 +338,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let stack = std::mem::take(&mut self.stack);
         let frames = std::mem::take(&mut self.frames);
         let iters = std::mem::take(&mut self.iters);
+        let args = std::mem::take(&mut self.arg_buf);
+        stats::add_in_place(self.in_place_hits);
+        stats::add_run(self.node_calls, self.field_hits, self.field_misses);
         put_scratch(Scratch {
             stack,
             frames,
             iters,
+            args,
         });
     }
 
@@ -439,7 +463,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         self.enter_call(span)?;
         let base = self.stack.len() - argc;
         self.stack
-            .resize_with(base + proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+            .resize_with(base + proto.nslots as usize, || Slot::Data(HotVal::Unit));
         let writeback = proto
             .param_mut_ref
             .iter()
@@ -487,11 +511,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Some(cl) => cl,
                     None => std::mem::replace(v, RtVal::Moved),
                 };
-                self.stack.push(val);
+                self.stack.push(Slot::from_rt(val));
             }
         }
         self.stack
-            .resize_with(base + c.proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+            .resize_with(base + c.proto.nslots as usize, || Slot::Data(HotVal::Unit));
         self.frames.push(Frame {
             proto: c.proto.clone(),
             module: c.module.clone(),
@@ -518,7 +542,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         let argc = args.len();
         let mark = self.stack.len();
-        self.stack.extend(args);
+        self.push_all(args);
         if let Err(e) = self.push_closure_frame(closure, argc, span, true) {
             self.stack.truncate(mark);
             return Err(e);
@@ -551,44 +575,42 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 match op {
                     Op::Nop => {}
                     Op::Ext => ext = (bx_of(w)) << 16,
-                    Op::Const => self.stack.push(RtVal::Data(proto.consts[bx].clone())),
-                    Op::Unit => self.stack.push(RtVal::Data(HotVal::Unit)),
+                    Op::Const => self.push(RtVal::Data(proto.consts[bx].clone())),
+                    Op::Unit => self.push(RtVal::Data(HotVal::Unit)),
                     Op::LoadLocal => {
                         let slot = &mut self.stack[base + bx];
                         let v = match slot {
-                            RtVal::Data(HotVal::Int(i)) => RtVal::Data(HotVal::Int(*i)),
-                            RtVal::Data(HotVal::Bool(b)) => RtVal::Data(HotVal::Bool(*b)),
-                            RtVal::Data(HotVal::Float(f)) => RtVal::Data(HotVal::Float(*f)),
+                            Slot::Data(h) => Slot::Data(h.clone()),
                             _ => match slot.try_clone() {
                                 Some(v) => v,
-                                None if matches!(slot, RtVal::Moved) => {
+                                None if matches!(slot, Slot::Moved) => {
                                     let name = proto.slot_names[bx].clone();
                                     return self.fail(
                                         proto.span_at(pc - 1),
                                         format!("use of moved value `{name}`"),
                                     );
                                 }
-                                None => std::mem::replace(slot, RtVal::Moved),
+                                None => std::mem::replace(slot, Slot::Moved),
                             },
                         };
                         self.stack.push(v);
                     }
                     Op::StoreLocal => {
-                        let v = self.pop();
+                        let v = self.stack.pop().expect("operand on the stack");
                         self.stack[base + bx] = v;
                     }
                     Op::Pop => {
                         self.stack.pop();
                     }
                     Op::Squash => {
-                        let top = self.pop();
+                        let top = self.stack.pop().expect("operand on the stack");
                         let len = self.stack.len();
                         self.stack.truncate(len - bx);
                         self.stack.push(top);
                     }
                     Op::Jump => pc = target,
                     Op::JumpIfFalse => {
-                        let c = self.pop();
+                        let c = self.stack.pop().expect("operand on the stack");
                         let b = match c.as_bool() {
                             Some(b) => b,
                             None if a & 1 == 1 => false,
@@ -615,9 +637,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             );
                         };
                         if op == Op::ExpectBool {
-                            *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
+                            *self.stack.last_mut().unwrap() = Slot::Data(HotVal::Bool(b));
                         } else if b == or {
-                            *self.stack.last_mut().unwrap() = RtVal::Data(HotVal::Bool(b));
+                            *self.stack.last_mut().unwrap() = Slot::Data(HotVal::Bool(b));
                             pc = target;
                         } else {
                             self.stack.pop();
@@ -644,7 +666,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         {
                             if let Some(res) = rt::int_binop(bop, *x, *y) {
                                 match res {
-                                    Ok(v) => self.stack.push(RtVal::Data(v)),
+                                    Ok(v) => self.push(RtVal::Data(v)),
                                     Err(m) => return self.fail(proto.span_at(pc - 1), m),
                                 }
                                 continue;
@@ -663,22 +685,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         let v = rt::apply_binop(self.backend, bop, l, r)
                             .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
-                        self.stack.push(v);
+                        self.push(v);
                     }
                     Op::Not | Op::Neg => {
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         let out = rt::apply_unary(op == Op::Neg, &v)
                             .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
-                        self.stack.push(out);
+                        self.push(out);
                     }
                     Op::ExpectInt => {
                         let ok = self
                             .stack
                             .last()
-                            .and_then(RtVal::as_hot)
-                            .and_then(HotVal::as_int)
-                            .is_some();
+                            .is_some_and(|v| matches!(v, Slot::Data(HotVal::Int(_))));
                         if !ok {
                             let msg = match a {
                                 0 => "range start must be an integer",
@@ -695,7 +715,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let segs = proto.paths[bx].clone();
                         match self.path_value(&module, &segs, span)? {
-                            PathOut::Value(v) => self.stack.push(v),
+                            PathOut::Value(v) => self.push(v),
                             PathOut::Frame(m, p) => {
                                 self.frames[fi].pc = pc;
                                 self.push_fn_frame(m, p, 0, &[], span, false)?;
@@ -711,7 +731,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         // where they are and become the callee's first locals.
                         if desc.direct && self.backend.host().exact_function(&desc.path).is_none() {
                             if let Some(slot) = desc.local {
-                                if let RtVal::Closure(c) = &self.stack[base + slot as usize] {
+                                if let Some(RtVal::Closure(c)) =
+                                    self.stack[base + slot as usize].other()
+                                {
                                     let c = c.clone();
                                     self.frames[fi].pc = pc;
                                     self.push_closure_frame(&c, argc, span, false)?;
@@ -746,27 +768,27 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 continue 'frames;
                             }
                         }
-                        let args = self.stack.split_off(self.stack.len() - argc);
+                        let args = self.pop_n(argc);
                         let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
                             Ok(v) => {
-                                self.stack.push(v);
+                                self.push(v);
                                 continue;
                             }
                             Err(args) => args,
                         };
                         match self.resolve_call(&module, base, desc, args, span)? {
-                            CallOut::Value(v) => self.stack.push(v),
+                            CallOut::Value(v) => self.push(v),
                             CallOut::Fn(m, p, args) => {
                                 self.frames[fi].pc = pc;
                                 let n = args.len();
-                                self.stack.extend(args);
+                                self.push_all(args);
                                 self.push_fn_frame(m, p, n, &desc.arg_locals, span, false)?;
                                 continue 'frames;
                             }
                             CallOut::Closure(c, args) => {
                                 self.frames[fi].pc = pc;
                                 let n = args.len();
-                                self.stack.extend(args);
+                                self.push_all(args);
                                 self.push_closure_frame(&c, n, span, false)?;
                                 continue 'frames;
                             }
@@ -786,42 +808,82 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let desc = &proto.methods[bx];
                         let argc = a as usize;
-                        let args = self.stack.split_off(self.stack.len() - argc);
+                        // An element method applied where the element stands on the stack: no
+                        // copy of the element in or out (see `UiBackend::node_method_in_place`).
+                        let recv_ix = self.stack.len() - argc - 1;
+                        if desc.mut_local.is_none()
+                            && desc.node_in_place
+                            && matches!(self.stack[recv_ix], Slot::Node(_))
+                        {
+                            let mut args = std::mem::take(&mut self.arg_buf);
+                            args.extend(self.stack.drain(recv_ix + 1..).map(Slot::into_rt));
+                            let Vm {
+                                stack,
+                                window,
+                                cx,
+                                backend,
+                                ..
+                            } = self;
+                            let Slot::Node(node) = &mut stack[recv_ix] else {
+                                unreachable!("checked above")
+                            };
+                            let mut ctx = Ctx {
+                                window: window.as_deref_mut(),
+                                cx: &mut **cx,
+                                backend: *backend,
+                            };
+                            match backend
+                                .node_method_in_place(node, &desc.name, &mut args, &mut ctx)
+                            {
+                                Ok(true) => {
+                                    args.clear();
+                                    self.arg_buf = args;
+                                    self.in_place_hits += 1;
+                                    continue;
+                                }
+                                Ok(false) => self.stack.extend(args.drain(..).map(Slot::from_rt)),
+                                Err(msg) => {
+                                    return self.fail(span, msg);
+                                }
+                            }
+                            self.arg_buf = args;
+                        }
+                        let args = self.pop_n(argc);
                         if let Some(slot) = desc.mut_local {
-                            if matches!(self.stack[base + slot as usize], RtVal::Moved) {
+                            if matches!(self.stack[base + slot as usize], Slot::Moved) {
                                 let name = proto.slot_names[slot as usize].clone();
                                 return self.fail(span, format!("use of moved value `{name}`"));
                             }
                             let v =
                                 self.mut_method(base + slot as usize, &desc.name, args, span)?;
-                            self.stack.push(v);
+                            self.push(v);
                             continue;
                         }
                         let recv = self.pop();
                         if let Some((m, p)) = self.user_method(&module, &recv, &desc.name) {
                             self.frames[fi].pc = pc;
                             let n = args.len() + 1;
-                            self.stack.push(recv);
-                            self.stack.extend(args);
+                            self.push(recv);
+                            self.push_all(args);
                             self.push_fn_frame(m, p, n, &[], span, false)?;
                             continue 'frames;
                         }
                         let v =
                             self.method(recv, &desc.name, args, desc.turbofish.as_deref(), span)?;
-                        self.stack.push(v);
+                        self.push(v);
                     }
                     Op::GetField => {
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         let out = self.get_field(&proto, bx, v, span)?;
-                        self.stack.push(out);
+                        self.push(out);
                     }
                     Op::GetIndex => {
                         let span = proto.span_at(pc - 1);
                         let b = self.pop();
                         let ix = self.pop();
                         let out = self.get_index(b, ix, span)?;
-                        self.stack.push(out);
+                        self.push(out);
                     }
                     Op::Slice => {
                         let span = proto.span_at(pc - 1);
@@ -837,7 +899,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             None
                         };
                         let out = self.slice(b, from, to, a & 4 != 0, span)?;
-                        self.stack.push(out);
+                        self.push(out);
                     }
                     Op::MakeTuple | Op::MakeList => {
                         let span = proto.span_at(pc - 1);
@@ -845,8 +907,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             self.vm_check_len(bx as u128, span)?;
                         }
                         self.alloc(bx * 16 + 16, span)?;
-                        let items = self.stack.split_off(self.stack.len() - bx);
-                        self.stack.push(if op == Op::MakeTuple {
+                        let items = self.pop_n(bx);
+                        self.push(if op == Op::MakeTuple {
                             rt::pack_tuple(items)
                         } else {
                             rt::pack_list(items)
@@ -865,12 +927,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             };
                             out.push(c);
                         }
-                        self.stack.push(rt::pack_list(out));
+                        self.push(rt::pack_list(out));
                     }
                     Op::MakeStruct => {
                         let span = proto.span_at(pc - 1);
                         let v = self.make_struct(&proto, bx, span)?;
-                        self.stack.push(v);
+                        self.push(v);
                     }
                     Op::MakeRange => {
                         let span = proto.span_at(pc - 1);
@@ -885,24 +947,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.alloc(count as usize * 16, span)?;
                         let out: Vec<HotVal> =
                             (start..end).map(|i| HotVal::Int(i as i64)).collect();
-                        self.stack.push(RtVal::Data(HotVal::list(out)));
+                        self.push(RtVal::Data(HotVal::list(out)));
                     }
                     Op::Cast => {
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         let out = rt::cast_val(v, &proto.strs[bx])
                             .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
-                        self.stack.push(out);
+                        self.push(out);
                     }
                     Op::Format => {
                         let span = proto.span_at(pc - 1);
                         let v = self.format(&module, base, &proto.formats[bx], span)?;
-                        self.stack.push(v);
+                        self.push(v);
                     }
                     Op::Dbg => {
                         let span = proto.span_at(pc - 1);
                         let text = match self.stack.last() {
-                            Some(RtVal::Data(h)) => format!("{h:?}"),
+                            Some(Slot::Data(h)) => format!("{h:?}"),
                             Some(other) => format!("<{}>", other.kind_name()),
                             None => String::new(),
                         };
@@ -918,9 +980,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         match try_value(v) {
-                            Ok(Ok(inner)) => self.stack.push(inner),
+                            Ok(Ok(inner)) => self.push(inner),
                             Ok(Err(ret)) => {
-                                self.stack.push(ret);
+                                self.push(ret);
                                 if let Some(v) = self.do_return()? {
                                     return Ok(v);
                                 }
@@ -941,12 +1003,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         for &s in &child.captures {
                             let slot = &mut self.stack[base + s as usize];
                             caps.push(match slot.try_clone() {
-                                Some(v) => v,
-                                None => std::mem::replace(slot, RtVal::Moved),
+                                Some(v) => v.into_rt(),
+                                None => std::mem::replace(slot, Slot::Moved).into_rt(),
                             });
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
-                        self.stack.push(RtVal::Closure(Rc::new(HotClosure {
+                        self.push(RtVal::Closure(Rc::new(HotClosure {
                             inner: VmClosure {
                                 proto: child,
                                 module: module.clone(),
@@ -957,20 +1019,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::Match => {
                         let v = self.pop();
                         let ok = self.bind_pat(&module, base, &proto.pats[bx], v)?;
-                        self.stack.push(RtVal::Data(HotVal::Bool(ok)));
+                        self.push(RtVal::Data(HotVal::Bool(ok)));
                     }
                     Op::MatchProbe => {
                         let pat = &proto.pats[bx];
                         let top = self.stack.last_mut().expect("scrutinee");
                         let ok = match top.try_clone() {
-                            Some(probe) => self.bind_pat(&module, base, pat, probe)?,
-                            None if pat_matches_ref(pat, top) => {
-                                let v = std::mem::replace(top, RtVal::Moved);
+                            Some(probe) => self.bind_pat(&module, base, pat, probe.into_rt())?,
+                            None if pat_matches_ref(pat, top.rt_mut()) => {
+                                let v = std::mem::replace(top, Slot::Moved).into_rt();
                                 self.bind_pat(&module, base, pat, v)?
                             }
                             None => false,
                         };
-                        self.stack.push(RtVal::Data(HotVal::Bool(ok)));
+                        self.push(RtVal::Data(HotVal::Bool(ok)));
                     }
                     Op::IterStart => {
                         let span = proto.span_at(pc - 1);
@@ -1006,7 +1068,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     self.tick(proto.span_at(pc - 1))?;
                                 }
                                 self.fuel -= 1;
-                                self.stack.push(v);
+                                self.push(v);
                             }
                             None => pc = target,
                         }
@@ -1027,7 +1089,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             ))
                         })?;
                         let stored = match &mut self.stack[base + slot] {
-                            RtVal::Data(t) => match t.field_mut(&fd.name) {
+                            Slot::Data(t) => match t.field_mut(&fd.name) {
                                 Some(f) => {
                                     *f = hv;
                                     true
@@ -1068,17 +1130,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             self.depth = self.depth.saturating_sub(1);
         }
         if frame.boundary {
-            self.tracked = frame
-                .proto
-                .first_param_slot
-                .map(|s| std::mem::replace(&mut self.stack[frame.base + s as usize], RtVal::Moved));
+            self.tracked = frame.proto.first_param_slot.map(|s| {
+                std::mem::replace(&mut self.stack[frame.base + s as usize], Slot::Moved).into_rt()
+            });
         }
         if !frame.writeback.is_empty() {
             if let Some(caller) = self.frames.last() {
                 let cbase = caller.base;
                 for (c, s) in &frame.writeback {
                     let val =
-                        std::mem::replace(&mut self.stack[frame.base + *s as usize], RtVal::Moved);
+                        std::mem::replace(&mut self.stack[frame.base + *s as usize], Slot::Moved);
                     self.stack[cbase + *c as usize] = val;
                 }
             }
@@ -1088,13 +1149,28 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if frame.boundary {
             return Ok(Some(v));
         }
-        self.stack.push(v);
+        self.push(v);
         Ok(None)
     }
 
     #[inline]
     fn pop(&mut self) -> RtVal<B> {
-        self.stack.pop().expect("operand on the stack")
+        self.stack.pop().expect("operand on the stack").into_rt()
+    }
+
+    #[inline]
+    fn push(&mut self, v: RtVal<B>) {
+        self.stack.push(Slot::from_rt(v));
+    }
+
+    /// The top `n` values, in order.
+    fn pop_n(&mut self, n: usize) -> Vec<RtVal<B>> {
+        let at = self.stack.len() - n;
+        self.stack.drain(at..).map(Slot::into_rt).collect()
+    }
+
+    fn push_all(&mut self, vals: Vec<RtVal<B>>) {
+        self.stack.extend(vals.into_iter().map(Slot::from_rt));
     }
 
     fn pop_int(&mut self) -> i64 {
@@ -1222,7 +1298,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
         }
         if let Some(slot) = desc.local {
-            if let RtVal::Closure(c) = &self.stack[base + slot as usize] {
+            if let Some(RtVal::Closure(c)) = self.stack[base + slot as usize].other() {
                 return Ok(CallOut::Closure(c.clone(), args));
             }
         }
@@ -1349,14 +1425,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             RtVal::Data(HotVal::Struct(s)) => {
                 if let Some((shape, i)) = &fd.known {
                     if let Some(f) = s.field_at(shape, *i) {
+                        self.field_hits += 1;
                         return Ok(RtVal::Data(f.clone()));
                     }
                 }
                 if let Some((shape, i)) = &*fd.ic.borrow() {
                     if let Some(f) = s.field_at(shape, *i) {
+                        self.field_hits += 1;
                         return Ok(RtVal::Data(f.clone()));
                     }
                 }
+                self.field_misses += 1;
                 match s.fields.iter().position(|(n, _)| &**n == member) {
                     Some(i) => {
                         if let Some(shape) = s.shape() {
@@ -1499,7 +1578,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         } else {
             None
         };
-        let vals = self.stack.split_off(self.stack.len() - desc.fields.len());
+        let vals = self.pop_n(desc.fields.len());
         self.alloc(32 + desc.fields.len() * 32, span)?;
         let mut map: Vec<(Rc<str>, HotVal)> = Vec::with_capacity(vals.len());
         for ((name, fspan), v) in desc.fields.iter().zip(vals) {
@@ -1614,8 +1693,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         fd: &FormatDesc,
         span: Span,
     ) -> EResult<RtVal<B>> {
-        let named = self.stack.split_off(self.stack.len() - fd.nnamed);
-        let pos = self.stack.split_off(self.stack.len() - fd.npos);
+        let named = self.pop_n(fd.nnamed);
+        let pos = self.pop_n(fd.npos);
         let mut out = String::new();
         let mut next_pos = 0usize;
         let mut name_ix = 0usize;
@@ -1638,7 +1717,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             name_ix += 1;
                             match r {
                                 NameRef::Named(i) => named.get(*i).and_then(RtVal::try_clone),
-                                NameRef::Local(s) => self.stack[base + *s as usize].try_clone(),
+                                NameRef::Local(s) => self.stack[base + *s as usize]
+                                    .try_clone()
+                                    .map(Slot::into_rt),
                                 NameRef::Global(segs) => self.global_value(module, segs)?,
                             }
                         }
@@ -1753,6 +1834,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         match recv {
             RtVal::Node(node) => {
+                self.node_calls += 1;
                 let backend = self.backend;
                 let mut ctx = self.ctx_now();
                 match backend.node_method(node, method, args, &mut ctx) {
@@ -1825,8 +1907,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         args: Vec<RtVal<B>>,
         span: Span,
     ) -> EResult<RtVal<B>> {
+        // The local is changed as an `RtVal` where it stands, then put back in its plain form.
+        self.stack[at].rt_mut();
+        let out = self.mut_method_rt(at, method, args, span);
+        self.stack[at].normalize();
+        out
+    }
+
+    fn mut_method_rt(
+        &mut self,
+        at: usize,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
         let grow = |vm: &Self, items: usize, bytes: usize| -> EResult<()> {
-            match &vm.stack[at] {
+            match vm.stack[at].other().expect("boxed") {
                 RtVal::Data(HotVal::List(v)) => {
                     vm.vm_check_len(v.len() as u128 + items as u128, span)
                 }
@@ -1840,7 +1936,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let unit = RtVal::Data(HotVal::Unit);
         match method {
             "len" | "is_empty" => {
-                if let RtVal::List(items) = &self.stack[at] {
+                if let Some(RtVal::List(items)) = self.stack[at].other() {
                     let n = items.len();
                     return Ok(RtVal::Data(if method == "len" {
                         HotVal::Int(n as i64)
@@ -1849,8 +1945,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }));
                 }
                 let v = match self.stack[at].try_clone() {
-                    Some(v) => v,
-                    None => std::mem::replace(&mut self.stack[at], RtVal::Moved),
+                    Some(v) => v.into_rt(),
+                    None => std::mem::replace(self.stack[at].rt_mut(), RtVal::Moved),
                 };
                 self.method(v, method, args, None, span)
             }
@@ -1865,7 +1961,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 grow(self, 1, added)?;
                 self.alloc(16 + added, span)?;
-                let slot = &mut self.stack[at];
+                let slot = self.stack[at].rt_mut();
                 let bad = match slot {
                     RtVal::Data(HotVal::List(v)) => {
                         match item.into_hot() {
@@ -1909,7 +2005,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 grow(self, 0, suffix.len())?;
                 self.alloc(suffix.len(), span)?;
-                match &mut self.stack[at] {
+                match self.stack[at].rt_mut() {
                     RtVal::Data(HotVal::Str(s)) => {
                         let mut next = String::with_capacity(s.len() + suffix.len());
                         next.push_str(s);
@@ -1929,7 +2025,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 grow(self, extra.len(), 0)?;
                 self.alloc(extra.len() * 16, span)?;
-                let slot = &mut self.stack[at];
+                let slot = self.stack[at].rt_mut();
                 let bad = match slot {
                     RtVal::Data(HotVal::List(v)) => {
                         if extra.iter().all(RtVal::is_data) {
@@ -1957,7 +2053,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
             "pop" => {
-                let res = match &mut self.stack[at] {
+                let res = match self.stack[at].rt_mut() {
                     RtVal::Data(HotVal::List(v)) => Ok(Rc::make_mut(v).pop().map(RtVal::Data)),
                     RtVal::List(v) => Ok(v.pop()),
                     RtVal::Data(HotVal::Str(s)) => {
@@ -1981,8 +2077,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     return self.fail(span, format!("`.{method}()` expects closure"));
                 };
                 let cur = match self.stack[at].try_clone() {
-                    Some(v) => v,
-                    None => std::mem::replace(&mut self.stack[at], RtVal::Moved),
+                    Some(v) => v.into_rt(),
+                    None => std::mem::replace(self.stack[at].rt_mut(), RtVal::Moved),
                 };
                 let Some(items) = rt::into_rt_vec(cur) else {
                     return self.fail(span, format!("`.{method}()` expects a list"));
@@ -2021,7 +2117,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     });
                     kept = keyed.into_iter().map(|(_, it)| it).collect();
                 }
-                self.stack[at] = rt::pack_list(kept);
+                self.stack[at] = Slot::from_rt(rt::pack_list(kept));
                 Ok(unit)
             }
             _ => self.fail(span, format!("unknown method `.{method}()`")),
@@ -2065,7 +2161,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         return Ok(false);
                     }
                 }
-                self.stack[base + *slot as usize] = val;
+                self.stack[base + *slot as usize] = Slot::from_rt(val);
                 true
             }
             Pat::Lit(l) => val.as_hot().is_some_and(|h| h == l),
@@ -2384,10 +2480,10 @@ pub(crate) fn run_fn<B: UiBackend>(
         vm.finish();
         return Err(d);
     }
-    vm.stack.extend(args);
+    vm.push_all(args);
     let base = 0;
     vm.stack
-        .resize_with(base + proto.nslots as usize, || RtVal::Data(HotVal::Unit));
+        .resize_with(base + proto.nslots as usize, || Slot::Data(HotVal::Unit));
     vm.frames.push(Frame {
         proto,
         module: module.clone(),
