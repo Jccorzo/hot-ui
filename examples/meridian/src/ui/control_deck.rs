@@ -5,7 +5,11 @@
 //! `Popover`, tooltips, a context menu, a notification and an alert dialog.
 //!
 //! The Sync button runs an async callback: it waits on a background timer, then bumps a
-//! keyed counter (`cx.spawn(async move |cx| ..).detach()`), compiled or interpreted.
+//! keyed counter (`cx.spawn(async move |cx| ..).detach()`), compiled or interpreted. The
+//! Downlink button runs a window task (`window.spawn(cx, async move |cx| ..).detach()`): after
+//! its timer it counts the pass in keyed state, pushes a notification into the window and
+//! reports the pass, all inside `cx.update(|window, cx| ..)`. If the window closes first, the
+//! task does nothing.
 //!
 //! Each interactive control carries a small `test_support()` marker so headless tests can
 //! click it. The view also calls a plain helper function and the associated functions and
@@ -74,6 +78,8 @@ pub fn render_control_deck(
     let mono = theme::mono_font();
     let syncs = window.use_keyed_state("deck-syncs", cx, |_, _| 0usize);
     let syncs_now = *syncs.read(cx);
+    let downlinks = window.use_keyed_state("deck-downlinks", cx, |_, _| 0usize);
+    let downlinks_now = *downlinks.read(cx);
 
     let arm_cb = on_action.clone();
     let polar_cb = on_action.clone();
@@ -84,6 +90,7 @@ pub fn render_control_deck(
     let tab_cb = on_action.clone();
     let menu_cb = on_action.clone();
     let abort_cb = on_action.clone();
+    let downlink_cb = on_action.clone();
 
     let margin = props.link_margin_pct as f32;
     let tab_names = ["Uplink", "Downlink", "Ranging"];
@@ -365,6 +372,45 @@ pub fn render_control_deck(
                                 });
                             })
                             .detach();
+                        }),
+                )
+                .child(
+                    Button::new("deck-downlink-btn")
+                        .xsmall()
+                        .child(
+                            div()
+                                .id("deck-downlink")
+                                .test_support()
+                                .aria_label(format!("Downlinks {downlinks_now}"))
+                                .child("Downlink"),
+                        )
+                        .on_click(move |_, window, cx| {
+                            let downlinks = downlinks.clone();
+                            let report = downlink_cb.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(400))
+                                        .await;
+                                    let _ = cx.update(|window, cx| {
+                                        let pass = downlinks.update(cx, |n, cx| {
+                                            *n += 1;
+                                            cx.notify();
+                                            *n
+                                        });
+                                        window.push_notification(
+                                            Notification::info(format!("Pass {pass} received"))
+                                                .title("Downlink"),
+                                            cx,
+                                        );
+                                        report.emit(
+                                            ControlDeckAction::DownlinkReceived(pass),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .detach();
                         }),
                 )
                 .child(

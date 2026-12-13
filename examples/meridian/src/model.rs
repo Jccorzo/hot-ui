@@ -1670,6 +1670,8 @@ pub enum ControlDeckAction {
     SetChannels(Vec<bool>),
     SetBands(Vec<usize>),
     SelectTab(usize),
+    /// A downlink pass came in (its number in this window); the deck counts the passes itself.
+    DownlinkReceived(usize),
 }
 
 impl ControlDeckProps {
@@ -1683,6 +1685,7 @@ impl ControlDeckProps {
             ControlDeckAction::SetChannels(flags) => self.channels = flags.clone(),
             ControlDeckAction::SetBands(ixs) => self.bands = ixs.clone(),
             ControlDeckAction::SelectTab(ix) => self.tab_ix = *ix,
+            ControlDeckAction::DownlinkReceived(_) => {}
         }
     }
 }

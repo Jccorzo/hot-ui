@@ -1,11 +1,13 @@
 //! The embedded engine on its own (`hot-ui-vm`: no watcher, no registry, no file access): a view
 //! given as source text is compiled by a `HotEngine`, rendered through the `GpuiBackend` that
-//! `bind_gpui!` generates, clicked, and then replaced by an edited version of its source.
+//! `bind_gpui!` generates, clicked, and then replaced by an edited version of its source. A
+//! second view runs a window task (`window.spawn`) on GPUI's executor, driven by the test clock.
 
 #![cfg(all(feature = "capture", feature = "hot-ui-vm"))]
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -173,5 +175,95 @@ fn a_view_from_source_renders_handles_clicks_and_takes_edits(cx: &mut TestAppCon
         );
         assert!(h.errors.is_empty(), "{:?}", h.errors);
     });
+    assert!(engine.borrow_mut().take_callback_errors().is_empty());
+}
+
+/// A view whose click starts a window task: after a timer it counts the pass in keyed state and
+/// reports it, inside `cx.update(|window, cx| ..)`.
+const WINDOW_TASK_PANEL: &str = r#"
+use gpui_kit::{div, App, Window};
+use std::time::Duration;
+
+struct Panel { title: String, count: i64 }
+
+fn panel(props: Panel, on_action: UiCallback<PanelAction>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let passes = window.use_keyed_state("vm-passes", cx, |_, _| 0);
+    let now = *passes.read(cx);
+    div()
+        .id("vm-panel-button")
+        .test_support()
+        .aria_label(format!("{} passes", now))
+        .child("Start")
+        .on_click(move |_, window, cx| {
+            let passes = passes.clone();
+            let report = on_action.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(400)).await;
+                    let _ = cx.update(|window, cx| {
+                        let pass = passes.update(cx, |n, cx| {
+                            *n += 1;
+                            cx.notify();
+                            *n
+                        });
+                        report.emit(PanelAction::Pressed(pass), window, cx);
+                    });
+                })
+                .detach();
+        })
+        .into_any_element()
+}
+"#;
+
+fn start_window_task(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("vm-panel-button", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_window_task_from_source_runs_after_its_timer_and_not_after_its_window_closed(
+    cx: &mut TestAppContext,
+) {
+    let mut engine = HotEngine::new(EvalLimits::DEFAULT);
+    engine
+        .upsert_module("panel", WINDOW_TASK_PANEL)
+        .expect("panel compiles");
+    let engine = Rc::new(RefCell::new(engine));
+    let (window, harness) = open(cx, engine.clone());
+    let label = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("vm-panel-button").label().map(str::to_string)
+        })
+        .unwrap()
+    };
+    let reported = |cx: &mut TestAppContext| harness.read_with(cx, |h, _| h.log.borrow().clone());
+
+    // Runs to its end once the timer fires.
+    start_window_task(cx, window);
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("0 passes"),
+        "the timer has not fired"
+    );
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(label(cx).as_deref(), Some("1 passes"));
+    assert_eq!(reported(cx), vec![PanelAction::Pressed(1)]);
+
+    // The window closes while the next task waits: the task is cancelled and its step never
+    // runs, and nothing is reported against the source.
+    start_window_task(cx, window);
+    cx.update_window(window, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert_eq!(reported(cx), vec![PanelAction::Pressed(1)]);
+    harness.read_with(cx, |h, _| assert!(h.errors.is_empty(), "{:?}", h.errors));
     assert!(engine.borrow_mut().take_callback_errors().is_empty());
 }
