@@ -168,6 +168,30 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
         static __HOT_GPUI_SETUP_VER: ::std::sync::atomic::AtomicU64 =
             ::std::sync::atomic::AtomicU64::new(1);
 
+        /// Method and function names an extension (such as `bind_gpui_kit!`) adds to the ones the
+        /// backend reports for "did you mean" hints.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub type HotKnownNames = (&'static [&'static str], &'static [&'static str]);
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        static __HOT_GPUI_KNOWN: ::std::sync::OnceLock<
+            ::std::sync::RwLock<::std::vec::Vec<HotKnownNames>>,
+        > = ::std::sync::OnceLock::new();
+
+        /// Adds method names and function paths to the ones `known_methods` / `known_fns` report.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn register_known_names(
+            methods: &'static [&'static str],
+            fns: &'static [&'static str],
+        ) {
+            let lock = __HOT_GPUI_KNOWN
+                .get_or_init(|| ::std::sync::RwLock::new(::std::vec::Vec::new()));
+            if let ::std::result::Result::Ok(mut g) = lock.write() {
+                g.push((methods, fns));
+                __HOT_GPUI_SETUP_VER.fetch_add(1, ::std::sync::atomic::Ordering::Release);
+            }
+        }
+
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
         pub fn register_host_setup(
             setup: impl Fn(&mut hot_ui::HostTable<GpuiBackend>) + Send + Sync + 'static,
@@ -274,6 +298,7 @@ pub(super) fn backend_struct() -> TokenStream2 {
         pub struct GpuiBackend {
             host: ::std::rc::Rc<hot_ui::HostTable<Self>>,
             transitions: ::std::rc::Rc<[HotNodeTransition]>,
+            known: ::std::rc::Rc<[HotKnownNames]>,
         }
 
         #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
@@ -301,9 +326,14 @@ pub(super) fn backend_struct() -> TokenStream2 {
                             .get()
                             .and_then(|lock| lock.read().ok().map(|g| g.clone()))
                             .unwrap_or_default();
+                        let known: ::std::vec::Vec<HotKnownNames> = __HOT_GPUI_KNOWN
+                            .get()
+                            .and_then(|lock| lock.read().ok().map(|g| g.clone()))
+                            .unwrap_or_default();
                         let backend = GpuiBackend {
                             host: ::std::rc::Rc::new(table),
                             transitions: ::std::rc::Rc::from(transitions.into_boxed_slice()),
+                            known: ::std::rc::Rc::from(known.into_boxed_slice()),
                         };
                         *guard = (ver, ::std::option::Option::Some(backend.clone()));
                         backend
@@ -336,16 +366,22 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
                 hot_ui::HotVal::Str(s) => {
                     ::std::option::Option::Some(#gpui::ElementId::Name(#gpui::SharedString::from(s.to_string())))
                 }
-                hot_ui::HotVal::Int(i) => ::std::option::Option::Some(#gpui::ElementId::Integer(*i as u64)),
-                hot_ui::HotVal::Tuple(items) if items.len() == 2 => {
-                    let tag = items[0].as_str()?;
-                    let ix = items[1].as_int()? as usize;
-                    ::std::option::Option::Some(#gpui::ElementId::from((
-                        #gpui::SharedString::from(tag.to_string()),
-                        ix,
-                    )))
+                hot_ui::HotVal::Int(i) => {
+                    let n = u64::try_from(*i).ok()?;
+                    ::std::option::Option::Some(#gpui::ElementId::Integer(n))
                 }
-                hot_ui::HotVal::Opaque(o) => o.downcast::<#gpui::ElementId>(),
+                hot_ui::HotVal::Tuple(items) if items.len() == 2 => {
+                    let tag = match &items[0] {
+                        hot_ui::HotVal::Str(s) => #gpui::SharedString::from(s.to_string()),
+                        hot_ui::HotVal::Opaque(o) => o.downcast::<#gpui::SharedString>()?,
+                        _ => return ::std::option::Option::None,
+                    };
+                    let ix = usize::try_from(items[1].as_int()?).ok()?;
+                    ::std::option::Option::Some(#gpui::ElementId::from((tag, ix)))
+                }
+                hot_ui::HotVal::Opaque(o) => o
+                    .downcast::<#gpui::ElementId>()
+                    .or_else(|| o.downcast::<#gpui::SharedString>().map(#gpui::ElementId::Name)),
                 _ => ::std::option::Option::None,
             }
         }
@@ -1725,11 +1761,25 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                             hot_ui::HotVal::str(s),
                         )))
                     }
-                    ("ElementId::from" | "ElementId::Name", _) => {
+                    ("ElementId::from" | "ElementId::Name" | "ElementId::Integer", _) => {
                         let id = args
                             .first()
                             .and_then(to_element_id)
                             .ok_or_else(|| "`ElementId::from` expects string, integer, or (str, usize)".to_string())?;
+                        ::std::result::Result::Ok(::std::option::Option::Some(hot_ui::RtVal::Data(
+                            hot_ui::HotVal::opaque(id),
+                        )))
+                    }
+                    ("ElementId::NamedInteger", _) => {
+                        let pair = hot_ui::HotVal::tuple(
+                            args.iter()
+                                .take(2)
+                                .map(|a| a.as_hot().cloned().unwrap_or_default())
+                                .collect(),
+                        );
+                        let id = to_element_id(&hot_ui::RtVal::Data(pair)).ok_or_else(|| {
+                            "`ElementId::NamedInteger(name, index)` expects a string and a usize".to_string()
+                        })?;
                         ::std::result::Result::Ok(::std::option::Option::Some(hot_ui::RtVal::Data(
                             hot_ui::HotVal::opaque(id),
                         )))
@@ -1890,6 +1940,20 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                         "unknown method `.{method}()` on AnyElement"
                     )),
                 }
+            }
+
+            fn window_method(
+                &self,
+                method: &str,
+                args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+                ctx: &mut hot_ui::Ctx<'_, Self>,
+            ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String> {
+                if let ::std::option::Option::Some(f) =
+                    self.host.exact_function(&[format!("__window::{method}")])
+                {
+                    return f(args, ctx).map(::std::option::Option::Some);
+                }
+                ::std::result::Result::Ok(::std::option::Option::None)
             }
 
             fn cx_method(
@@ -2091,7 +2155,7 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
             }
 
             fn known_methods(&self) -> ::std::vec::Vec<&'static str> {
-                vec![
+                let mut names = vec![
                     "id", "test_support", "role", "aria_label", "aria_selected", "aria_description",
                     "aria_expanded", "aria_level", "occlude", "hover", "active", "on_click",
                     "on_hover", "on_mouse_down", "on_mouse_up", "on_mouse_up_out",
@@ -2121,15 +2185,368 @@ pub(super) fn backend_impl(gpui: &Path) -> TokenStream2 {
                     "xsmall", "small", "medium", "large", "with_size", "disabled", "loading",
                     "compact", "selected", "checked", "label", "icon", "tooltip", "left", "right",
                     "accessibility_label", "accessibility_id", "build",
-                ]
+                ];
+                for (methods, _) in self.known.iter() {
+                    names.extend_from_slice(methods);
+                }
+                names
             }
 
             fn known_fns(&self) -> ::std::vec::Vec<&'static str> {
-                vec![
+                let mut names = vec![
                     "div", "v_flex", "h_flex", "px", "rems", "relative",
-                    "SharedString::from", "ElementId::from", "Button::new", "Checkbox::new",
+                    "SharedString::from", "ElementId::from", "ElementId::Name", "ElementId::Integer",
+                    "ElementId::NamedInteger", "Button::new", "Checkbox::new",
                     "DialogFooter::new", "StatusBar::new", "Alert::info", "Tooltip::new",
-                ]
+                ];
+                for (_, fns) in self.known.iter() {
+                    names.extend_from_slice(fns);
+                }
+                names
+            }
+        }
+    }
+}
+
+/// Helpers shared by every widget binding: argument readers that fail with a message naming
+/// the method, and the adapters that run an interpreted closure for a typed event payload.
+pub(super) fn arg_and_callback_helpers(gpui: &Path) -> TokenStream2 {
+    quote! {
+        /// Runs an interpreted event closure for a handler that receives a value (`&bool`,
+        /// `&usize`, `&Vec<usize>`, `&Vec<bool>`): `|value, window, cx|`, `|value, cx|`,
+        /// `|value|` and `||` are all accepted.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_emit_payload(
+            backend: &GpuiBackend,
+            closure: &hot_ui::HotClosure<GpuiBackend>,
+            payload: hot_ui::HotVal,
+            window: &mut #gpui::Window,
+            cx: &mut #gpui::App,
+        ) -> ::std::result::Result<hot_ui::RtVal<GpuiBackend>, ::std::string::String> {
+            let call_args = match closure.arity() {
+                0 => ::std::vec::Vec::new(),
+                1 => vec![hot_ui::RtVal::Data(payload)],
+                2 => vec![hot_ui::RtVal::Data(payload), hot_ui::RtVal::Cx],
+                _ => vec![hot_ui::RtVal::Data(payload), hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+            };
+            hot_ui::dispatch::invoke_event_closure(
+                backend,
+                closure,
+                call_args,
+                ::std::option::Option::Some(window),
+                cx,
+            )
+        }
+
+        /// Runs an interpreted closure for a `&ClickEvent` handler (the event is passed as `()`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_emit_click(
+            backend: &GpuiBackend,
+            closure: &hot_ui::HotClosure<GpuiBackend>,
+            window: &mut #gpui::Window,
+            cx: &mut #gpui::App,
+        ) -> ::std::result::Result<hot_ui::RtVal<GpuiBackend>, ::std::string::String> {
+            let call_args = match closure.arity() {
+                0 => ::std::vec::Vec::new(),
+                1 => vec![hot_ui::RtVal::Data(hot_ui::HotVal::Unit)],
+                2 => vec![hot_ui::RtVal::Window, hot_ui::RtVal::Cx],
+                _ => vec![
+                    hot_ui::RtVal::Data(hot_ui::HotVal::Unit),
+                    hot_ui::RtVal::Window,
+                    hot_ui::RtVal::Cx,
+                ],
+            };
+            hot_ui::dispatch::invoke_event_closure(
+                backend,
+                closure,
+                call_args,
+                ::std::option::Option::Some(window),
+                cx,
+            )
+        }
+
+        /// The `&bool` payload of a checked / open handler.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_payload_bool(v: &bool) -> hot_ui::HotVal {
+            hot_ui::HotVal::Bool(*v)
+        }
+
+        /// The `&usize` payload of an index handler.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_payload_usize(v: &usize) -> hot_ui::HotVal {
+            hot_ui::HotVal::Int(*v as i64)
+        }
+
+        /// The `&Vec<usize>` payload of a multi-index handler.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_payload_usizes(v: &::std::vec::Vec<usize>) -> hot_ui::HotVal {
+            hot_ui::HotVal::list(v.iter().map(|i| hot_ui::HotVal::Int(*i as i64)).collect())
+        }
+
+        /// The `&Vec<bool>` payload of a multi-toggle handler.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_payload_bools(v: &::std::vec::Vec<bool>) -> hot_ui::HotVal {
+            hot_ui::HotVal::list(v.iter().map(|b| hot_ui::HotVal::Bool(*b)).collect())
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_str(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::SharedString, ::std::string::String> {
+            match args.first().and_then(hot_ui::RtVal::as_hot) {
+                ::std::option::Option::Some(hot_ui::HotVal::Str(s)) => {
+                    ::std::result::Result::Ok(#gpui::SharedString::from(s.to_string()))
+                }
+                ::std::option::Option::Some(hot_ui::HotVal::Opaque(o)) => o
+                    .downcast::<#gpui::SharedString>()
+                    .ok_or_else(|| format!("`{what}` expects a string")),
+                _ => ::std::result::Result::Err(format!("`{what}` expects a string")),
+            }
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_bool(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<bool, ::std::string::String> {
+            args.first()
+                .and_then(hot_ui::RtVal::as_bool)
+                .ok_or_else(|| format!("`{what}` expects a bool"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_usize(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<usize, ::std::string::String> {
+            args.first()
+                .and_then(hot_ui::RtVal::as_hot)
+                .and_then(hot_ui::HotVal::as_int)
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(|| format!("`{what}` expects a usize"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_isize(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<isize, ::std::string::String> {
+            args.first()
+                .and_then(hot_ui::RtVal::as_hot)
+                .and_then(hot_ui::HotVal::as_int)
+                .and_then(|i| isize::try_from(i).ok())
+                .ok_or_else(|| format!("`{what}` expects an isize"))
+        }
+
+        /// `Some(usize)` / `None` (a bare integer is read as `Some`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_opt_usize(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<::std::option::Option<usize>, ::std::string::String> {
+            let bad = || format!("`{what}` expects an Option<usize>");
+            match args.first() {
+                ::std::option::Option::Some(hot_ui::RtVal::Data(hot_ui::HotVal::Opt(::std::option::Option::None)))
+                | ::std::option::Option::Some(hot_ui::RtVal::Opt(::std::option::Option::None)) => {
+                    ::std::result::Result::Ok(::std::option::Option::None)
+                }
+                ::std::option::Option::Some(hot_ui::RtVal::Data(hot_ui::HotVal::Opt(::std::option::Option::Some(inner)))) => inner
+                    .as_int()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .map(::std::option::Option::Some)
+                    .ok_or_else(bad),
+                ::std::option::Option::Some(hot_ui::RtVal::Opt(::std::option::Option::Some(inner))) => inner
+                    .as_hot()
+                    .and_then(hot_ui::HotVal::as_int)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .map(::std::option::Option::Some)
+                    .ok_or_else(bad),
+                ::std::option::Option::Some(hot_ui::RtVal::Data(hot_ui::HotVal::Int(i))) => usize::try_from(*i)
+                    .map(::std::option::Option::Some)
+                    .map_err(|_| bad()),
+                _ => ::std::result::Result::Err(bad()),
+            }
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_f32(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<f32, ::std::string::String> {
+            args.first()
+                .and_then(hot_ui::RtVal::as_f64)
+                .map(|f| f as f32)
+                .ok_or_else(|| format!("`{what}` expects a number"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_color(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::Hsla, ::std::string::String> {
+            args.first()
+                .and_then(to_hsla)
+                .ok_or_else(|| format!("`{what}` expects an Hsla/Rgba color"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_pixels(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::Pixels, ::std::string::String> {
+            args.first()
+                .and_then(to_pixels)
+                .ok_or_else(|| format!("`{what}` expects pixels (e.g. `px(8.)`)"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_abs_length(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::AbsoluteLength, ::std::string::String> {
+            args.first()
+                .and_then(to_absolute_length)
+                .ok_or_else(|| format!("`{what}` expects an absolute length (e.g. `px(8.)`)"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_id(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::ElementId, ::std::string::String> {
+            args.first().and_then(to_element_id).ok_or_else(|| {
+                format!("`{what}` expects an element id: a string, a usize or a (name, index) tuple")
+            })
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_duration(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<::std::time::Duration, ::std::string::String> {
+            args.first()
+                .and_then(|a| a.downcast::<::std::time::Duration>())
+                .ok_or_else(|| format!("`{what}` expects a Duration (e.g. `Duration::from_millis(300)`)"))
+        }
+
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_mouse_button(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::MouseButton, ::std::string::String> {
+            args.first()
+                .and_then(to_mouse_button)
+                .ok_or_else(|| format!("`{what}` expects a MouseButton"))
+        }
+
+        /// `Axis::Horizontal` / `Axis::Vertical`.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_axis(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::Axis, ::std::string::String> {
+            let bad = || format!("`{what}` expects `Axis::Horizontal` or `Axis::Vertical`");
+            let h = args.first().and_then(hot_ui::RtVal::as_hot).ok_or_else(bad)?;
+            if let ::std::option::Option::Some(a) = h.downcast_opaque::<#gpui::Axis>() {
+                return ::std::result::Result::Ok(*a);
+            }
+            match h {
+                hot_ui::HotVal::Enum { variant, .. } => match &**variant {
+                    "Horizontal" => ::std::result::Result::Ok(#gpui::Axis::Horizontal),
+                    "Vertical" => ::std::result::Result::Ok(#gpui::Axis::Vertical),
+                    _ => ::std::result::Result::Err(bad()),
+                },
+                _ => ::std::result::Result::Err(bad()),
+            }
+        }
+
+        /// `Anchor::TopLeft`, `Anchor::BottomCenter`, ...
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_anchor(
+            args: &[hot_ui::RtVal<GpuiBackend>],
+            what: &str,
+        ) -> ::std::result::Result<#gpui::Anchor, ::std::string::String> {
+            let bad = || format!("`{what}` expects an `Anchor` variant");
+            let h = args.first().and_then(hot_ui::RtVal::as_hot).ok_or_else(bad)?;
+            if let ::std::option::Option::Some(a) = h.downcast_opaque::<#gpui::Anchor>() {
+                return ::std::result::Result::Ok(*a);
+            }
+            let hot_ui::HotVal::Enum { variant, .. } = h else {
+                return ::std::result::Result::Err(bad());
+            };
+            ::std::result::Result::Ok(match &**variant {
+                "TopLeft" => #gpui::Anchor::TopLeft,
+                "TopRight" => #gpui::Anchor::TopRight,
+                "BottomLeft" => #gpui::Anchor::BottomLeft,
+                "BottomRight" => #gpui::Anchor::BottomRight,
+                "TopCenter" => #gpui::Anchor::TopCenter,
+                "BottomCenter" => #gpui::Anchor::BottomCenter,
+                "LeftCenter" => #gpui::Anchor::LeftCenter,
+                "RightCenter" => #gpui::Anchor::RightCenter,
+                _ => return ::std::result::Result::Err(bad()),
+            })
+        }
+
+        /// The first argument as an interpreted closure.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_closure(
+            args: ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+            what: &str,
+        ) -> ::std::result::Result<::std::rc::Rc<hot_ui::HotClosure<GpuiBackend>>, ::std::string::String> {
+            match args.into_iter().next() {
+                ::std::option::Option::Some(hot_ui::RtVal::Closure(cl)) => ::std::result::Result::Ok(cl),
+                _ => ::std::result::Result::Err(format!("`{what}` expects a closure")),
+            }
+        }
+
+        /// The last argument as an interpreted closure (`window.open_dialog(cx, |..| ..)`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_last_closure(
+            args: ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+            what: &str,
+        ) -> ::std::result::Result<::std::rc::Rc<hot_ui::HotClosure<GpuiBackend>>, ::std::string::String> {
+            match args.into_iter().last() {
+                ::std::option::Option::Some(hot_ui::RtVal::Closure(cl)) => ::std::result::Result::Ok(cl),
+                _ => ::std::result::Result::Err(format!("`{what}` expects a closure")),
+            }
+        }
+
+        /// The first argument as a finished element (a node, an element, a string).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_element(
+            args: ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+            what: &str,
+        ) -> ::std::result::Result<#gpui::AnyElement, ::std::string::String> {
+            let arg = args
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("`{what}` expects an element"))?;
+            rt_to_any_element(arg)
+        }
+
+        /// The items of a list argument (`vec![..]`, a `.collect()`ed iterator, an `Option`).
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn hot_arg_items(
+            args: ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>,
+            what: &str,
+        ) -> ::std::result::Result<::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>, ::std::string::String> {
+            match args.into_iter().next() {
+                ::std::option::Option::Some(hot_ui::RtVal::List(items)) => ::std::result::Result::Ok(items),
+                ::std::option::Option::Some(hot_ui::RtVal::Data(hot_ui::HotVal::List(items))) => {
+                    ::std::result::Result::Ok(items.iter().cloned().map(hot_ui::RtVal::Data).collect())
+                }
+                ::std::option::Option::Some(hot_ui::RtVal::Opt(opt)) => {
+                    ::std::result::Result::Ok(opt.map(|b| *b).into_iter().collect())
+                }
+                ::std::option::Option::Some(hot_ui::RtVal::Data(hot_ui::HotVal::Opt(opt))) => {
+                    ::std::result::Result::Ok(opt.map(|b| hot_ui::RtVal::Data(*b)).into_iter().collect())
+                }
+                ::std::option::Option::Some(other) => ::std::result::Result::Err(format!(
+                    "`{what}` expects a list, got {}",
+                    other.kind_name()
+                )),
+                ::std::option::Option::None => ::std::result::Result::Err(format!("`{what}` expects a list")),
             }
         }
     }

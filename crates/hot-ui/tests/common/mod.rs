@@ -1,0 +1,579 @@
+//! The GPUI-free test backend shared by the integration tests: a fake window, app context,
+//! node and element, a handful of fake widgets with typed callbacks, and (with `dev`) a
+//! `UiBackend` that interprets the same API.
+
+#![allow(dead_code, clippy::new_ret_no_self)]
+
+use std::rc::Rc;
+
+use hot_ui::HotVal;
+#[cfg(feature = "dev")]
+use std::cell::RefCell;
+#[cfg(feature = "dev")]
+use std::collections::HashMap;
+
+#[cfg(feature = "dev")]
+use hot_ui::{Ctx, HostTable, HotDiagnostic, LocalStateHandle, RtVal, UiBackend};
+
+#[derive(Default)]
+pub struct FakeWindow {
+    #[cfg(feature = "dev")]
+    pub states: HashMap<String, Rc<RefCell<HotVal>>>,
+    #[cfg(feature = "dev")]
+    pub notifies: usize,
+}
+
+/// The app context: every action a view emits lands in `actions` (as its interpreted value,
+/// so one context serves every action type).
+#[derive(Default)]
+pub struct FakeCx {
+    pub actions: Vec<HotVal>,
+}
+
+pub type ClickFn = Rc<dyn Fn(&mut FakeWindow, &mut FakeCx)>;
+
+/// A typed widget callback, fired with the payload as a value (`Bool`, `Int`, `List`).
+pub type EventFn = Rc<dyn Fn(&HotVal, &mut FakeWindow, &mut FakeCx)>;
+
+#[derive(Clone)]
+pub struct FakeNode {
+    pub tag: String,
+    pub id: Option<String>,
+    pub classes: Vec<String>,
+    pub children: Vec<FakeElement>,
+    pub on_click: Option<ClickFn>,
+    pub events: Vec<(String, EventFn)>,
+}
+
+#[derive(Clone)]
+pub struct FakeElement {
+    pub summary: String,
+    pub clicks: Vec<(String, ClickFn)>,
+    /// `("<id>.<method>", callback)` for every typed widget callback in the tree.
+    pub events: Vec<(String, EventFn)>,
+}
+
+impl FakeElement {
+    /// Fires the typed callback registered as `name` (`"<id>.<method>"`).
+    pub fn fire(&self, name: &str, payload: HotVal, w: &mut FakeWindow, cx: &mut FakeCx) {
+        let (_, f) = self
+            .events
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no event `{name}` in {}", self.summary));
+        f(&payload, w, cx);
+    }
+}
+
+impl FakeNode {
+    pub fn new(tag: &str) -> Self {
+        FakeNode {
+            tag: tag.to_string(),
+            id: None,
+            classes: Vec::new(),
+            children: Vec::new(),
+            on_click: None,
+            events: Vec::new(),
+        }
+    }
+    pub fn id(mut self, id: &str) -> Self {
+        self.id = Some(id.to_string());
+        self
+    }
+    pub fn gap_2(mut self) -> Self {
+        self.classes.push("gap_2".into());
+        self
+    }
+    pub fn p_4(mut self) -> Self {
+        self.classes.push("p_4".into());
+        self
+    }
+    pub fn child(mut self, el: impl Into<FakeElement>) -> Self {
+        self.children.push(el.into());
+        self
+    }
+    pub fn children(mut self, els: impl IntoIterator<Item = FakeElement>) -> Self {
+        self.children.extend(els);
+        self
+    }
+    pub fn on_click(mut self, f: impl Fn(&mut FakeWindow, &mut FakeCx) + 'static) -> Self {
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+    fn event(mut self, method: &str, f: EventFn) -> Self {
+        let name = format!("{}.{method}", self.id.clone().unwrap_or_default());
+        self.events.push((name, f));
+        self
+    }
+    pub fn into_any_element(self) -> FakeElement {
+        let mut clicks = Vec::new();
+        if let Some(cb) = self.on_click {
+            clicks.push((self.id.clone().unwrap_or_default(), cb));
+        }
+        let mut events = self.events;
+        let mut parts = Vec::new();
+        for c in self.children {
+            clicks.extend(c.clicks);
+            events.extend(c.events);
+            parts.push(c.summary);
+        }
+        let id_part = self.id.map(|i| format!("#{i}")).unwrap_or_default();
+        let cls = if self.classes.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", self.classes.join(","))
+        };
+        FakeElement {
+            summary: format!("{}{id_part}{cls}({})", self.tag, parts.join(";")),
+            clicks,
+            events,
+        }
+    }
+}
+
+impl From<&str> for FakeElement {
+    fn from(s: &str) -> Self {
+        FakeElement {
+            summary: s.to_string(),
+            clicks: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl From<String> for FakeElement {
+    fn from(s: String) -> Self {
+        FakeElement {
+            summary: s,
+            clicks: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl From<FakeNode> for FakeElement {
+    fn from(n: FakeNode) -> Self {
+        n.into_any_element()
+    }
+}
+
+pub fn div() -> FakeNode {
+    FakeNode::new("div")
+}
+
+pub fn h_flex() -> FakeNode {
+    FakeNode::new("h_flex")
+}
+
+/// What a fake widget constructor accepts as an id, like `impl Into<ElementId>`: a string,
+/// a `usize`, or a `(name, index)` pair.
+pub struct FakeId(pub String);
+
+impl From<&str> for FakeId {
+    fn from(s: &str) -> Self {
+        FakeId(s.to_string())
+    }
+}
+
+impl From<String> for FakeId {
+    fn from(s: String) -> Self {
+        FakeId(s)
+    }
+}
+
+impl From<usize> for FakeId {
+    fn from(n: usize) -> Self {
+        FakeId(n.to_string())
+    }
+}
+
+impl From<(&str, usize)> for FakeId {
+    fn from((s, n): (&str, usize)) -> Self {
+        FakeId(format!("{s}-{n}"))
+    }
+}
+
+impl From<(String, usize)> for FakeId {
+    fn from((s, n): (String, usize)) -> Self {
+        FakeId(format!("{s}-{n}"))
+    }
+}
+
+/// A widget whose callbacks hand the closure a `&P` (`&bool`, `&usize`, `&Vec<usize>`,
+/// `&Vec<bool>`), like the kit's switches, radio groups and button groups.
+pub struct FakeWidget<P> {
+    node: FakeNode,
+    _payload: std::marker::PhantomData<P>,
+}
+
+impl<P: hot_ui::HotValue + 'static> FakeWidget<P> {
+    fn new(tag: &str, id: impl Into<FakeId>) -> Self {
+        FakeWidget {
+            node: FakeNode::new(tag).id(&id.into().0),
+            _payload: std::marker::PhantomData,
+        }
+    }
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.node = self.node.child(label.into());
+        self
+    }
+    fn typed(
+        mut self,
+        method: &str,
+        f: impl Fn(&P, &mut FakeWindow, &mut FakeCx) + 'static,
+    ) -> Self {
+        let f: EventFn = Rc::new(move |v, w, cx| {
+            let p = P::from_hot(v).unwrap_or_else(|| panic!("payload {v:?} does not fit"));
+            f(&p, w, cx)
+        });
+        self.node = self.node.event(method, f);
+        self
+    }
+    pub fn on_click(self, f: impl Fn(&P, &mut FakeWindow, &mut FakeCx) + 'static) -> Self {
+        self.typed("on_click", f)
+    }
+    pub fn on_change(self, f: impl Fn(&P, &mut FakeWindow, &mut FakeCx) + 'static) -> Self {
+        self.typed("on_change", f)
+    }
+    pub fn into_any_element(self) -> FakeElement {
+        self.node.into_any_element()
+    }
+}
+
+impl<P: hot_ui::HotValue + 'static> From<FakeWidget<P>> for FakeElement {
+    fn from(w: FakeWidget<P>) -> Self {
+        w.into_any_element()
+    }
+}
+
+/// The fake widget types: tag and payload of each.
+const FAKE_WIDGETS: &[(&str, &str)] = &[
+    ("Switch", "switch"),
+    ("RadioGroup", "radio_group"),
+    ("ButtonGroup", "button_group"),
+    ("ToggleGroup", "toggle_group"),
+];
+
+pub struct Switch;
+impl Switch {
+    pub fn new(id: impl Into<FakeId>) -> FakeWidget<bool> {
+        FakeWidget::new("switch", id)
+    }
+}
+
+pub struct RadioGroup;
+impl RadioGroup {
+    pub fn new(id: impl Into<FakeId>) -> FakeWidget<usize> {
+        FakeWidget::new("radio_group", id)
+    }
+}
+
+pub struct ButtonGroup;
+impl ButtonGroup {
+    pub fn new(id: impl Into<FakeId>) -> FakeWidget<Vec<usize>> {
+        FakeWidget::new("button_group", id)
+    }
+}
+
+pub struct ToggleGroup;
+impl ToggleGroup {
+    pub fn new(id: impl Into<FakeId>) -> FakeWidget<Vec<bool>> {
+        FakeWidget::new("toggle_group", id)
+    }
+}
+
+/// The interpreted side of [`FakeId`]: the same three forms, and an error (never a silently
+/// wrapped id) for anything else, a negative index included.
+#[cfg(feature = "dev")]
+pub fn fake_id(v: Option<&RtVal<FakeBackend>>) -> Result<String, String> {
+    let bad = || "expects an element id: a string, a usize or a (name, index) tuple".to_string();
+    match v.and_then(RtVal::as_hot) {
+        Some(HotVal::Str(s)) => Ok(s.to_string()),
+        Some(HotVal::Int(n)) => usize::try_from(*n)
+            .map(|n| n.to_string())
+            .map_err(|_| bad()),
+        Some(HotVal::Tuple(items)) if items.len() == 2 => {
+            let name = items[0].as_str().ok_or_else(bad)?;
+            let ix = items[1]
+                .as_int()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(bad)?;
+            Ok(format!("{name}-{ix}"))
+        }
+        _ => Err(bad()),
+    }
+}
+
+#[cfg(feature = "dev")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FakePx(pub f32);
+
+#[cfg(feature = "dev")]
+#[derive(Clone)]
+pub struct FakeBackend {
+    host: Rc<HostTable<Self>>,
+}
+
+#[cfg(feature = "dev")]
+impl FakeBackend {
+    pub fn new() -> Self {
+        let mut table = HostTable::new();
+        table.register_const("brand::APP_NAME", HotVal::str("demo"));
+        table.register_fn("px", |args, _| {
+            let v = args.first().and_then(RtVal::as_f64).unwrap_or(0.0) as f32;
+            Ok(RtVal::Data(HotVal::opaque(FakePx(v))))
+        });
+        table.register_methods("FakePx", &["as_f32"], |recv, method, _, _| {
+            if let Some(p) = recv.downcast_opaque::<FakePx>() {
+                if method == "as_f32" {
+                    return Ok(Some(RtVal::Data(HotVal::Float(f64::from(p.0)))));
+                }
+            }
+            Ok(None)
+        });
+        FakeBackend {
+            host: Rc::new(table),
+        }
+    }
+}
+
+#[cfg(feature = "dev")]
+impl UiBackend for FakeBackend {
+    type Window = FakeWindow;
+    type Cx = FakeCx;
+    type Node = FakeNode;
+    type Element = FakeElement;
+    type State = Rc<RefCell<HotVal>>;
+
+    fn host(&self) -> &HostTable<Self> {
+        &self.host
+    }
+
+    fn binop(
+        &self,
+        op: hot_ui::ir::BinOp,
+        lhs: &HotVal,
+        rhs: &HotVal,
+    ) -> Result<Option<HotVal>, String> {
+        use hot_ui::ir::BinOp;
+        if let (Some(a), Some(b)) = (
+            lhs.downcast_opaque::<FakePx>(),
+            rhs.downcast_opaque::<FakePx>(),
+        ) {
+            return Ok(Some(match op {
+                BinOp::Add => HotVal::opaque(FakePx(a.0 + b.0)),
+                BinOp::Sub => HotVal::opaque(FakePx(a.0 - b.0)),
+                BinOp::Div => HotVal::Float(f64::from(a.0 / b.0)),
+                BinOp::Eq => HotVal::Bool(a.0 == b.0),
+                BinOp::Ne => HotVal::Bool(a.0 != b.0),
+                BinOp::Lt => HotVal::Bool(a.0 < b.0),
+                BinOp::Le => HotVal::Bool(a.0 <= b.0),
+                BinOp::Gt => HotVal::Bool(a.0 > b.0),
+                BinOp::Ge => HotVal::Bool(a.0 >= b.0),
+                _ => return Ok(None),
+            }));
+        }
+        if let (Some(a), Some(f)) = (lhs.downcast_opaque::<FakePx>(), rhs.as_float()) {
+            return Ok(Some(match op {
+                BinOp::Mul => HotVal::opaque(FakePx(a.0 * f as f32)),
+                BinOp::Div => HotVal::opaque(FakePx(a.0 / f as f32)),
+                _ => return Ok(None),
+            }));
+        }
+        if let (Some(f), Some(b)) = (lhs.as_float(), rhs.downcast_opaque::<FakePx>()) {
+            if op == BinOp::Mul {
+                return Ok(Some(HotVal::opaque(FakePx(f as f32 * b.0))));
+            }
+        }
+        Ok(None)
+    }
+
+    fn call_fn(
+        &self,
+        path: &[String],
+        args: Vec<RtVal<Self>>,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        if let [.., ty, f] = path {
+            if f == "new" {
+                if let Some((_, tag)) = FAKE_WIDGETS.iter().find(|(name, _)| name == ty) {
+                    let id = fake_id(args.first()).map_err(|e| format!("`{ty}::new` {e}"))?;
+                    return Ok(Some(RtVal::Node(FakeNode::new(tag).id(&id))));
+                }
+            }
+        }
+        match path.last().map(String::as_str) {
+            Some("div") => Ok(Some(RtVal::Node(FakeNode::new("div")))),
+            Some("h_flex") => Ok(Some(RtVal::Node(FakeNode::new("h_flex")))),
+            Some("v_flex") => Ok(Some(RtVal::Node(FakeNode::new("v_flex")))),
+            _ => Ok(None),
+        }
+    }
+
+    fn node_method(
+        &self,
+        mut node: Self::Node,
+        method: &str,
+        mut args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<RtVal<Self>, String> {
+        let is_widget = FAKE_WIDGETS.iter().any(|(_, tag)| *tag == node.tag);
+        match method {
+            "id" => {
+                let s = args.first().and_then(RtVal::as_str).unwrap_or("");
+                node.id = Some(s.to_string());
+                Ok(RtVal::Node(node))
+            }
+            "gap_2" => Ok(RtVal::Node(node.gap_2())),
+            "p_4" => Ok(RtVal::Node(node.p_4())),
+            "label" if is_widget => {
+                let el = self.into_element(args.remove(0), ctx)?;
+                Ok(RtVal::Node(node.child(el)))
+            }
+            "child" => {
+                let el = self.into_element(args.remove(0), ctx)?;
+                Ok(RtVal::Node(node.child(el)))
+            }
+            "children" => {
+                let arg = args.remove(0);
+                let mut out = Vec::new();
+                match arg {
+                    RtVal::List(items) => {
+                        for it in items {
+                            out.push(self.into_element(it, ctx)?);
+                        }
+                    }
+                    RtVal::Data(HotVal::List(items)) => {
+                        for it in items.iter() {
+                            out.push(self.into_element(RtVal::Data(it.clone()), ctx)?);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(RtVal::Node(node.children(out)))
+            }
+            "on_click" | "on_change" if is_widget => {
+                let RtVal::Closure(cl) = args.remove(0) else {
+                    return Err(format!("{method} expects closure"));
+                };
+                let backend = ctx.backend.clone();
+                let f: EventFn = Rc::new(move |payload, w, cx| {
+                    let call_args = match cl.arity() {
+                        0 => Vec::new(),
+                        1 => vec![RtVal::Data(payload.clone())],
+                        2 => vec![RtVal::Data(payload.clone()), RtVal::Cx],
+                        _ => vec![RtVal::Data(payload.clone()), RtVal::Window, RtVal::Cx],
+                    };
+                    let _ = hot_ui::dispatch::invoke_event_closure(
+                        &backend,
+                        &cl,
+                        call_args,
+                        Some(w),
+                        cx,
+                    );
+                });
+                Ok(RtVal::Node(node.event(method, f)))
+            }
+            "on_click" => {
+                let RtVal::Closure(cl) = args.remove(0) else {
+                    return Err("on_click expects closure".into());
+                };
+                let backend = ctx.backend.clone();
+                node.on_click = Some(Rc::new(move |w, cx| {
+                    let call_args = match cl.arity() {
+                        0 => Vec::new(),
+                        2 => vec![RtVal::Window, RtVal::Cx],
+                        _ => vec![RtVal::Data(HotVal::Unit), RtVal::Window, RtVal::Cx],
+                    };
+                    let _ = hot_ui::dispatch::invoke_event_closure(
+                        &backend,
+                        &cl,
+                        call_args,
+                        Some(w),
+                        cx,
+                    );
+                }));
+                Ok(RtVal::Node(node))
+            }
+            "into_any_element" => Ok(RtVal::Element(node.into_any_element())),
+            _ => Err(format!("unknown method `.{method}()` on FakeNode")),
+        }
+    }
+
+    fn value_method(
+        &self,
+        _recv: &HotVal,
+        _method: &str,
+        _args: Vec<RtVal<Self>>,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        Ok(None)
+    }
+
+    fn into_element(
+        &self,
+        value: RtVal<Self>,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Self::Element, String> {
+        match value {
+            RtVal::Node(n) => Ok(n.into_any_element()),
+            RtVal::Element(e) => Ok(e),
+            RtVal::Data(h) => Ok(FakeElement::from(h.display())),
+            _ => Err("cannot convert to FakeElement".into()),
+        }
+    }
+
+    fn empty_element(&self, _ctx: &mut Ctx<'_, Self>) -> Self::Element {
+        FakeElement::from("<empty>")
+    }
+
+    fn use_keyed_state(
+        &self,
+        key: &LocalStateHandle,
+        init: HotVal,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Self::State {
+        let win = ctx.window.as_deref_mut().expect("window required");
+        win.states
+            .entry(key.storage_key())
+            .or_insert_with(|| Rc::new(RefCell::new(init)))
+            .clone()
+    }
+
+    fn read_state(&self, state: &Self::State, _ctx: &mut Ctx<'_, Self>) -> HotVal {
+        state.borrow().clone()
+    }
+
+    fn write_state(
+        &self,
+        state: &Self::State,
+        value: HotVal,
+        notify: bool,
+        ctx: &mut Ctx<'_, Self>,
+    ) {
+        *state.borrow_mut() = value;
+        if notify {
+            if let Some(w) = ctx.window.as_deref_mut() {
+                w.notifies += 1;
+            }
+        }
+    }
+
+    fn error_element(&self, diag: &HotDiagnostic, _ctx: &mut Ctx<'_, Self>) -> Self::Element {
+        FakeElement::from(format!("ERR:{}", diag.one_line()))
+    }
+
+    fn known_methods(&self) -> Vec<&'static str> {
+        vec![
+            "id",
+            "gap_2",
+            "p_4",
+            "label",
+            "child",
+            "children",
+            "on_click",
+            "on_change",
+            "into_any_element",
+        ]
+    }
+}

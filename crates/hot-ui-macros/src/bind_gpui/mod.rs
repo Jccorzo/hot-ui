@@ -22,18 +22,12 @@ pub fn expand_bind_gpui(input: TokenStream) -> TokenStream {
         core::styled_dispatch(&gpui),
         core::element_dispatch(&gpui),
         core::backend_impl(&gpui),
+        core::arg_and_callback_helpers(&gpui),
     ];
     quote! { #(#parts)* }.into()
 }
 
 pub fn expand_bind_gpui_kit(input: TokenStream) -> TokenStream {
     let gpui = parse_macro_input!(input as Path);
-    let parts = [
-        kit::theme_and_helpers(&gpui),
-        kit::node_enum(&gpui),
-        kit::tooltip_helper(&gpui),
-        kit::custom_node_impl(&gpui),
-        kit::install(&gpui),
-    ];
-    quote! { #(#parts)* }.into()
+    kit::expand(&gpui).into()
 }
