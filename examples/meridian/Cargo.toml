@@ -45,6 +45,10 @@ required-features = ["capture", "hot-ui"]
 name = "meridian_hot_ui"
 required-features = ["capture"]
 
+[[test]]
+name = "control_deck"
+required-features = ["capture"]
+
 [profile.dev]
 opt-level = 1
 debug = true

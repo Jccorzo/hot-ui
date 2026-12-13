@@ -221,7 +221,7 @@ fn meridian_hot_reloads_all_eleven_views_preserves_state_and_recovers_lkg(cx: &m
 
     let yaw_before = cx.read(|cx| app.read(cx).viewport.read(cx).yaw);
 
-    // 2. Reload ALL 14 real `#[hot_ui::hot_ui]` source files from disk and render EVERY workspace + overlay!
+    // 2. Reload ALL 15 real `#[hot_ui::hot_ui]` source files from disk and render EVERY workspace + overlay!
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
         "src/ui/top_bar.rs",
@@ -233,6 +233,7 @@ fn meridian_hot_reloads_all_eleven_views_preserves_state_and_recovers_lkg(cx: &m
         "src/ui/mission_editor.rs",
         "src/ui/rf_lab.rs",
         "src/ui/settings_view.rs",
+        "src/ui/control_deck.rs",
         "src/ui/maneuver_modal.rs",
         "src/ui/alerts_drawer.rs",
         "src/ui/mission_ops.rs",

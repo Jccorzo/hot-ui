@@ -5,6 +5,7 @@ pub mod analytics_deck;
 pub mod bus_simulator;
 pub mod command_palette;
 pub mod comms;
+pub mod control_deck;
 pub mod inspector;
 pub mod launch_control;
 pub mod maneuver_modal;

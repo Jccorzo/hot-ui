@@ -1624,6 +1624,69 @@ pub enum SettingsAction {
     ResetDefaults,
 }
 
+/// Uplink control deck (Settings workspace): one value per `gpui-kit` control on it.
+#[derive(Clone, Debug, PartialEq, Eq, hot_ui::HotValue)]
+pub struct ControlDeckProps {
+    /// `Switch`
+    pub uplink_armed: bool,
+    /// Standalone `Radio`
+    pub circular_polarization: bool,
+    /// `RadioGroup` selection
+    pub antenna_ix: usize,
+    /// `Toggle`
+    pub carrier_lock: bool,
+    /// `ToggleGroup`, one flag per channel
+    pub channels: Vec<bool>,
+    /// `ButtonGroup` (multiple) selection
+    pub bands: Vec<usize>,
+    /// `TabBar` selection
+    pub tab_ix: usize,
+    /// Link margin shown by `Progress` / `ProgressCircle`, 0..=100
+    pub link_margin_pct: u32,
+}
+
+impl Default for ControlDeckProps {
+    fn default() -> Self {
+        Self {
+            uplink_armed: false,
+            circular_polarization: false,
+            antenna_ix: 0,
+            carrier_lock: false,
+            channels: vec![true, false, false],
+            bands: vec![0],
+            tab_ix: 0,
+            link_margin_pct: 62,
+        }
+    }
+}
+
+/// What the control deck reports; each carries the payload its control hands its callback.
+#[derive(Clone, Debug, PartialEq, Eq, hot_ui::HotAction)]
+pub enum ControlDeckAction {
+    ArmUplink(bool),
+    SetCircular(bool),
+    SelectAntenna(usize),
+    LockCarrier(bool),
+    SetChannels(Vec<bool>),
+    SetBands(Vec<usize>),
+    SelectTab(usize),
+}
+
+impl ControlDeckProps {
+    /// The one place the deck's state moves.
+    pub fn apply(&mut self, action: &ControlDeckAction) {
+        match action {
+            ControlDeckAction::ArmUplink(on) => self.uplink_armed = *on,
+            ControlDeckAction::SetCircular(on) => self.circular_polarization = *on,
+            ControlDeckAction::SelectAntenna(ix) => self.antenna_ix = *ix,
+            ControlDeckAction::LockCarrier(on) => self.carrier_lock = *on,
+            ControlDeckAction::SetChannels(flags) => self.channels = flags.clone(),
+            ControlDeckAction::SetBands(ixs) => self.bands = ixs.clone(),
+            ControlDeckAction::SelectTab(ix) => self.tab_ix = *ix,
+        }
+    }
+}
+
 // --- Overlays: Maneuver Modal & Alerts Drawer ---
 
 #[derive(Clone, Debug, hot_ui::HotValue)]

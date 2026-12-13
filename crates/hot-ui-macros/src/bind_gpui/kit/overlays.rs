@@ -59,6 +59,7 @@ fn window_builder(
                 .window
                 .as_deref_mut()
                 .ok_or_else(|| format!("`{}` needs `&mut Window`", #what))?;
+            hot_kit_require_root(window, #what)?;
             window.#m(ctx.cx, move |built, window, cx| {
                 let node = hot_ui::RtVal::Node(BuiltNode::Custom(::std::boxed::Box::new(
                     KitNode::#v(built),
@@ -94,6 +95,21 @@ fn window_builder(
 
 pub(super) fn part(kit: &Path) -> KitPart {
     let mut part = KitPart::default();
+    part.items.extend(quote! {
+        /// The window helpers live in gpui-kit's `Root`; without it they would panic.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        fn hot_kit_require_root(
+            window: &#kit::Window,
+            what: &str,
+        ) -> ::std::result::Result<(), ::std::string::String> {
+            match window.root::<#kit::component::Root>() {
+                ::std::option::Option::Some(::std::option::Option::Some(_)) => ::std::result::Result::Ok(()),
+                _ => ::std::result::Result::Err(format!(
+                    "`{what}` needs the window's root view to be gpui-kit's `Root`"
+                )),
+            }
+        }
+    });
 
     // DialogFooter
     part.merge(widget(
@@ -546,6 +562,7 @@ pub(super) fn part(kit: &Path) -> KitPart {
                 .window
                 .as_deref_mut()
                 .ok_or_else(|| "`window.push_notification` needs `&mut Window`".to_string())?;
+            hot_kit_require_root(window, "window.push_notification")?;
             window.push_notification(note, ctx.cx);
             ::std::result::Result::Ok(hot_ui::RtVal::Data(hot_ui::HotVal::Unit))
         },
@@ -566,6 +583,7 @@ pub(super) fn part(kit: &Path) -> KitPart {
                     .window
                     .as_deref_mut()
                     .ok_or_else(|| format!("`{}` needs `&mut Window`", #what))?;
+            hot_kit_require_root(window, #what)?;
                 window.#mi(ctx.cx);
                 ::std::result::Result::Ok(hot_ui::RtVal::Data(hot_ui::HotVal::Unit))
             },
@@ -580,6 +598,7 @@ pub(super) fn part(kit: &Path) -> KitPart {
                 .window
                 .as_deref_mut()
                 .ok_or_else(|| "`window.has_active_dialog` needs `&mut Window`".to_string())?;
+            hot_kit_require_root(window, "window.has_active_dialog")?;
             let open = window.has_active_dialog(ctx.cx);
             ::std::result::Result::Ok(hot_ui::RtVal::Data(hot_ui::HotVal::Bool(open)))
         },

@@ -26,6 +26,7 @@ use crate::hot_bridge::{self, UiCallback, UiSlots};
 use crate::model::{
     AlertFilter, AlertSeverity, AlertsDrawerAction, AlertsDrawerProps, BeaconRowProps,
     BeaconStatus, BusSimAction, BusSimProps, CameraPreset, CommsAction, CommsProps,
+    ControlDeckAction, ControlDeckProps,
     FlightPlanAction, FlightPlanProps, InspectorAction, InspectorProps, InterlockItem,
     LaunchControlAction, LaunchControlProps, ManeuverModalAction, ManeuverModalProps, MatrixAction,
     MatrixAnomalyItem, MatrixProps, MissionOpsAction, MissionOpsProps, MissionState,
@@ -142,6 +143,8 @@ pub struct MeridianApp {
     pub setting_rate_input: Entity<InputState>,
     pub setting_endpoint_input: Entity<InputState>,
     pub settings_saved_note: String,
+    /// Uplink control deck shown in the Settings workspace.
+    pub control_deck: ControlDeckProps,
     // Overlays: `Cmd+K` Command Palette + Delta-V Maneuver Modal inputs
     pub command_state: Entity<CommandState>,
     pub maneuver_prograde_input: Entity<InputState>,
@@ -374,6 +377,7 @@ impl MeridianApp {
             setting_rate_input,
             setting_endpoint_input,
             settings_saved_note: "All ground-station telemetry calibration parameters synchronized.".into(),
+            control_deck: ControlDeckProps::default(),
             command_state,
             maneuver_prograde_input,
             maneuver_normal_input,
@@ -1517,6 +1521,21 @@ impl MeridianApp {
             .with("chk_5", make_chk(5, s.lkg_safe_mode, "LKG Safe Mode"))
             .with("chk_6", make_chk(6, s.telemetry_encryption, "Telemetry Encryption"))
             .with("chk_7", make_chk(7, s.high_contrast_reticle, "High-Contrast Reticle"));
+
+        let deck_weak = weak.clone();
+        let on_deck = UiCallback::new(move |action: ControlDeckAction, _window, cx| {
+            let _ = deck_weak.update(cx, |this, cx| {
+                this.control_deck.apply(&action);
+                cx.notify();
+            });
+        });
+        let deck = crate::ui::control_deck::render_control_deck(
+            &self.control_deck,
+            on_deck,
+            window,
+            cx,
+        );
+        slots = slots.with("control_deck", deck);
 
         let on_action = UiCallback::new(move |action, window, cx| {
             let _ = weak.update(cx, |this, cx| match action {

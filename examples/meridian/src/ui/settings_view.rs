@@ -465,7 +465,9 @@ pub fn render_settings_view(
                                                 .child(div().text_xs().text_color(t.text_dim).child("Daylight clean laboratory · #0284C7")),
                                         ),
                                 ),
-                        ),
+                        )
+                        // Kit widget control deck (a live child slot)
+                        .when_some(slots.try_take("control_deck"), |el, deck| el.child(deck)),
                 ),
         )
         // Right Column: Live `hot-theme.json` Token Inspector & Engine Diagnostics
