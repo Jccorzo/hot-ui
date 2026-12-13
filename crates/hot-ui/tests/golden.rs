@@ -524,6 +524,12 @@ const MORE_CASES: &[(&str, &str, &str, &str)] = &[
         "",
         "{ let p = Pair(2, 5); p.0 * p.1 }",
     ),
+    (
+        "clone on declared and plain values",
+        "struct Meter { v: i64 }\nimpl Meter { fn clone(&self) -> Meter { Meter { v: self.v + 1 } } }",
+        "let m = Meter { v: 1 }; let t = props.title.clone(); let p = props.clone();",
+        "(m.clone().clone().v, t.clone(), p.clone().count, Some(2).clone(), (1, \"a\").clone(), props.tags.clone().len())",
+    ),
     ("unknown field", "", "", "props.missing"),
     (
         "wrong argument count to a helper",

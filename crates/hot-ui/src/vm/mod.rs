@@ -205,7 +205,7 @@ impl VmModule {
 pub(crate) struct VmClosure<B: UiBackend> {
     proto: Rc<Proto>,
     module: Rc<VmModule>,
-    captured: RefCell<Vec<RtVal<B>>>,
+    captured: RefCell<Vec<Slot<B>>>,
 }
 
 impl<B: UiBackend> VmClosure<B> {
@@ -512,9 +512,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             for v in caps.iter_mut() {
                 let val = match v.try_clone() {
                     Some(cl) => cl,
-                    None => std::mem::replace(v, RtVal::Moved),
+                    None => std::mem::replace(v, Slot::Moved),
                 };
-                self.stack.push(Slot::from_rt(val));
+                self.stack.push(val);
             }
         }
         self.stack
@@ -900,6 +900,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                             }
                         }
+                        // `.clone()` of plain data on the stack (already a copy of its own): the
+                        // value as it stands, unless interpreted code declares `clone` for it.
+                        if argc == 0 && desc.mut_local.is_none() && &*desc.name == "clone" {
+                            if let Some(Slot::Data(h)) = self.stack.last() {
+                                let plain = match h {
+                                    HotVal::Opt(_) => false,
+                                    HotVal::Struct(_) | HotVal::Enum { .. } => {
+                                        self.user_method_of(&module, h, "clone").is_none()
+                                    }
+                                    _ => true,
+                                };
+                                if plain {
+                                    continue;
+                                }
+                            }
+                        }
                         let args = self.pop_n(argc);
                         if let Some(slot) = desc.mut_local {
                             if matches!(self.stack[base + slot as usize], Slot::Moved) {
@@ -925,6 +941,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.push(v);
                     }
                     Op::GetField => {
+                        // A field of plain data, read where the value stands.
+                        if let Some(Slot::Data(h)) = self.stack.last() {
+                            let fd = &proto.fields[bx];
+                            if let Some(f) = data_field(self.backend, fd, h, &mut self.field_hits) {
+                                *self.stack.last_mut().expect("checked above") = Slot::Data(f);
+                                continue;
+                            }
+                        }
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         let out = self.get_field(&proto, bx, v, span)?;
@@ -1055,8 +1079,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         for &s in &child.captures {
                             let slot = &mut self.stack[base + s as usize];
                             caps.push(match slot.try_clone() {
-                                Some(v) => v.into_rt(),
-                                None => std::mem::replace(slot, Slot::Moved).into_rt(),
+                                Some(v) => v,
+                                None => std::mem::replace(slot, Slot::Moved),
                             });
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
@@ -1540,7 +1564,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         recv: &RtVal<B>,
         method: &str,
     ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
-        let ty = match recv.as_hot()? {
+        self.user_method_of(module, recv.as_hot()?, method)
+    }
+
+    /// The method `method` declared in interpreted code for the type of `recv`, if any.
+    fn user_method_of(
+        &self,
+        module: &Rc<VmModule>,
+        recv: &HotVal,
+        method: &str,
+    ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
+        let ty = match recv {
             HotVal::Struct(s) => s.name.to_string(),
             HotVal::Enum { ty, .. } if !ty.is_empty() => ty.to_string(),
             _ => return None,
@@ -2674,5 +2708,34 @@ pub(crate) fn call_closure<B: UiBackend>(
             module.record_error(&d);
             Err(d.one_line())
         }
+    }
+}
+
+/// The field `fd` names of plain data, when it has one: a struct's field through its slot when
+/// the struct has the cached shape (counted in `hits`), or an opaque host value's field. `None`
+/// leaves the read, and its error, to [`Vm::get_field`].
+#[inline]
+fn data_field<B: UiBackend>(
+    backend: &B,
+    fd: &crate::compiler::FieldDesc,
+    h: &HotVal,
+    hits: &mut u64,
+) -> Option<HotVal> {
+    match h {
+        HotVal::Struct(s) => {
+            let f = match &fd.known {
+                Some((shape, i)) => s.field_at(shape, *i).cloned(),
+                None => None,
+            };
+            let f = f.or_else(|| {
+                let ic = fd.ic.borrow();
+                let (shape, i) = ic.as_ref()?;
+                s.field_at(shape, *i).cloned()
+            })?;
+            *hits += 1;
+            Some(f)
+        }
+        HotVal::Opaque(o) => backend.opaque_field(o, &fd.name),
+        _ => None,
     }
 }

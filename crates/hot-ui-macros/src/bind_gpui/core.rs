@@ -324,14 +324,7 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             }
             match id {
                 ::std::option::Option::Some(i) if (HOT_M_INTERACTIVE..HOT_M_STATEFUL).contains(&i) => {
-                    let vals = args.take_vec();
-                    match apply_interactive_method(HotInteractiveMut(el), method, vals, ctx)? {
-                        ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
-                        ::std::result::Result::Err((_, back)) => {
-                            args.restore(back);
-                            ::std::result::Result::Ok(false)
-                        }
-                    }
+                    ::std::result::Result::Ok(apply_interactive_method_args(HotInteractiveMut(el), method, args, ctx)?.is_ok())
                 }
                 _ => ::std::result::Result::Ok(false),
             }
@@ -354,14 +347,7 @@ pub(super) fn node_types(gpui: &Path) -> TokenStream2 {
             }
             match id {
                 ::std::option::Option::Some(i) if (HOT_M_STATEFUL..HOT_M_END).contains(&i) => {
-                    let vals = args.take_vec();
-                    match apply_stateful_method(HotInteractiveMut(el), method, vals, ctx)? {
-                        ::std::result::Result::Ok(_) => ::std::result::Result::Ok(true),
-                        ::std::result::Result::Err((_, back)) => {
-                            args.restore(back);
-                            ::std::result::Result::Ok(false)
-                        }
-                    }
+                    ::std::result::Result::Ok(apply_stateful_method_args(HotInteractiveMut(el), method, args, ctx)?.is_ok())
                 }
                 _ => ::std::result::Result::Ok(false),
             }
@@ -1702,15 +1688,33 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
             ::std::result::Result<T, (T, ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>)>,
             ::std::string::String,
         > {
+            let out = apply_interactive_method_args(
+                el,
+                method,
+                &mut hot_ui::Args::from_vals(&mut args),
+                ctx,
+            )?;
+            ::std::result::Result::Ok(out.map_err(|el| (el, args)))
+        }
+
+        /// `apply_interactive_method` with the arguments read where they stand: the element back
+        /// in `Err` when the method is not one of these.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn apply_interactive_method_args<T: #gpui::InteractiveElement>(
+            el: T,
+            method: &str,
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+            ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+        ) -> ::std::result::Result<::std::result::Result<T, T>, ::std::string::String> {
             match method {
                 "occlude" => ::std::result::Result::Ok(::std::result::Result::Ok(el.occlude())),
                 "hover" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.hover(|s| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err("`.hover` expects a closure".to_string());
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.hover(|s| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.hover` expects a closure".to_string()),
                     };
                     let mut err_slot: ::std::option::Option<::std::string::String> =
                         ::std::option::Option::None;
@@ -1741,12 +1745,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 .to_string(),
                         );
                     }
-                    let hot_ui::RtVal::Closure(cl) = args.pop().unwrap() else {
+                    let ::std::option::Option::Some(cl) = args.closure(1) else {
                         return ::std::result::Result::Err(
                             "`.on_mouse_down` second argument must be a closure".to_string(),
                         );
                     };
-                    let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
+                    let btn = args.hot(0).and_then(to_mouse_button_hot).unwrap_or(#gpui::MouseButton::Left);
                     let backend = ctx.backend.clone();
                     let out = el.on_mouse_down(btn, move |ev, window, cx| {
                         let ev_val = mouse_down_to_hot(ev);
@@ -1777,12 +1781,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 .to_string(),
                         );
                     }
-                    let hot_ui::RtVal::Closure(cl) = args.pop().unwrap() else {
+                    let ::std::option::Option::Some(cl) = args.closure(1) else {
                         return ::std::result::Result::Err(
                             "`.on_mouse_up` second argument must be a closure".to_string(),
                         );
                     };
-                    let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
+                    let btn = args.hot(0).and_then(to_mouse_button_hot).unwrap_or(#gpui::MouseButton::Left);
                     let backend = ctx.backend.clone();
                     let out = el.on_mouse_up(btn, move |ev, window, cx| {
                         let ev_val = mouse_up_to_hot(ev);
@@ -1813,12 +1817,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                                 .to_string(),
                         );
                     }
-                    let hot_ui::RtVal::Closure(cl) = args.pop().unwrap() else {
+                    let ::std::option::Option::Some(cl) = args.closure(1) else {
                         return ::std::result::Result::Err(
                             "`.on_mouse_up_out` second argument must be a closure".to_string(),
                         );
                     };
-                    let btn = to_mouse_button(&args[0]).unwrap_or(#gpui::MouseButton::Left);
+                    let btn = args.hot(0).and_then(to_mouse_button_hot).unwrap_or(#gpui::MouseButton::Left);
                     let backend = ctx.backend.clone();
                     let out = el.on_mouse_up_out(btn, move |ev, window, cx| {
                         let ev_val = mouse_up_to_hot(ev);
@@ -1843,17 +1847,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
                 "capture_any_mouse_down" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| {
-                            "`.capture_any_mouse_down(|ev, win, cx| ...)` expects a closure"
-                                .to_string()
-                        })?
-                    else {
-                        return ::std::result::Result::Err(
-                            "`.capture_any_mouse_down` expects a closure".to_string(),
-                        );
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.capture_any_mouse_down(|ev, win, cx| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.capture_any_mouse_down` expects a closure".to_string()),
                     };
                     let backend = ctx.backend.clone();
                     let out = el.capture_any_mouse_down(move |ev, window, cx| {
@@ -1879,14 +1878,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
                 "on_key_down" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.on_key_down(|ev, win, cx| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err(
-                            "`.on_key_down` expects a closure".to_string(),
-                        );
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.on_key_down(|ev, win, cx| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.on_key_down` expects a closure".to_string()),
                     };
                     let backend = ctx.backend.clone();
                     let out = el.on_key_down(move |ev, window, cx| {
@@ -1912,14 +1909,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
                 "on_scroll" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.on_scroll(|ev, win, cx| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err(
-                            "`.on_scroll` expects a closure".to_string(),
-                        );
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.on_scroll(|ev, win, cx| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.on_scroll` expects a closure".to_string()),
                     };
                     let backend = ctx.backend.clone();
                     let out = el.on_scroll(move |ev, window, cx| {
@@ -1950,7 +1945,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     });
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
-                _ => ::std::result::Result::Ok(::std::result::Result::Err((el, args))),
+                _ => ::std::result::Result::Ok(::std::result::Result::Err(el)),
             }
         }
 
@@ -1968,18 +1963,35 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
             ::std::result::Result<T, (T, ::std::vec::Vec<hot_ui::RtVal<GpuiBackend>>)>,
             ::std::string::String,
         > {
+            let out = apply_stateful_method_args(
+                el,
+                method,
+                &mut hot_ui::Args::from_vals(&mut args),
+                ctx,
+            )?;
+            ::std::result::Result::Ok(out.map_err(|el| (el, args)))
+        }
+
+        /// `apply_stateful_method` with the arguments read where they stand: the element back in
+        /// `Err` when the method is not one of these.
+        #[allow(missing_docs, dead_code, unused_variables, clippy::all)]
+        pub fn apply_stateful_method_args<T: #gpui::StatefulInteractiveElement>(
+            el: T,
+            method: &str,
+            args: &mut hot_ui::Args<'_, GpuiBackend>,
+            ctx: &mut hot_ui::Ctx<'_, GpuiBackend>,
+        ) -> ::std::result::Result<::std::result::Result<T, T>, ::std::string::String> {
             match method {
                 "role" => {
                     let r = args
-                        .first()
-                        .and_then(to_role)
+                        .hot(0)
+                        .and_then(to_role_hot)
                         .ok_or_else(|| "`.role()` expects a `Role` variant".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(el.role(r)))
                 }
                 "aria_label" => {
                     let s = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_str)
+                        .str(0)
                         .ok_or_else(|| "`.aria_label()` expects a string".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(
                         el.aria_label(#gpui::SharedString::from(s.to_string())),
@@ -1987,15 +1999,13 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                 }
                 "aria_selected" => {
                     let b = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_bool)
+                        .bool(0)
                         .ok_or_else(|| "`.aria_selected()` expects a bool".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(el.aria_selected(b)))
                 }
                 "aria_description" => {
                     let s = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_str)
+                        .str(0)
                         .ok_or_else(|| "`.aria_description()` expects a string".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(
                         el.aria_description(#gpui::SharedString::from(s.to_string())),
@@ -2003,15 +2013,13 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                 }
                 "aria_expanded" => {
                     let b = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_bool)
+                        .bool(0)
                         .ok_or_else(|| "`.aria_expanded()` expects a bool".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(el.aria_expanded(b)))
                 }
                 "aria_level" => {
                     let n = args
-                        .first()
-                        .and_then(hot_ui::RtVal::as_hot)
+                        .hot(0)
                         .and_then(hot_ui::HotVal::as_int)
                         .ok_or_else(|| "`.aria_level()` expects a usize".to_string())?;
                     ::std::result::Result::Ok(::std::result::Result::Ok(
@@ -2019,12 +2027,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ))
                 }
                 "on_hover" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.on_hover(|hovered, win, cx| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err("`.on_hover` expects a closure".to_string());
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.on_hover(|hovered, win, cx| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.on_hover` expects a closure".to_string()),
                     };
                     let backend = ctx.backend.clone();
                     let out = el.on_hover(move |hovered, window, cx| {
@@ -2061,12 +2069,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ::std::result::Result::Ok(::std::result::Result::Ok(el.overflow_scroll()))
                 }
                 "active" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.active(|s| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err("`.active` expects a closure".to_string());
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.active(|s| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.active` expects a closure".to_string()),
                     };
                     let mut err_slot: ::std::option::Option<::std::string::String> =
                         ::std::option::Option::None;
@@ -2091,12 +2099,12 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
                 "on_click" => {
-                    let hot_ui::RtVal::Closure(cl) = args
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "`.on_click(|ev, win, cx| ...)` expects a closure".to_string())?
-                    else {
-                        return ::std::result::Result::Err("`.on_click` expects a closure".to_string());
+                    let cl = match args.closure(0) {
+                        ::std::option::Option::Some(cl) => cl,
+                        ::std::option::Option::None if args.is_empty() => {
+                            return ::std::result::Result::Err("`.on_click(|ev, win, cx| ...)` expects a closure".to_string());
+                        }
+                        ::std::option::Option::None => return ::std::result::Result::Err("`.on_click` expects a closure".to_string()),
                     };
                     let backend = ctx.backend.clone();
                     let out = el.on_click(move |_ev, window, cx| {
@@ -2120,7 +2128,7 @@ pub(super) fn element_dispatch(gpui: &Path) -> TokenStream2 {
                     });
                     ::std::result::Result::Ok(::std::result::Result::Ok(out))
                 }
-                _ => ::std::result::Result::Ok(::std::result::Result::Err((el, args))),
+                _ => ::std::result::Result::Ok(::std::result::Result::Err(el)),
             }
         }
     }
