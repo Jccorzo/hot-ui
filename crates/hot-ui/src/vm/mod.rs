@@ -716,8 +716,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::Path => {
                         let span = proto.span_at(pc - 1);
-                        let segs = proto.paths[bx].clone();
-                        match self.path_value(&module, &segs, span)? {
+                        match self.path_value(&module, &proto.paths[bx], span)? {
                             PathOut::Value(v) => self.push(v),
                             PathOut::Frame(m, p) => {
                                 self.frames[fi].pc = pc;
@@ -1574,6 +1573,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         recv: &HotVal,
         method: &str,
     ) -> Option<(Rc<VmModule>, Rc<Proto>)> {
+        if !module.scope.has_assoc_named(method) {
+            return None;
+        }
         let ty = match recv {
             HotVal::Struct(s) => s.name.to_string(),
             HotVal::Enum { ty, .. } if !ty.is_empty() => ty.to_string(),

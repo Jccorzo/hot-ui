@@ -57,7 +57,13 @@ pub struct FileScope {
     entry_fns: HashMap<String, Arc<HotFnIr>>,
     helper_fns: HashMap<String, ScopeFn>,
     assoc_fns: HashMap<(String, String), ScopeFn>,
+    /// The names of `assoc_fns` (without their type), so a call that names none of them is told
+    /// apart without building its key.
+    assoc_names: HashSet<String>,
     consts: HashMap<String, ScopeConst>,
+    /// The last segment of every key of `consts`, so a path that names no const is told apart
+    /// without building its key.
+    const_names: HashSet<String>,
     types: Vec<TypeDecl>,
     aliases: Vec<(String, TypeHint)>,
     uses: HashMap<String, Vec<String>>,
@@ -78,7 +84,9 @@ impl FileScope {
             entry_fns: HashMap::new(),
             helper_fns: HashMap::new(),
             assoc_fns: HashMap::new(),
+            assoc_names: HashSet::new(),
             consts: HashMap::new(),
+            const_names: HashSet::new(),
             types: Vec::new(),
             aliases: Vec::new(),
             uses: HashMap::new(),
@@ -143,6 +151,9 @@ impl FileScope {
 
     /// The associated function `ty::name` of an inherent `impl` block.
     pub fn assoc_fn(&self, ty: &str, name: &str) -> Option<&ScopeFn> {
+        if !self.assoc_names.contains(name) {
+            return None;
+        }
         self.assoc_fns.get(&(ty.to_string(), name.to_string()))
     }
 
@@ -188,7 +199,9 @@ impl FileScope {
                 }
                 self.helper_fns.get(name)
             }
-            (None, [.., ty, name]) => self.assoc_fns.get(&(ty.clone(), name.clone())),
+            (None, [.., ty, name]) if self.assoc_names.contains(name) => {
+                self.assoc_fns.get(&(ty.clone(), name.clone()))
+            }
             (None, _) => None,
         }?;
         Some(match found {
@@ -197,8 +210,16 @@ impl FileScope {
         })
     }
 
+    /// Whether an inherent `impl` block of this file declares a function named `name`.
+    pub(crate) fn has_assoc_named(&self, name: &str) -> bool {
+        self.assoc_names.contains(name)
+    }
+
     /// The const a path names in this file (`NAME`, `self::NAME`, `Type::NAME`), with its key.
     pub fn resolve_const(&self, segs: &[String]) -> Option<(String, &ScopeConst)> {
+        if !self.const_names.contains(segs.last()?) {
+            return None;
+        }
         let key = const_key(segs)?;
         let item = self.consts.get(&key)?;
         Some((key, item))
@@ -262,9 +283,15 @@ impl ScopeBuilder {
             scope.entry_fns.insert(ir.name.clone(), Arc::new(ir));
         }
         for (key, f) in self.assoc {
+            scope.assoc_names.insert(key.1.clone());
             scope.assoc_fns.insert(key, f);
         }
         scope.consts = fold_consts(self.consts);
+        scope.const_names = scope
+            .consts
+            .keys()
+            .map(|k| k.rsplit("::").next().unwrap_or(k).to_string())
+            .collect();
         scope.types = self.types;
         scope.aliases = self.aliases;
         scope.uses = self.uses;
