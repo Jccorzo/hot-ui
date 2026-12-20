@@ -1058,8 +1058,10 @@ pub mod spec {
     /// `{}` of `v` for a backend that turns data into text (a child element made from a value):
     /// the text, or the string-limit message when it would be longer than the string limit of
     /// the run going on on this thread (`EvalLimits::max_string_bytes`; its default outside a
-    /// run). The text is refused before it is built, so a value with shared references cannot
-    /// make it huge. Used by the code `bind_gpui!` generates.
+    /// run), or than what is left of the text that run may hand to the host in all (its
+    /// `EvalLimits::max_heap_bytes`; unbounded outside a run). The text is refused before it
+    /// is built, so a value with shared references cannot make it huge, and a run cannot hand
+    /// over one string once per operation. Used by the code `bind_gpui!` generates.
     pub fn display_within_limit(v: &HotVal) -> Result<String, String> {
         crate::text::display_within_limit(v)
     }

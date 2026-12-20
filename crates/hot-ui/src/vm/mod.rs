@@ -445,6 +445,9 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     /// This run's string limit, for code that shows a value without being handed the limits
     /// (put back to the enclosing run's when the run ends).
     _preview: text::PreviewLimit,
+    /// The text this run may hand to the host as elements in all (its `max_heap_bytes`, within
+    /// what the enclosing run has left, charged to it when the run ends).
+    _host_text: text::HostTextBudget,
     /// Counts the parts of values this run copies (put back to the enclosing run's count when
     /// the run ends).
     _copies: nest::CopyCount,
@@ -490,6 +493,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             task: false,
             task_chain: 0,
             _preview: text::PreviewLimit::set(limits.max_string_bytes),
+            _host_text: text::HostTextBudget::set(limits.max_heap_bytes as u64),
             _copies: nest::CopyCount::start(),
         }
     }

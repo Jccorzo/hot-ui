@@ -910,9 +910,6 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
             match val {
                 hot_ui::RtVal::Node(n) => ::std::result::Result::Ok(n.into_any_element()),
                 hot_ui::RtVal::Element(e) => ::std::result::Result::Ok(e),
-                hot_ui::RtVal::Data(hot_ui::HotVal::Str(s)) => {
-                    ::std::result::Result::Ok(#gpui::SharedString::from(s.to_string()).into_any_element())
-                }
                 hot_ui::RtVal::Data(hot_ui::HotVal::Unit) => {
                     ::std::result::Result::Ok(#gpui::div().into_any_element())
                 }
@@ -925,8 +922,11 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
                 }
                 hot_ui::RtVal::Opt(::std::option::Option::Some(inner)) => rt_to_any_element(*inner),
                 hot_ui::RtVal::Data(other) => {
-                    // The text is refused before it is built when it would pass the run's
-                    // string limit (a value with shared references can be huge as text).
+                    // A string or any other data. The text is refused before it is built when
+                    // it would pass the run's string limit (a value with shared references can
+                    // be huge as text), or the text the run may hand over in all (its heap
+                    // limit: one string shown once per operation would otherwise be copied
+                    // tens of thousands of times).
                     let text = hot_ui::value::spec::display_within_limit(&other)?;
                     ::std::result::Result::Ok(#gpui::SharedString::from(text).into_any_element())
                 }

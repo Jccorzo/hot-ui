@@ -420,6 +420,40 @@ pub(crate) fn preview_limit() -> usize {
     PREVIEW.try_with(Cell::get).unwrap_or(DEFAULT_PREVIEW)
 }
 
+thread_local! {
+    /// The bytes of text the run going on on this thread may still hand to the host as
+    /// elements ([`display_within_limit`]), and the budget it started with. Unbounded outside
+    /// any run.
+    static HOST_TEXT: Cell<(u64, u64)> = const { Cell::new((u64::MAX, u64::MAX)) };
+}
+
+/// Gives the run that holds it a budget of text to hand to the host, within what the run around
+/// it (a callback run while a view renders) has left; when dropped, charges what it handed over
+/// to that run and puts its budget back.
+pub(crate) struct HostTextBudget {
+    outer: (u64, u64),
+    start: u64,
+}
+
+impl HostTextBudget {
+    /// `bytes` of text until the guard is dropped (fewer when the run around it has less left).
+    pub(crate) fn set(bytes: u64) -> Self {
+        let outer = HOST_TEXT.with(Cell::get);
+        let start = bytes.min(outer.0);
+        HOST_TEXT.with(|b| b.set((start, bytes)));
+        HostTextBudget { outer, start }
+    }
+}
+
+impl Drop for HostTextBudget {
+    fn drop(&mut self) {
+        let _ = HOST_TEXT.try_with(|b| {
+            let spent = self.start.saturating_sub(b.get().0);
+            b.set((self.outer.0.saturating_sub(spent), self.outer.1));
+        });
+    }
+}
+
 /// What a diagnostic shows of `v` (`{:?}`): its text when it fits in `max` bytes, else its
 /// first `max` bytes followed by `…`. A walk visits at most `max` + 1 values to write `max`
 /// bytes, so this costs time and memory in proportion to `max`.
@@ -456,12 +490,29 @@ pub(crate) fn too_long(requested: u128, max: usize) -> String {
 
 /// `{}` of `v` for a backend that turns a value into text (a child element made from data):
 /// the text, or the string-limit message when it would be longer than the string limit of the
-/// run going on on this thread.
+/// run going on on this thread, or than what is left of the text the run may hand to the host
+/// in all ([`HostTextBudget`]). The text made is charged to that budget.
 pub(crate) fn display_within_limit(v: &HotVal) -> Result<String, String> {
     let max = preview_limit();
-    let mut out = Bounded::new(max, u64::MAX);
+    let (left, budget) = HOST_TEXT
+        .try_with(Cell::get)
+        .unwrap_or((u64::MAX, u64::MAX));
+    let by_budget = left < max as u64;
+    let cap = if by_budget { left as usize } else { max };
+    let mut out = Bounded::new(cap, u64::MAX);
     match write_display(v, &mut out) {
-        Ok(()) => Ok(out.into_string()),
+        Ok(()) => {
+            let _ = HOST_TEXT.try_with(|b| {
+                let (left, budget) = b.get();
+                b.set((left.saturating_sub(out.len() as u64), budget));
+            });
+            Ok(out.into_string())
+        }
+        Err(Stop::Long { requested }) if by_budget => Err(format!(
+            "limit exceeded: string length (text shown by one run: {} bytes requested, at most \
+             {budget}, the run's heap limit)",
+            u128::from(budget - left) + requested
+        )),
         Err(Stop::Long { requested }) => Err(too_long(requested, max)),
         Err(_) => Err("a value could not be written as text".into()),
     }
