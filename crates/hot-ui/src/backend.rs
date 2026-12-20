@@ -382,17 +382,19 @@ pub enum RtVal<B: UiBackend> {
 
 impl<B: UiBackend> RtVal<B> {
     /// A copy when the value can be copied (anything but nodes and elements).
+    ///
+    /// A list, tuple or option that is not plain data is copied part by part; the engine counts
+    /// each part copied while it runs.
     pub fn try_clone(&self) -> Option<RtVal<B>> {
         Some(match self {
             RtVal::Data(v) => RtVal::Data(v.clone()),
-            RtVal::List(items) => {
-                RtVal::List(items.iter().map(RtVal::try_clone).collect::<Option<_>>()?)
-            }
-            RtVal::Tuple(items) => {
-                RtVal::Tuple(items.iter().map(RtVal::try_clone).collect::<Option<_>>()?)
-            }
+            RtVal::List(items) => RtVal::List(clone_items(items)?),
+            RtVal::Tuple(items) => RtVal::Tuple(clone_items(items)?),
             RtVal::Opt(None) => RtVal::Opt(None),
-            RtVal::Opt(Some(v)) => RtVal::Opt(Some(Box::new(v.try_clone()?))),
+            RtVal::Opt(Some(v)) => {
+                crate::nest::count_copies(1);
+                RtVal::Opt(Some(Box::new(v.try_clone()?)))
+            }
             RtVal::State(s) => RtVal::State(s.clone()),
             RtVal::Closure(c) => RtVal::Closure(c.clone()),
             RtVal::Callback(c) => RtVal::Callback(c.clone()),
@@ -499,6 +501,18 @@ impl<B: UiBackend> RtVal<B> {
             .and_then(|v| v.downcast_opaque::<T>())
             .cloned()
     }
+}
+
+/// Copies of `items`, when all can be copied (counted as parts copied). A plain loop keeps the
+/// frame of each level of a nested value small: a runtime value is as large as the backend's
+/// element.
+fn clone_items<B: UiBackend>(items: &[RtVal<B>]) -> Option<Vec<RtVal<B>>> {
+    crate::nest::count_copies(items.len());
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(item.try_clone()?);
+    }
+    Some(out)
 }
 
 /// A host function registered at run time.

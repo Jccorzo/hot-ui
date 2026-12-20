@@ -146,7 +146,11 @@ impl StructShape {
 ///
 /// Structs and enums keep their type name and field names, so interpreted code can read
 /// `props.title`, match `Mode::Hub`, and build `Action::Select(3)` for a callback.
-#[derive(Clone, Default)]
+///
+/// Cloning shares a list, tuple, struct or string (one reference more) and copies an option's
+/// or an enum value's payload; while it runs, the engine counts each option or enum value
+/// copied inside another as one operation.
+#[derive(Default)]
 pub enum HotVal {
     /// `()`, also the value of a statement.
     #[default]
@@ -184,6 +188,67 @@ pub enum HotVal {
     /// A host value the interpreter does not look into (a color, a length, an icon), passed
     /// back to the host when a host method or function needs it.
     Opaque(OpaqueVal),
+}
+
+impl Clone for HotVal {
+    fn clone(&self) -> Self {
+        match self {
+            HotVal::Unit => HotVal::Unit,
+            HotVal::Bool(b) => HotVal::Bool(*b),
+            HotVal::Int(i) => HotVal::Int(*i),
+            HotVal::Float(f) => HotVal::Float(*f),
+            HotVal::Char(c) => HotVal::Char(*c),
+            HotVal::Str(s) => HotVal::Str(s.clone()),
+            HotVal::List(items) => HotVal::List(items.clone()),
+            HotVal::Tuple(items) => HotVal::Tuple(items.clone()),
+            HotVal::Opt(None) => HotVal::Opt(None),
+            HotVal::Opt(Some(v)) => {
+                #[cfg(feature = "vm")]
+                crate::nest::count_copies(usize::from(v.is_inline_compound()));
+                HotVal::Opt(Some(v.clone()))
+            }
+            HotVal::Struct(s) => HotVal::Struct(s.clone()),
+            HotVal::Enum {
+                ty,
+                variant,
+                fields,
+            } => {
+                #[cfg(feature = "vm")]
+                crate::nest::count_copies(match fields {
+                    EnumFields::Unit => 0,
+                    EnumFields::Tuple(items) => {
+                        items.iter().filter(|v| v.is_inline_compound()).count()
+                    }
+                    EnumFields::Named(items) => {
+                        items.iter().filter(|(_, v)| v.is_inline_compound()).count()
+                    }
+                });
+                HotVal::Enum {
+                    ty: ty.clone(),
+                    variant: variant.clone(),
+                    fields: fields.clone(),
+                }
+            }
+            HotVal::Opaque(o) => HotVal::Opaque(o.clone()),
+        }
+    }
+}
+
+impl HotVal {
+    /// Whether cloning this copies parts of it (an option or an enum value with a payload),
+    /// rather than sharing them: the copies the engine counts are of these, inside another.
+    #[cfg(feature = "vm")]
+    fn is_inline_compound(&self) -> bool {
+        match self {
+            HotVal::Opt(Some(_)) => true,
+            HotVal::Enum { fields, .. } => match fields {
+                EnumFields::Unit => false,
+                EnumFields::Tuple(items) => !items.is_empty(),
+                EnumFields::Named(items) => !items.is_empty(),
+            },
+            _ => false,
+        }
+    }
 }
 
 /// The payload of an enum variant.
@@ -547,7 +612,10 @@ impl HotVal {
 
 impl fmt::Debug for HotVal {
     /// `{:?}` is written without recursing on the native stack (a deeply nested value does not
-    /// overflow it); `{:#?}` indents nested values with the standard library's builders.
+    /// overflow it); `{:#?}` indents nested values with the standard library's builders, which
+    /// recurse once per level: the engine builds values at most `EvalLimits::max_value_depth`
+    /// deep (128 by default), and `{:#?}` of one that deep is safe, but a host that builds a
+    /// value thousands of levels deep itself should write it with `{:?}`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if f.alternate() {
             return self.fmt_pretty(f);

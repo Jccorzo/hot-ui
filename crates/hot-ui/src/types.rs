@@ -611,9 +611,15 @@ impl TypeRegistry {
 
     /// Whether `value` holds a struct built from a version of its type that is no longer
     /// current (changed or removed by a later upsert).
+    ///
+    /// A value nested more than 256 levels deep counts as stale (so
+    /// [`TypeRegistry::migrate_checked`] refuses it): the walks recurse once per level.
     pub fn is_stale(&self, value: &HotVal) -> bool {
         if !self.changed {
             return false;
+        }
+        if too_deep(value) {
+            return true;
         }
         self.stale_in(value, &mut Walked::default())
     }
@@ -645,10 +651,17 @@ impl TypeRegistry {
     /// cannot be carried: `Ok(None)` when nothing in it is stale, `Ok(Some(new))` when it was
     /// migrated (fields matched by name, new fields from their defaults, removed fields
     /// dropped), and `Err(why)` when a kept field's value no longer fits its declared type or
-    /// the struct's type was removed.
+    /// the struct's type was removed, or the value is nested more than 256 levels deep (more
+    /// than the engine builds with its default limits; the walk recurses once per level, so a
+    /// deeper value could overflow the stack).
     pub fn migrate_checked(&self, value: &HotVal) -> Result<Option<HotVal>, String> {
         if !self.is_stale(value) {
             return Ok(None);
+        }
+        if too_deep(value) {
+            return Err(format!(
+                "the kept value is nested more than {MAX_WALK_DEPTH} levels deep"
+            ));
         }
         self.migrate_strict(value, &mut Walked::default(), &mut Fits::default())
             .map(Some)
@@ -845,7 +858,13 @@ impl TypeRegistry {
     ///
     /// A list, tuple or struct the value holds more than one reference to is migrated once,
     /// and the result holds as many references to the one migrated copy.
+    ///
+    /// A value nested more than 256 levels deep is returned unchanged: the walk recurses once
+    /// per level.
     pub fn migrate_value(&self, value: &HotVal) -> HotVal {
+        if too_deep(value) {
+            return value.clone();
+        }
         self.migrate_shared(value, &mut Walked::default())
     }
 
@@ -1030,6 +1049,18 @@ fn hint_fits_parts(
         ) => false,
         _ => true,
     }
+}
+
+/// How deep a value the stale check and the migrations walk: they recurse once per level of the
+/// value (with frames of a few hundred bytes), so they look at a value only after finding,
+/// without recursing, that it is at most this deep. Twice the engine's default
+/// `EvalLimits::max_value_depth`, so a value the engine built with its defaults always fits.
+const MAX_WALK_DEPTH: u32 = 256;
+
+/// Whether `value` nests deeper than [`MAX_WALK_DEPTH`] (found without recursing).
+fn too_deep(value: &HotVal) -> bool {
+    let mut budget = u64::MAX;
+    crate::nest::depth(value, MAX_WALK_DEPTH, false, &mut budget).is_err()
 }
 
 /// What a walk found for each shared list, tuple or struct it has visited, by the address of

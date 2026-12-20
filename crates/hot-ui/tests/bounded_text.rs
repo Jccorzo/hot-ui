@@ -361,7 +361,13 @@ fn a_deeply_nested_value_is_written_without_overflowing_the_stack() {
              pub fn options(window: &mut W, cx: &mut C) -> String {{ let mut x = None; for _ in 0..{DEPTH} {{ x = Some(x); }} format!(\"{{:?}}\", x) }}\n\
              pub fn shown(window: &mut W, cx: &mut C) -> i64 {{ let r: Result<i64, Vec<i64>> = Err(nested()); r.unwrap() }}\n"
         );
-        let (e, _) = engine(EvalLimits::DEFAULT, &src);
+        // Values this deep are refused by default (`max_value_depth`), and nesting `Some` n
+        // deep copies the option each time (n² parts copied, each one operation): both allowed
+        // here, to see the text walk them.
+        let limits = EvalLimits::DEFAULT
+            .with_max_value_depth(DEPTH as u16 + 8)
+            .with_max_render_ops(u32::MAX);
+        let (e, _) = engine(limits, &src);
         let text = |f: &str| {
             e.call(
                 &Data::new(),

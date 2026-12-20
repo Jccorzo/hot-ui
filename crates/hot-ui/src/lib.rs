@@ -42,6 +42,8 @@ mod items;
 pub mod limits;
 #[cfg(feature = "vm")]
 pub mod lower;
+#[cfg(feature = "vm")]
+pub(crate) mod nest;
 #[cfg(feature = "dev")]
 pub mod registry;
 #[cfg(feature = "vm")]

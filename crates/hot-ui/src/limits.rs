@@ -54,12 +54,24 @@ pub struct EvalLimits {
     /// 10,000: a busy loop gets there in milliseconds, and UI code has no reason to nest that
     /// many spawns without ever waiting.
     pub max_task_chain: u32,
+    /// How deep one value may nest: `Some(Some(..))`, a list holding a list, a struct, tuple or
+    /// enum value holding another, a closure that captured a closure. A value with no parts (a
+    /// number, a string, `None`) is 0 deep, `Some(1)` and `vec![1]` are 1 deep, and
+    /// `vec![Some(1)]` is 2. Building a value deeper than this is refused at the expression
+    /// that would build it, before it is built. Dropping, copying, comparing and carrying a
+    /// value over after a reload walk it on the native stack, so a value nested tens of
+    /// thousands deep would overflow the stack and abort the process; this keeps every value
+    /// the engine builds well within the smallest stack it runs on. A list, tuple or option
+    /// holding elements or closures nests at most 16 deep, whatever this says (each such level
+    /// can take kilobytes of stack, with a backend whose elements are large). Default: 128.
+    pub max_value_depth: u16,
 }
 
 impl EvalLimits {
     /// The defaults: 100,000 render operations, 250,000 callback operations, call depth 64,
     /// 16,384 items per collection, 262,144 bytes per string, 64 MiB of heap per run, 1,024
-    /// live tasks and chains of 10,000 tasks spawned without waiting for the host.
+    /// live tasks, chains of 10,000 tasks spawned without waiting for the host, and values
+    /// nested at most 128 deep.
     pub const DEFAULT: EvalLimits = EvalLimits {
         max_render_ops: 100_000,
         max_callback_ops: 250_000,
@@ -69,6 +81,7 @@ impl EvalLimits {
         max_heap_bytes: 64 * 1024 * 1024,
         max_live_tasks: 1_024,
         max_task_chain: 10_000,
+        max_value_depth: 128,
     };
 
     /// These limits with [`EvalLimits::max_render_ops`] set to `n`.
@@ -116,6 +129,12 @@ impl EvalLimits {
     /// These limits with [`EvalLimits::max_task_chain`] set to `n`.
     pub const fn with_max_task_chain(mut self, n: u32) -> Self {
         self.max_task_chain = n;
+        self
+    }
+
+    /// These limits with [`EvalLimits::max_value_depth`] set to `n`.
+    pub const fn with_max_value_depth(mut self, n: u16) -> Self {
+        self.max_value_depth = n;
         self
     }
 }
@@ -200,6 +219,14 @@ pub enum HotEvalError {
         /// The limit.
         max: u32,
     },
+    /// A value would have nested deeper than [`EvalLimits::max_value_depth`] (or than 16
+    /// lists, tuples and options holding elements or closures).
+    ValueDepthExceeded {
+        /// The expression that would build it.
+        span: Span,
+        /// The depth allowed.
+        max: u16,
+    },
 }
 
 impl HotEvalError {
@@ -212,7 +239,8 @@ impl HotEvalError {
             | HotEvalError::StringLimitExceeded { span, .. }
             | HotEvalError::HeapLimitExceeded { span, .. }
             | HotEvalError::LiveTaskLimitExceeded { span, .. }
-            | HotEvalError::TaskChainExceeded { span, .. } => *span,
+            | HotEvalError::TaskChainExceeded { span, .. }
+            | HotEvalError::ValueDepthExceeded { span, .. } => *span,
         }
     }
 
@@ -233,6 +261,7 @@ impl HotEvalError {
             HotEvalError::HeapLimitExceeded { .. } => "max_heap_bytes",
             HotEvalError::LiveTaskLimitExceeded { .. } => "max_live_tasks",
             HotEvalError::TaskChainExceeded { .. } => "max_task_chain",
+            HotEvalError::ValueDepthExceeded { .. } => "max_value_depth",
         }
     }
 
@@ -297,6 +326,11 @@ impl fmt::Display for HotEvalError {
                 "limit exceeded: task chain ({max} tasks spawned one from another without \
                  waiting for the host); a task that spawns itself forever?"
             ),
+            HotEvalError::ValueDepthExceeded { max, .. } => write!(
+                f,
+                "limit exceeded: value depth (a value nested more than {max} levels deep); \
+                 runaway recursion building data?"
+            ),
         }
     }
 }
@@ -317,6 +351,7 @@ mod tests {
         assert_eq!(d.max_string_bytes, 262_144);
         assert_eq!(d.max_live_tasks, 1_024);
         assert_eq!(d.max_task_chain, 10_000);
+        assert_eq!(d.max_value_depth, 128);
     }
 
     #[test]

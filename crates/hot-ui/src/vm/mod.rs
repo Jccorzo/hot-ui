@@ -41,6 +41,7 @@ use crate::engine::{ContextKind, OutputStream, OutsideItem};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::{ExprIr, ExprKind, HotFnIr, LitIr};
 use crate::limits::{EvalLimits, FuelKind, HotEvalError};
+use crate::nest;
 use crate::rt::{self, EResult, Flow, Runtime};
 use crate::scope::{FileScope, NotLowerable, ScopeConst};
 use crate::slots::HotSlots;
@@ -333,11 +334,19 @@ pub(crate) struct VmClosure<B: UiBackend> {
     captured: RefCell<Vec<Slot<B>>>,
     /// A future (an `async` block): it has been awaited, and cannot run again.
     awaited: Cell<bool>,
+    /// How deep the closure nests: one more than its deepest captured value (which it never
+    /// changes; see [`nest::rt_depth`]).
+    depth: u32,
 }
 
 impl<B: UiBackend> VmClosure<B> {
     pub(crate) fn arity(&self) -> usize {
         self.proto.nparams as usize
+    }
+
+    /// How deep the closure nests.
+    pub(crate) fn depth(&self) -> u32 {
+        self.depth
     }
 }
 
@@ -436,6 +445,9 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     /// This run's string limit, for code that shows a value without being handed the limits
     /// (put back to the enclosing run's when the run ends).
     _preview: text::PreviewLimit,
+    /// Counts the parts of values this run copies (put back to the enclosing run's count when
+    /// the run ends).
+    _copies: nest::CopyCount,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -478,6 +490,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             task: false,
             task_chain: 0,
             _preview: text::PreviewLimit::set(limits.max_string_bytes),
+            _copies: nest::CopyCount::start(),
         }
     }
 
@@ -547,7 +560,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     #[inline]
     fn tick(&mut self, span: Span) -> EResult<()> {
-        if self.fuel == 0 {
+        self.spend(1, span)
+    }
+
+    /// Counts `ops` operations, and the parts of values copied since the last count (see
+    /// [`nest::take_copies`]); the run's fuel diagnostic at `span` when that is more than it
+    /// has left.
+    #[inline]
+    fn spend(&mut self, ops: u64, span: Span) -> EResult<()> {
+        let cost = ops.saturating_add(nest::take_copies());
+        if cost > u64::from(self.fuel) {
+            self.fuel = 0;
             let budget = match self.kind {
                 FuelKind::Render => self.limits.max_render_ops,
                 FuelKind::Callback => self.limits.max_callback_ops,
@@ -558,8 +581,54 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 budget,
             }));
         }
-        self.fuel -= 1;
+        self.fuel -= cost as u32;
         Ok(())
+    }
+
+    /// How deep `v` nests, refused when it is deeper than the run's `max_value_depth` less
+    /// `above` (the levels of the value it is about to be put in), at `span`. The parts a walk
+    /// visits are counted against the run's fuel (none for the parts of a list, tuple or struct
+    /// just built from them: `fresh`; see [`nest::depth`]).
+    fn nest_rt(&mut self, v: &RtVal<B>, above: u32, fresh: bool, span: Span) -> EResult<u32> {
+        self.nested(above, span, |limit, budget| {
+            nest::rt_depth(v, limit, fresh, budget)
+        })
+    }
+
+    /// [`Vm::nest_rt`] of plain data.
+    fn nest_hot(&mut self, v: &HotVal, above: u32, fresh: bool, span: Span) -> EResult<u32> {
+        self.nested(above, span, |limit, budget| {
+            nest::depth(v, limit, fresh, budget)
+        })
+    }
+
+    fn nested(
+        &mut self,
+        above: u32,
+        span: Span,
+        walk: impl FnOnce(u32, &mut u64) -> Result<u32, nest::Stop>,
+    ) -> EResult<u32> {
+        let max = self.limits.max_value_depth;
+        let limit = u32::from(max).saturating_sub(above);
+        let mut budget = u64::from(self.fuel);
+        let res = walk(limit, &mut budget);
+        self.fuel = u32::try_from(budget).unwrap_or(u32::MAX).min(self.fuel);
+        match res {
+            Ok(d) => Ok(d),
+            Err(nest::Stop::OutOfOps) => {
+                self.fuel = 0;
+                self.tick(span)?;
+                unreachable!("a run with no fuel left fails its next operation")
+            }
+            Err(nest::Stop::TooDeep(at)) => {
+                let max = if at == limit {
+                    max
+                } else {
+                    u16::try_from(at).unwrap_or(max)
+                };
+                Err(self.limit(HotEvalError::ValueDepthExceeded { span, max }))
+            }
+        }
     }
 
     fn enter_call(&mut self, span: Span) -> EResult<()> {
@@ -987,7 +1056,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::LoadLocal => {
                         let slot = &mut self.stack[base + bx];
                         let v = match slot {
+                            Slot::Data(h @ (HotVal::Opt(Some(_)) | HotVal::Enum { .. })) => {
+                                let v = Slot::Data(h.clone());
+                                self.spend(0, proto.span_at(pc - 1))?;
+                                v
+                            }
                             Slot::Data(h) => Slot::Data(h.clone()),
+                            Slot::Other(_) => match slot.try_clone() {
+                                Some(v) => {
+                                    self.spend(0, proto.span_at(pc - 1))?;
+                                    v
+                                }
+                                None => std::mem::replace(slot, Slot::Moved),
+                            },
                             _ => match slot.try_clone() {
                                 Some(v) => v,
                                 None if matches!(slot, Slot::Moved) => {
@@ -1053,10 +1134,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                     }
                     Op::CheckFuel => {
-                        if self.fuel == 0 {
-                            self.tick(proto.span_at(pc - 1))?;
-                        }
-                        self.fuel -= 1;
+                        self.spend(1, proto.span_at(pc - 1))?;
                     }
                     Op::Binary => {
                         let (l, r) = if bx == 1 {
@@ -1218,6 +1296,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             self.stack.truncate(at);
                             match out {
                                 Ok(Some(v)) => {
+                                    self.nest_rt(&v, 0, false, span)?;
                                     self.push(v);
                                     continue;
                                 }
@@ -1228,13 +1307,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let args = self.pop_n(argc);
                         let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
                             Ok(v) => {
+                                self.nest_rt(&v, 0, false, span)?;
                                 self.push(v);
                                 continue;
                             }
                             Err(args) => args,
                         };
                         match self.resolve_call(&module, base, desc, args, span)? {
-                            CallOut::Value(v) => self.push(v),
+                            CallOut::Value(v) => {
+                                self.nest_rt(&v, 0, false, span)?;
+                                self.push(v);
+                            }
                             CallOut::Fn(m, p, args) => {
                                 self.frames[fi].pc = pc;
                                 let n = args.len();
@@ -1316,6 +1399,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                                 Ok(NodeCall::Value(v)) => {
                                     self.stack.truncate(recv_ix);
+                                    self.nest_rt(&v, 0, false, span)?;
                                     self.push(v);
                                     self.in_place_hits += 1;
                                     continue;
@@ -1395,6 +1479,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             }
                             let v =
                                 self.mut_method(base + slot as usize, &desc.name, args, span)?;
+                            self.nest_rt(&v, 0, false, span)?;
                             self.push(v);
                             continue;
                         }
@@ -1407,6 +1492,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             Some(&desc.outside_ok),
                             span,
                         )?;
+                        self.nest_rt(&v, 0, false, span)?;
                         self.push(v);
                     }
                     Op::GetField => {
@@ -1459,11 +1545,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         self.alloc(bx * 16 + 16, span)?;
                         let items = self.pop_n(bx);
-                        self.push(if op == Op::MakeTuple {
+                        let v = if op == Op::MakeTuple {
                             rt::pack_tuple(items)
                         } else {
                             rt::pack_list(items)
-                        });
+                        };
+                        self.nest_rt(&v, 0, true, span)?;
+                        self.push(v);
                     }
                     Op::MakeRepeat => {
                         let span = proto.span_at(pc - 1);
@@ -1471,6 +1559,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let val = self.pop();
                         self.vm_check_len(n as u128, span)?;
                         self.alloc(n as usize * 16, span)?;
+                        let inner = self.nest_rt(&val, 1, false, span)?;
                         let mut out = Vec::with_capacity(n as usize);
                         for _ in 0..n {
                             let Some(c) = val.try_clone() else {
@@ -1478,11 +1567,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             };
                             out.push(c);
                         }
-                        self.push(rt::pack_list(out));
+                        let list = rt::pack_list(out);
+                        match &list {
+                            RtVal::Data(h) => nest::remember(h, inner + 1),
+                            other => {
+                                self.nest_rt(other, 0, true, span)?;
+                            }
+                        }
+                        self.push(list);
                     }
                     Op::MakeStruct => {
                         let span = proto.span_at(pc - 1);
                         let v = self.make_struct(&module, &proto, bx, span)?;
+                        self.nest_rt(&v, 0, true, span)?;
                         self.push(v);
                     }
                     Op::MakeRange => {
@@ -1562,12 +1659,23 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             });
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
+                        let mut deepest = 0;
+                        for cap in &caps {
+                            let d = match cap {
+                                Slot::Data(h) => self.nest_hot(h, 1, false, span)?,
+                                Slot::Other(v) => self.nest_rt(v, 1, false, span)?,
+                                Slot::Node(_) | Slot::Moved => 0,
+                            };
+                            deepest = deepest.max(d);
+                        }
+                        let depth = deepest + 1;
                         self.push(RtVal::Closure(Rc::new(HotClosure {
                             inner: VmClosure {
                                 proto: child,
                                 module: module.clone(),
                                 captured: RefCell::new(caps),
                                 awaited: Cell::new(false),
+                                depth,
                             },
                         })));
                     }
@@ -1623,10 +1731,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         };
                         match next {
                             Some(v) => {
-                                if self.fuel == 0 {
-                                    self.tick(proto.span_at(pc - 1))?;
-                                }
-                                self.fuel -= 1;
+                                self.spend(1, proto.span_at(pc - 1))?;
                                 self.push(v);
                             }
                             None => pc = target,
@@ -1647,6 +1752,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 None,
                             ))
                         })?;
+                        self.nest_hot(&hv, 1, false, span)?;
                         let stored = match &mut self.stack[base + slot] {
                             Slot::Data(t) => match t.field_mut(&fd.name) {
                                 Some(f) => {
@@ -1790,6 +1896,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         if a == 1 && matches!(&orig, Slot::Data(o) if o.same_as(&v)) {
                             continue;
                         }
+                        let span = proto.span_at(pc - 1);
+                        self.nest_hot(&v, pd.steps.len() as u32, false, span)?;
                         if let Err(msg) = self.with_place(&proto, base, pd, |at| *at = v) {
                             return self.fail(proto.span_at(pc - 1), msg);
                         }
@@ -1918,7 +2026,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         unreachable!("checked by place_ref")
                     };
                     let i = ixs.next().expect("checked by place_ref");
-                    &mut Rc::make_mut(items)[i]
+                    &mut nest::list_mut(items)[i]
                 }
             };
         }
@@ -2676,6 +2784,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             RtVal::Data(HotVal::List(items)) => {
                 let (lo, hi) =
                     bounds(items.len()).map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+                nest::count_copies(hi - lo);
                 Ok(RtVal::Data(HotVal::list(items[lo..hi].to_vec())))
             }
             RtVal::List(items) => {
@@ -3249,6 +3358,30 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         out
     }
 
+    /// Before `items` go into the list in local `at` (a push or an extend; none for a pop):
+    /// refuses an item that would make the list deeper than the limit, and returns how deep the
+    /// list will be when it is plain data, so [`Vm::remember_receiver`] can keep its depth known
+    /// after it changes (the change moves it to a new allocation when its depth was known).
+    fn nest_receiver(&mut self, at: usize, items: &[RtVal<B>], span: Span) -> EResult<Option<u32>> {
+        let mut deepest = 0;
+        for item in items {
+            deepest = deepest.max(self.nest_rt(item, 1, false, span)? + 1);
+        }
+        let list = match self.stack[at].other() {
+            Some(RtVal::Data(h @ HotVal::List(_))) => h.clone(),
+            _ => return Ok(None),
+        };
+        let now = self.nest_hot(&list, 0, false, span)?;
+        Ok(Some(now.max(deepest)))
+    }
+
+    /// Remembers the depth [`Vm::nest_receiver`] worked out for the list in local `at`.
+    fn remember_receiver(&mut self, at: usize, depth: Option<u32>) {
+        if let (Some(d), Some(RtVal::Data(h))) = (depth, self.stack[at].other()) {
+            nest::remember(h, d);
+        }
+    }
+
     fn mut_method_rt(
         &mut self,
         at: usize,
@@ -3296,14 +3429,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 grow(self, 1, added)?;
                 self.alloc(16 + added, span)?;
+                let kept = self.nest_receiver(at, std::slice::from_ref(&item), span)?;
                 let slot = self.stack[at].rt_mut();
                 let bad = match slot {
                     RtVal::Data(HotVal::List(v)) => {
                         match item.into_hot() {
-                            Ok(h) => Rc::make_mut(v).push(h),
+                            Ok(h) => nest::list_mut(v).push(h),
                             Err(r) => {
-                                let mut mixed: Vec<RtVal<B>> =
-                                    v.iter().cloned().map(RtVal::Data).collect();
+                                let mut mixed: Vec<RtVal<B>> = nest::list_items(std::mem::take(v))
+                                    .into_iter()
+                                    .map(RtVal::Data)
+                                    .collect();
                                 mixed.push(r);
                                 *slot = RtVal::List(mixed);
                             }
@@ -3331,7 +3467,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         span,
                         format!("`.push()` expects a list or string, got {kind}"),
                     ),
-                    None => Ok(unit),
+                    None => {
+                        self.remember_receiver(at, kept);
+                        Ok(unit)
+                    }
                 }
             }
             "push_str" => {
@@ -3360,15 +3499,18 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 grow(self, extra.len(), 0)?;
                 self.alloc(extra.len() * 16, span)?;
+                let kept = self.nest_receiver(at, &extra, span)?;
                 let slot = self.stack[at].rt_mut();
                 let bad = match slot {
                     RtVal::Data(HotVal::List(v)) => {
                         if extra.iter().all(RtVal::is_data) {
-                            let m = Rc::make_mut(v);
+                            let m = nest::list_mut(v);
                             m.extend(extra.into_iter().filter_map(|x| x.into_hot().ok()));
                         } else {
-                            let mut mixed: Vec<RtVal<B>> =
-                                v.iter().cloned().map(RtVal::Data).collect();
+                            let mut mixed: Vec<RtVal<B>> = nest::list_items(std::mem::take(v))
+                                .into_iter()
+                                .map(RtVal::Data)
+                                .collect();
                             mixed.extend(extra);
                             *slot = RtVal::List(mixed);
                         }
@@ -3384,12 +3526,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Some(kind) => {
                         self.fail(span, format!("`.extend()` expects a list, got {kind}"))
                     }
-                    None => Ok(unit),
+                    None => {
+                        self.remember_receiver(at, kept);
+                        Ok(unit)
+                    }
                 }
             }
             "pop" => {
+                let kept = self.nest_receiver(at, &[], span)?;
                 let res = match self.stack[at].rt_mut() {
-                    RtVal::Data(HotVal::List(v)) => Ok(Rc::make_mut(v).pop().map(RtVal::Data)),
+                    RtVal::Data(HotVal::List(v)) => Ok(nest::list_mut(v).pop().map(RtVal::Data)),
                     RtVal::List(v) => Ok(v.pop()),
                     RtVal::Data(HotVal::Str(s)) => {
                         let mut owned = s.to_string();
@@ -3400,7 +3546,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     other => Err(other.kind_name()),
                 };
                 match res {
-                    Ok(p) => Ok(rt::pack_opt(p)),
+                    Ok(p) => {
+                        self.remember_receiver(at, kept);
+                        Ok(rt::pack_opt(p))
+                    }
                     Err(kind) => self.fail(
                         span,
                         format!("`.pop()` expects a list or string, got {kind}"),
@@ -3473,7 +3622,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     })?;
                     kept = keyed.into_iter().map(|(_, it)| it).collect();
                 }
-                self.stack[at] = Slot::from_rt(rt::pack_list(kept));
+                let list = rt::pack_list(kept);
+                self.nest_rt(&list, 0, true, span)?;
+                self.stack[at] = Slot::from_rt(list);
                 Ok(unit)
             }
             _ => self.fail(span, format!("unknown method `.{method}()`")),

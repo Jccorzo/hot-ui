@@ -172,6 +172,7 @@ An interpreted run is counted and bounded, so an endless `loop`, a runaway recur
 | `max_call_depth` | 64 | nested calls of helpers, views and closures |
 | `max_collection_len` | 16,384 | items in one list (`(a..b).collect()`, `vec![x; n]`, `push`, `extend`, `chain`, `flat_map`) |
 | `max_string_bytes` | 262,144 | bytes in one string (`format!`, `repeat`, `push_str`, `+`, `join`) |
+| `max_value_depth` | 128 | levels of a value nested in another (`Some(Some(..))`, lists in lists, a struct holding one, closures capturing closures); lists, tuples and options of closures or elements nest at most 16 |
 | `max_heap_bytes` | 64 MiB | bytes of lists, strings, structs and closures one run allocates in all |
 | `max_live_tasks` | 1,024 | spawned tasks of one engine alive at once (made and not yet ended) |
 | `max_task_chain` | 10,000 | tasks spawned one from another without waiting for the host: a busy loop that spawns its successor stops there. A task that has suspended on a host future that was not ready (a timer, I/O) starts a new chain, so a loop paced by the host is never stopped; awaiting a ready future or an `async` block does not count as waiting |
@@ -179,6 +180,8 @@ An interpreted run is counted and bounded, so an endless `loop`, a runaway recur
 Sizes are checked before anything is allocated, so `(0..1_000_000_000).collect()` fails at once. A `for i in 0..n` loop counts without building the range. No limit reads a clock: the same code trips at the same place every time.
 
 Text made from a value (`format!` and its relatives, `dbg!`, `.to_string()`, `.join(..)`, `.collect::<String>()`, a keyed state's key) is written piece by piece and stops before it would pass `max_string_bytes`, however long the whole text would be: a list that holds 512 references to one list of 512 references to one 1 KiB string takes a few KiB of memory but would be 256 MiB of text, and is refused after at most the limit. Each value visited inside a list, tuple, struct or enum while writing it counts as one operation, and so does each part compared by `==`, `<` and the other comparisons, `.contains(..)` and `.sort_by_key(..)`. A diagnostic that shows a value (`called Result::unwrap() on Err(..)`) shows at most `max_string_bytes` of it, ending in `…` when cut.
+
+Dropping, copying and comparing a value walk it one level at a time, and the process has a fixed native stack, so a value is refused at the expression that would nest it deeper than `max_value_depth`, with the value-depth diagnostic at the guest's line: `x = Some(x)` in a loop stops after 128 iterations instead of building a chain that overflows the stack when it is dropped. Copying an option or an enum value copies what it holds, and taking items out of a list another value still holds copies them, so each part copied counts as one operation: reading a deep `Some(..)` chain or a list of closures in a loop runs out of fuel instead of copying for minutes.
 
 To change them, set them on the registry, or with the watcher configuration that forwards to it:
 

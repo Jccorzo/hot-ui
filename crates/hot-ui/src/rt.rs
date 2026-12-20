@@ -1158,7 +1158,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     }
                     RtVal::Data(HotVal::List(sub)) => {
                         rt.check_len(out.len() as u128 + sub.len() as u128, span)?;
-                        out.extend(Rc::unwrap_or_clone(sub).into_iter().map(RtVal::Data));
+                        out.extend(crate::nest::list_items(sub).into_iter().map(RtVal::Data));
                     }
                     RtVal::Opt(Some(inner)) => out.push(*inner),
                     RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)) => {}
@@ -1394,7 +1394,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 }
                 _ => {}
             }
-            let rt_items = Rc::unwrap_or_clone(items)
+            let rt_items = crate::nest::list_items(items)
                 .into_iter()
                 .map(RtVal::Data)
                 .collect();
@@ -1828,7 +1828,7 @@ pub(crate) fn into_rt_vec<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
     match v {
         RtVal::List(items) => Some(items),
         RtVal::Data(HotVal::List(items)) => Some(
-            Rc::unwrap_or_clone(items)
+            crate::nest::list_items(items)
                 .into_iter()
                 .map(RtVal::Data)
                 .collect(),
@@ -1840,7 +1840,9 @@ pub(crate) fn into_rt_vec<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
 pub(crate) fn into_rt_tuple<B: UiBackend>(v: RtVal<B>) -> Option<Vec<RtVal<B>>> {
     match v {
         RtVal::Tuple(items) => Some(items),
-        RtVal::Data(HotVal::Tuple(items)) => Some(items.iter().cloned().map(RtVal::Data).collect()),
+        RtVal::Data(HotVal::Tuple(items)) => {
+            Some(crate::nest::tuple_items(&items).map(RtVal::Data).collect())
+        }
         _ => None,
     }
 }

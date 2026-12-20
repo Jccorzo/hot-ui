@@ -158,7 +158,12 @@ fn values_nested_thousands_deep_compare_without_overflowing_the_stack() {
              pub fn le(window: &mut W, cx: &mut C) -> bool {{ nested() <= nested() }}\n\
              pub fn contains(window: &mut W, cx: &mut C) -> bool {{ vec![nested()].contains(&nested()) }}\n"
         );
-        let e = engine(EvalLimits::DEFAULT, &src);
+        // Values this deep are refused by default (`max_value_depth`): allowed here, to see
+        // the comparison walk them.
+        let e = engine(
+            EvalLimits::DEFAULT.with_max_value_depth(DEPTH as u16 + 8),
+            &src,
+        );
         ["eq", "lt", "le", "contains"].map(|f| run(&e, f).map_err(|d| d.to_string()))
     });
     assert_eq!(
