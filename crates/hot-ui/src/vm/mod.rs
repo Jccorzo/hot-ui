@@ -3538,6 +3538,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         Some(b) => self.walk_counted(span, |n| deep::eq(&cv, b, n))?,
                         None => false,
                     },
+                    // A bare `None` that no import names is `Option::None`, never a binding.
+                    None if segs.len() == 1 && segs[0] == "None" => {
+                        matches!(val, RtVal::Opt(None) | RtVal::Data(HotVal::Opt(None)))
+                    }
                     None => {
                         self.stack[base + *slot as usize] = Slot::from_rt(val);
                         true

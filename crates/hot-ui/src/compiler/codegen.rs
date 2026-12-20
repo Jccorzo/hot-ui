@@ -482,6 +482,14 @@ impl<'c, 'a> Gen<'c, 'a> {
             PatIr::Ident { name, sub: None } if self.is_scope_const(name) => {
                 Pat::Const(Rc::from(vec![name.clone()]))
             }
+            // `None` is `Option::None` unless the file names something else `None`: with no
+            // import that could, a path pattern; with one, resolved when it runs, `Option::None`
+            // when the import does not name it.
+            PatIr::Ident { name, sub: None }
+                if name == "None" && !self.may_be_imported_path(name) =>
+            {
+                Pat::Path(Rc::from(vec![name.clone()]))
+            }
             PatIr::Ident { name, sub: None } if self.may_be_imported_path(name) => {
                 let slot = self.bind(name, None)?;
                 Pat::BindOrPath(slot, Rc::from(vec![name.clone()]))
