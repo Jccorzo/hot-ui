@@ -35,6 +35,7 @@ use crate::args::{Args, NodeCall};
 use crate::backend::{Ctx, HostLookup, HotClosure, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
 use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
+use crate::deep;
 use crate::diag::{HotDiagnostic, Span};
 use crate::engine::{ContextKind, OutputStream, OutsideItem};
 use crate::fmtspec::{FmtPiece, FmtRef};
@@ -659,6 +660,79 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
+    /// Runs a walk of `deep` with the operations the run has left, and charges what it visited
+    /// (each value inside a list, tuple, option, struct or enum is one); a walk that runs out
+    /// is the run's fuel diagnostic at `span`.
+    fn walk_counted<T>(
+        &mut self,
+        span: Span,
+        walk: impl FnOnce(&mut u64) -> Result<T, deep::OutOfOps>,
+    ) -> EResult<T> {
+        let mut budget = u64::from(self.fuel);
+        let res = walk(&mut budget);
+        self.fuel = u32::try_from(budget).unwrap_or(u32::MAX).min(self.fuel);
+        match res {
+            Ok(v) => Ok(v),
+            Err(deep::OutOfOps) => {
+                self.fuel = 0;
+                self.tick(span)?;
+                unreachable!("a run with no fuel left fails its next operation")
+            }
+        }
+    }
+
+    /// `x op y` for a comparison of which one side has parts (a list, tuple, option, struct or
+    /// enum), compared part by part and counted; `None` for anything else, which the plain
+    /// path decides (an opaque side may be the backend's to compare).
+    fn compare_parts(
+        &mut self,
+        op: crate::diag::BinOp,
+        x: &HotVal,
+        y: &HotVal,
+        span: Span,
+    ) -> EResult<Option<bool>> {
+        use crate::diag::BinOp;
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let has_parts = |v: &HotVal| {
+            matches!(
+                v,
+                HotVal::List(_)
+                    | HotVal::Tuple(_)
+                    | HotVal::Opt(Some(_))
+                    | HotVal::Struct(_)
+                    | HotVal::Enum { .. }
+            )
+        };
+        let opaque = |v: &HotVal| matches!(v, HotVal::Opaque(_));
+        if !(has_parts(x) || has_parts(y)) || opaque(x) || opaque(y) {
+            return Ok(None);
+        }
+        let ord = |o: Option<std::cmp::Ordering>, want: &[std::cmp::Ordering]| {
+            o.is_some_and(|o| want.contains(&o))
+        };
+        Ok(Some(match op {
+            BinOp::Eq => self.walk_counted(span, |b| deep::eq(x, y, b))?,
+            BinOp::Ne => !self.walk_counted(span, |b| deep::eq(x, y, b))?,
+            BinOp::Lt => ord(
+                self.walk_counted(span, |b| deep::partial_cmp(x, y, b))?,
+                &[Less],
+            ),
+            BinOp::Le => ord(
+                self.walk_counted(span, |b| deep::partial_cmp(x, y, b))?,
+                &[Less, Equal],
+            ),
+            BinOp::Gt => ord(
+                self.walk_counted(span, |b| deep::partial_cmp(x, y, b))?,
+                &[Greater],
+            ),
+            BinOp::Ge => ord(
+                self.walk_counted(span, |b| deep::partial_cmp(x, y, b))?,
+                &[Greater, Equal],
+            ),
+            _ => return Ok(None),
+        }))
+    }
+
     // ---- frames ----
 
     /// Pushes a frame for an interpreted function whose arguments are on top of the stack.
@@ -1006,6 +1080,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             }
                         }
                         let span = proto.span_at(pc - 1);
+                        if let (Some(x), Some(y)) = (l.as_hot(), r.as_hot()) {
+                            if let Some(v) = self.compare_parts(bop, x, y, span)? {
+                                self.push(RtVal::Data(HotVal::Bool(v)));
+                                continue;
+                            }
+                        }
                         if let (
                             crate::diag::BinOp::Add,
                             Some(HotVal::Str(x)),
@@ -1492,18 +1572,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         })));
                     }
                     Op::Match => {
+                        let span = proto.span_at(pc - 1);
                         let v = self.pop();
-                        let ok = self.bind_pat(&module, base, &proto.pats[bx], v)?;
+                        let ok = self.bind_pat(span, &module, base, &proto.pats[bx], v)?;
                         self.push(RtVal::Data(HotVal::Bool(ok)));
                     }
                     Op::MatchProbe => {
+                        let span = proto.span_at(pc - 1);
                         let pat = &proto.pats[bx];
                         let top = self.stack.last_mut().expect("scrutinee");
                         let ok = match top.try_clone() {
-                            Some(probe) => self.bind_pat(&module, base, pat, probe.into_rt())?,
+                            Some(probe) => {
+                                self.bind_pat(span, &module, base, pat, probe.into_rt())?
+                            }
                             None if pat_matches_ref(pat, top.rt_mut()) => {
                                 let v = std::mem::replace(top, Slot::Moved).into_rt();
-                                self.bind_pat(&module, base, pat, v)?
+                                self.bind_pat(span, &module, base, pat, v)?
                             }
                             None => false,
                         };
@@ -3363,9 +3447,30 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                 }
                 if method == "sort_by_key" {
+                    // Each comparison of keys is counted; once the run's operations are spent
+                    // the remaining comparisons answer at once and the run fails after the sort.
+                    let mut budget = u64::from(self.fuel);
+                    let mut out_of_ops = false;
                     keyed.sort_by(|(a, _), (b, _)| {
-                        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        if out_of_ops {
+                            return std::cmp::Ordering::Equal;
+                        }
+                        match deep::partial_cmp(a, b, &mut budget) {
+                            Ok(o) => o.unwrap_or(std::cmp::Ordering::Equal),
+                            Err(deep::OutOfOps) => {
+                                out_of_ops = true;
+                                std::cmp::Ordering::Equal
+                            }
+                        }
                     });
+                    self.walk_counted(span, |b| {
+                        *b = budget;
+                        if out_of_ops {
+                            Err(deep::OutOfOps)
+                        } else {
+                            Ok(())
+                        }
+                    })?;
                     kept = keyed.into_iter().map(|(_, it)| it).collect();
                 }
                 self.stack[at] = Slot::from_rt(rt::pack_list(kept));
@@ -3395,8 +3500,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(v.and_then(|v| v.into_hot().ok()))
     }
 
+    /// Whether `val` matches `pat`, binding what it names; `span` is the `match`'s, for a limit
+    /// a comparison with a constant trips.
     fn bind_pat(
         &mut self,
+        span: Span,
         module: &Rc<VmModule>,
         base: usize,
         pat: &Pat,
@@ -3426,7 +3534,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         Some(HotVal::Enum { ty: t, variant: v, fields: EnumFields::Unit })
                             if **v == *variant && (t.is_empty() || ty.is_empty() || **t == *ty)
                     ),
-                    Some(cv) => val.as_hot().is_some_and(|b| &cv == b),
+                    Some(cv) => match val.as_hot() {
+                        Some(b) => self.walk_counted(span, |n| deep::eq(&cv, b, n))?,
+                        None => false,
+                    },
                     None => {
                         self.stack[base + *slot as usize] = Slot::from_rt(val);
                         true
@@ -3438,7 +3549,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     let Some(probe) = val.try_clone() else {
                         return Ok(false);
                     };
-                    if !self.bind_pat(module, base, sub, probe)? {
+                    if !self.bind_pat(span, module, base, sub, probe)? {
                         return Ok(false);
                     }
                 }
@@ -3451,7 +3562,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     let Some(probe) = val.try_clone() else {
                         return Ok(false);
                     };
-                    if self.bind_pat(module, base, c, probe)? {
+                    if self.bind_pat(span, module, base, c, probe)? {
                         return Ok(true);
                     }
                 }
@@ -3468,11 +3579,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 lo_ok && hi_ok
             }
             Pat::Tuple(ps) => match rt::into_rt_tuple(val) {
-                Some(items) => self.bind_seq(module, base, ps, items)?,
+                Some(items) => self.bind_seq(span, module, base, ps, items)?,
                 None => false,
             },
             Pat::Slice(ps) => match rt::into_rt_vec(val) {
-                Some(items) => self.bind_seq(module, base, ps, items)?,
+                Some(items) => self.bind_seq(span, module, base, ps, items)?,
                 None => false,
             },
             Pat::Path(segs) => {
@@ -3492,17 +3603,26 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     return Ok(self.variant_pat_matches(module, segs, ty, variant));
                 }
                 if let Some(cv) = self.const_pattern_value(module, segs)? {
-                    return Ok(val.as_hot().is_some_and(|b| &cv == b));
+                    return match val.as_hot() {
+                        Some(b) => self.walk_counted(span, |n| deep::eq(&cv, b, n)),
+                        None => Ok(false),
+                    };
                 }
                 let allow = module.outside.host_consts();
                 if let Some(cv) = self.backend.host().const_value_in(segs, visible(&allow)) {
-                    return Ok(val.as_hot().is_some_and(|b| &cv == b));
+                    return match val.as_hot() {
+                        Some(b) => self.walk_counted(span, |n| deep::eq(&cv, b, n)),
+                        None => Ok(false),
+                    };
                 }
                 if !Self::backend_value_allowed(&module.outside, segs) {
                     return Ok(false);
                 }
                 if let Some(pv) = self.backend.path_value(segs) {
-                    return Ok(matches!((pv.as_hot(), val.as_hot()), (Some(a), Some(b)) if a == b));
+                    return match (pv.as_hot(), val.as_hot()) {
+                        (Some(a), Some(b)) => self.walk_counted(span, |n| deep::eq(a, b, n)),
+                        _ => Ok(false),
+                    };
                 }
                 false
             }
@@ -3511,7 +3631,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 if last == "Some" {
                     return Ok(match rt::into_rt_opt(val) {
                         Some(Some(inner)) if elems.len() == 1 => {
-                            self.bind_pat(module, base, &elems[0], inner)?
+                            self.bind_pat(span, module, base, &elems[0], inner)?
                         }
                         _ => false,
                     });
@@ -3524,7 +3644,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 {
                     if self.variant_pat_matches(module, path, &ty, &variant) {
                         let items = items.into_iter().map(RtVal::Data).collect();
-                        return self.bind_seq(module, base, elems, items);
+                        return self.bind_seq(span, module, base, elems, items);
                     }
                 }
                 false
@@ -3564,7 +3684,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     let Some((_, fv)) = sf.iter().find(|(k, _)| k == fname) else {
                         return Ok(false);
                     };
-                    if !self.bind_pat(module, base, fpat, RtVal::Data(fv.clone()))? {
+                    if !self.bind_pat(span, module, base, fpat, RtVal::Data(fv.clone()))? {
                         return Ok(false);
                     }
                 }
@@ -3608,6 +3728,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     fn bind_seq(
         &mut self,
+        span: Span,
         module: &Rc<VmModule>,
         base: usize,
         pats: &[Pat],
@@ -3620,7 +3741,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     return Ok(false);
                 }
                 for (p, it) in pats.iter().zip(items) {
-                    if !self.bind_pat(module, base, p, it)? {
+                    if !self.bind_pat(span, module, base, p, it)? {
                         return Ok(false);
                     }
                 }
@@ -3634,7 +3755,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let mut it = items.into_iter();
                 for p in prefix {
                     let v = it.next().expect("length checked");
-                    if !self.bind_pat(module, base, p, v)? {
+                    if !self.bind_pat(span, module, base, p, v)? {
                         return Ok(false);
                     }
                 }
@@ -3644,7 +3765,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
                 for p in suffix {
                     let v = it.next().expect("length checked");
-                    if !self.bind_pat(module, base, p, v)? {
+                    if !self.bind_pat(span, module, base, p, v)? {
                         return Ok(false);
                     }
                 }
@@ -3780,6 +3901,10 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
 
     fn alloc_bytes(&mut self, bytes: usize, span: Span) -> EResult<()> {
         self.alloc(bytes, span)
+    }
+
+    fn eq_counted(&mut self, a: &HotVal, b: &HotVal, span: Span) -> EResult<bool> {
+        self.walk_counted(span, |n| deep::eq(a, b, n))
     }
 
     fn invoke_closure_tracking_first(

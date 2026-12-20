@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+/// How many options or enum payloads deep [`HotVal::same_as`] looks.
+#[cfg(feature = "vm")]
+const SAME_AS_DEPTH: u32 = 64;
+
 /// Backing payload of [`HotVal::Struct`], shared behind an [`Rc`] so reading a struct or its
 /// fields avoids deep-cloning nested lists and sub-structs.
 ///
@@ -280,6 +284,16 @@ impl HotVal {
     /// equal plain value: cheap, and `false` only means "may differ".
     #[cfg(feature = "vm")]
     pub(crate) fn same_as(&self, other: &HotVal) -> bool {
+        self.same_within(other, SAME_AS_DEPTH)
+    }
+
+    /// [`HotVal::same_as`], looking at most `depth` options or enum payloads deep (past it the
+    /// answer is "may differ"), so it neither recurses deep on the native stack nor walks far.
+    #[cfg(feature = "vm")]
+    fn same_within(&self, other: &HotVal, depth: u32) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
         match (self, other) {
             (HotVal::List(a), HotVal::List(b)) => Rc::ptr_eq(a, b),
             (HotVal::Struct(a), HotVal::Struct(b)) => Rc::ptr_eq(a, b),
@@ -292,7 +306,7 @@ impl HotVal {
             (HotVal::Float(a), HotVal::Float(b)) => a.to_bits() == b.to_bits(),
             (HotVal::Opt(a), HotVal::Opt(b)) => match (a, b) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.same_as(b),
+                (Some(a), Some(b)) => a.same_within(b, depth),
                 _ => false,
             },
             (
@@ -312,13 +326,14 @@ impl HotVal {
                     && match (fa, fb) {
                         (EnumFields::Unit, EnumFields::Unit) => true,
                         (EnumFields::Tuple(a), EnumFields::Tuple(b)) => {
-                            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_as(y))
+                            a.len() == b.len()
+                                && a.iter().zip(b).all(|(x, y)| x.same_within(y, depth))
                         }
                         (EnumFields::Named(a), EnumFields::Named(b)) => {
                             a.len() == b.len()
                                 && a.iter()
                                     .zip(b)
-                                    .all(|((n, x), (m, y))| n == m && x.same_as(y))
+                                    .all(|((n, x), (m, y))| n == m && x.same_within(y, depth))
                         }
                         _ => false,
                     }
@@ -541,70 +556,23 @@ impl fmt::Debug for HotVal {
     }
 }
 
+/// Compares lists, tuples, options, structs and enums part by part without recursing on the
+/// native stack, so values nested thousands deep compare without overflowing it. Two references
+/// to one list, tuple or struct are equal without comparing their parts.
 impl PartialEq for HotVal {
     fn eq(&self, other: &Self) -> bool {
-        use HotVal::*;
-        match (self, other) {
-            (Unit, Unit) => true,
-            (Bool(a), Bool(b)) => a == b,
-            (Int(a), Int(b)) => a == b,
-            (Float(a), Float(b)) => a == b,
-            (Int(a), Float(b)) | (Float(b), Int(a)) => (*a as f64) == *b,
-            (Char(a), Char(b)) => a == b,
-            (Str(a), Str(b)) => a == b,
-            (List(a), List(b)) => Rc::ptr_eq(a, b) || a == b,
-            (Tuple(a), Tuple(b)) => Rc::ptr_eq(a, b) || a == b,
-            (Opt(a), Opt(b)) => a == b,
-            (Struct(s1), Struct(s2)) => Rc::ptr_eq(s1, s2) || s1 == s2,
-            (
-                Enum {
-                    ty: t1,
-                    variant: v1,
-                    fields: f1,
-                },
-                Enum {
-                    ty: t2,
-                    variant: v2,
-                    fields: f2,
-                },
-            ) => (t1.is_empty() || t2.is_empty() || t1 == t2) && v1 == v2 && f1 == f2,
-            (Opaque(a), Opaque(b)) => match (self.wide_uint(), other.wide_uint()) {
-                (Some(x), Some(y)) => x == y,
-                _ => a.same(b),
-            },
-            // An integer above `i64::MAX` against a float, as `Int` against a float.
-            (Opaque(_), Float(_)) | (Float(_), Opaque(_)) => {
-                matches!((self.as_float(), other.as_float()), (Some(a), Some(b)) if a == b)
-            }
-            _ => false,
-        }
+        let mut budget = crate::deep::UNLIMITED;
+        crate::deep::eq(self, other, &mut budget).unwrap_or(false)
     }
 }
 
+/// Numbers compare by value, strings, chars and bools as Rust's do, lists and tuples
+/// lexicographically and `None` before `Some`; anything else is unordered. Walked without
+/// recursing on the native stack.
 impl PartialOrd for HotVal {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        use HotVal::*;
-        match (self, other) {
-            (Int(a), Int(b)) => a.partial_cmp(b),
-            (Float(_) | Int(_), Float(_) | Int(_)) => {
-                self.as_float()?.partial_cmp(&other.as_float()?)
-            }
-            _ if self.is_int() && other.is_int() => {
-                self.int_value()?.partial_cmp(&other.int_value()?)
-            }
-            (Float(_) | Int(_) | Opaque(_), Float(_) | Int(_) | Opaque(_))
-                if self.as_float().is_some() && other.as_float().is_some() =>
-            {
-                self.as_float()?.partial_cmp(&other.as_float()?)
-            }
-            (Str(a), Str(b)) => a.partial_cmp(b),
-            (Char(a), Char(b)) => a.partial_cmp(b),
-            (Bool(a), Bool(b)) => a.partial_cmp(b),
-            (List(a), List(b)) => a.partial_cmp(b),
-            (Tuple(a), Tuple(b)) => a.partial_cmp(b),
-            (Opt(a), Opt(b)) => a.partial_cmp(b),
-            _ => None,
-        }
+        let mut budget = crate::deep::UNLIMITED;
+        crate::deep::partial_cmp(self, other, &mut budget).unwrap_or(None)
     }
 }
 

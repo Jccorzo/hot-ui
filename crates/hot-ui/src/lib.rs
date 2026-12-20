@@ -15,6 +15,7 @@
 #![deny(missing_docs)]
 
 pub mod callback;
+mod deep;
 pub mod slots;
 mod text;
 pub mod value;

@@ -615,23 +615,27 @@ impl TypeRegistry {
         if !self.changed {
             return false;
         }
-        self.stale_in(value)
+        self.stale_in(value, &mut Walked::default())
     }
 
-    fn stale_in(&self, value: &HotVal) -> bool {
+    fn stale_in(&self, value: &HotVal, seen: &mut Walked<bool>) -> bool {
+        walk_once(value, seen, |seen| self.stale_parts(value, seen))
+    }
+
+    fn stale_parts(&self, value: &HotVal, seen: &mut Walked<bool>) -> bool {
         match value {
             HotVal::Struct(s) => {
                 s.shape()
                     .is_some_and(|shape| !self.is_current(TypeId(shape.type_id)))
-                    || s.fields.iter().any(|(_, v)| self.stale_in(v))
+                    || s.fields.iter().any(|(_, v)| self.stale_in(v, seen))
             }
-            HotVal::List(items) => items.iter().any(|v| self.stale_in(v)),
-            HotVal::Tuple(items) => items.iter().any(|v| self.stale_in(v)),
-            HotVal::Opt(Some(v)) => self.stale_in(v),
+            HotVal::List(items) => items.iter().any(|v| self.stale_in(v, seen)),
+            HotVal::Tuple(items) => items.iter().any(|v| self.stale_in(v, seen)),
+            HotVal::Opt(Some(v)) => self.stale_in(v, seen),
             HotVal::Enum { fields, .. } => match fields {
                 EnumFields::Unit => false,
-                EnumFields::Tuple(v) => v.iter().any(|x| self.stale_in(x)),
-                EnumFields::Named(v) => v.iter().any(|(_, x)| self.stale_in(x)),
+                EnumFields::Tuple(v) => v.iter().any(|x| self.stale_in(x, seen)),
+                EnumFields::Named(v) => v.iter().any(|(_, x)| self.stale_in(x, seen)),
             },
             _ => false,
         }
@@ -646,16 +650,33 @@ impl TypeRegistry {
         if !self.is_stale(value) {
             return Ok(None);
         }
-        self.migrate_strict(value).map(Some)
+        self.migrate_strict(value, &mut Walked::default(), &mut Fits::default())
+            .map(Some)
     }
 
-    fn migrate_strict(&self, value: &HotVal) -> Result<HotVal, String> {
+    fn migrate_strict(
+        &self,
+        value: &HotVal,
+        seen: &mut Walked<HotVal>,
+        fits: &mut Fits,
+    ) -> Result<HotVal, String> {
+        try_walk_once(value, seen, |seen| {
+            self.migrate_strict_parts(value, seen, fits)
+        })
+    }
+
+    fn migrate_strict_parts(
+        &self,
+        value: &HotVal,
+        seen: &mut Walked<HotVal>,
+        fits: &mut Fits,
+    ) -> Result<HotVal, String> {
         match value {
             HotVal::Struct(s) => {
                 let fields = s
                     .fields
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), self.migrate_strict(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), self.migrate_strict(v, seen, fits)?)))
                     .collect::<Result<Vec<(Rc<str>, HotVal)>, String>>()?;
                 let Some(shape) = s.shape() else {
                     return Ok(HotVal::Struct(Rc::new(StructVal::new(
@@ -679,7 +700,9 @@ impl TypeRegistry {
                     .kind_fields()
                     .iter()
                     .map(|f| match fields.iter().find(|(k, _)| **k == *f.name) {
-                        Some((_, v)) if hint_fits(self, &def.module, &f.hint, v) => Ok(v.clone()),
+                        Some((_, v)) if hint_fits(self, &def.module, &f.hint, v, fits) => {
+                            Ok(v.clone())
+                        }
                         Some((_, v)) => Err(format!(
                             "field `{}` of `{}` is now `{}`, and the kept value {} does not fit",
                             f.name,
@@ -708,14 +731,14 @@ impl TypeRegistry {
             HotVal::List(items) => Ok(HotVal::list(
                 items
                     .iter()
-                    .map(|v| self.migrate_strict(v))
+                    .map(|v| self.migrate_strict(v, seen, fits))
                     .collect::<Result<_, _>>()?,
             )),
-            HotVal::Opt(Some(v)) => Ok(HotVal::some(self.migrate_strict(v)?)),
+            HotVal::Opt(Some(v)) => Ok(HotVal::some(self.migrate_strict(v, seen, fits)?)),
             HotVal::Tuple(items) => Ok(HotVal::tuple(
                 items
                     .iter()
-                    .map(|v| self.migrate_strict(v))
+                    .map(|v| self.migrate_strict(v, seen, fits))
                     .collect::<Result<_, _>>()?,
             )),
             HotVal::Enum {
@@ -729,12 +752,12 @@ impl TypeRegistry {
                     EnumFields::Unit => EnumFields::Unit,
                     EnumFields::Tuple(v) => EnumFields::Tuple(
                         v.iter()
-                            .map(|x| self.migrate_strict(x))
+                            .map(|x| self.migrate_strict(x, seen, fits))
                             .collect::<Result<_, _>>()?,
                     ),
                     EnumFields::Named(v) => EnumFields::Named(
                         v.iter()
-                            .map(|(k, x)| Ok((k.clone(), self.migrate_strict(x)?)))
+                            .map(|(k, x)| Ok((k.clone(), self.migrate_strict(x, seen, fits)?)))
                             .collect::<Result<_, String>>()?,
                     ),
                 },
@@ -819,13 +842,24 @@ impl TypeRegistry {
     /// are matched by name, a new field takes its default, a removed field is dropped. Values of
     /// current types, and values the registry cannot place, are returned unchanged. Nested
     /// structs, lists, options and tuples are migrated too.
+    ///
+    /// A list, tuple or struct the value holds more than one reference to is migrated once,
+    /// and the result holds as many references to the one migrated copy.
     pub fn migrate_value(&self, value: &HotVal) -> HotVal {
+        self.migrate_shared(value, &mut Walked::default())
+    }
+
+    fn migrate_shared(&self, value: &HotVal, seen: &mut Walked<HotVal>) -> HotVal {
+        walk_once(value, seen, |seen| self.migrate_parts(value, seen))
+    }
+
+    fn migrate_parts(&self, value: &HotVal, seen: &mut Walked<HotVal>) -> HotVal {
         match value {
             HotVal::Struct(s) => {
                 let migrated_fields: Vec<(Rc<str>, HotVal)> = s
                     .fields
                     .iter()
-                    .map(|(k, v)| (k.clone(), self.migrate_value(v)))
+                    .map(|(k, v)| (k.clone(), self.migrate_shared(v, seen)))
                     .collect();
                 let Some(shape) = s.shape() else {
                     return HotVal::Struct(Rc::new(StructVal::new(
@@ -862,11 +896,11 @@ impl TypeRegistry {
                 HotVal::Struct(Rc::new(StructVal::with_shape(new_shape.clone(), vals)))
             }
             HotVal::List(items) => {
-                HotVal::list(items.iter().map(|v| self.migrate_value(v)).collect())
+                HotVal::list(items.iter().map(|v| self.migrate_shared(v, seen)).collect())
             }
-            HotVal::Opt(Some(v)) => HotVal::some(self.migrate_value(v)),
+            HotVal::Opt(Some(v)) => HotVal::some(self.migrate_shared(v, seen)),
             HotVal::Tuple(items) => {
-                HotVal::tuple(items.iter().map(|v| self.migrate_value(v)).collect())
+                HotVal::tuple(items.iter().map(|v| self.migrate_shared(v, seen)).collect())
             }
             HotVal::Enum {
                 ty,
@@ -878,11 +912,11 @@ impl TypeRegistry {
                 fields: match fields {
                     EnumFields::Unit => EnumFields::Unit,
                     EnumFields::Tuple(v) => {
-                        EnumFields::Tuple(v.iter().map(|x| self.migrate_value(x)).collect())
+                        EnumFields::Tuple(v.iter().map(|x| self.migrate_shared(x, seen)).collect())
                     }
                     EnumFields::Named(v) => EnumFields::Named(
                         v.iter()
-                            .map(|(k, x)| (k.clone(), self.migrate_value(x)))
+                            .map(|(k, x)| (k.clone(), self.migrate_shared(x, seen)))
                             .collect(),
                     ),
                 },
@@ -903,7 +937,37 @@ impl TypeDef {
 
 /// Whether `value` can stand for a value of type `hint` (declared in `module`). Types the
 /// registry cannot check (named host types, generic parameters) accept anything.
-fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) -> bool {
+fn hint_fits(
+    reg: &TypeRegistry,
+    module: &str,
+    hint: &TypeHint,
+    value: &HotVal,
+    fits: &mut Fits,
+) -> bool {
+    // A shared list, tuple or struct is checked once against the same type.
+    let Some(at) = shared_at(value) else {
+        return hint_fits_parts(reg, module, hint, value, fits);
+    };
+    let key = (
+        at,
+        hint as *const TypeHint as usize,
+        module.as_ptr() as usize,
+    );
+    if let Some(&known) = fits.get(&key) {
+        return known;
+    }
+    let answer = hint_fits_parts(reg, module, hint, value, fits);
+    fits.insert(key, answer);
+    answer
+}
+
+fn hint_fits_parts(
+    reg: &TypeRegistry,
+    module: &str,
+    hint: &TypeHint,
+    value: &HotVal,
+    fits: &mut Fits,
+) -> bool {
     match (hint, value) {
         (TypeHint::Unit, HotVal::Unit) => true,
         (TypeHint::Bool, HotVal::Bool(_)) => true,
@@ -911,12 +975,12 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
         (TypeHint::Int { .. } | TypeHint::UInt { .. }, v) if v.is_int() => true,
         (TypeHint::Float { .. }, HotVal::Float(_)) => true,
         (TypeHint::Str, HotVal::Str(_)) => true,
-        (TypeHint::Box(h), v) => hint_fits(reg, module, h, v),
+        (TypeHint::Box(h), v) => hint_fits(reg, module, h, v, fits),
         (TypeHint::Vec(h) | TypeHint::Array(h, _), HotVal::List(items)) => {
-            items.iter().all(|v| hint_fits(reg, module, h, v))
+            items.iter().all(|v| hint_fits(reg, module, h, v, fits))
         }
         (TypeHint::Option(_), HotVal::Opt(None)) => true,
-        (TypeHint::Option(h), HotVal::Opt(Some(v))) => hint_fits(reg, module, h, v),
+        (TypeHint::Option(h), HotVal::Opt(Some(v))) => hint_fits(reg, module, h, v, fits),
         (
             TypeHint::Result(ok, err),
             HotVal::Enum {
@@ -925,8 +989,8 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
                 ..
             },
         ) if items.len() == 1 => match &**variant {
-            "Ok" => hint_fits(reg, module, ok, &items[0]),
-            "Err" => hint_fits(reg, module, err, &items[0]),
+            "Ok" => hint_fits(reg, module, ok, &items[0], fits),
+            "Err" => hint_fits(reg, module, err, &items[0], fits),
             _ => false,
         },
         (TypeHint::Tuple(hs), HotVal::Tuple(items)) => {
@@ -934,7 +998,7 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
                 && hs
                     .iter()
                     .zip(items.iter())
-                    .all(|(h, v)| hint_fits(reg, module, h, v))
+                    .all(|(h, v)| hint_fits(reg, module, h, v, fits))
         }
         (TypeHint::Named(path), v) => match (reg.resolve_type(module, path), v) {
             // A declared struct: the value must be that struct (any version).
@@ -946,7 +1010,7 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
                 reg.get(id).is_some_and(|d| *d.name == **ty)
             }
             (Some(TypeRef::Def(_)), _) => false,
-            (Some(TypeRef::Alias(m, target)), v) => hint_fits(reg, m, target, v),
+            (Some(TypeRef::Alias(m, target)), v) => hint_fits(reg, m, target, v, fits),
             (None, _) => true,
         },
         (
@@ -966,4 +1030,57 @@ fn hint_fits(reg: &TypeRegistry, module: &str, hint: &TypeHint, value: &HotVal) 
         ) => false,
         _ => true,
     }
+}
+
+/// What a walk found for each shared list, tuple or struct it has visited, by the address of
+/// the shared allocation (the value walked holds every one of them alive for the whole walk, so
+/// an address stands for one allocation).
+type Walked<T> = FxHashMap<usize, T>;
+
+/// Whether a shared value fits a type, by its address, the type's and its module's.
+type Fits = FxHashMap<(usize, usize, usize), bool>;
+
+/// The address of the allocation `value` shares, when it is a list, tuple or struct.
+fn shared_at(value: &HotVal) -> Option<usize> {
+    match value {
+        HotVal::List(x) => Some(Rc::as_ptr(x) as *const () as usize),
+        HotVal::Tuple(x) => Some(Rc::as_ptr(x) as *const () as usize),
+        HotVal::Struct(x) => Some(Rc::as_ptr(x) as *const () as usize),
+        _ => None,
+    }
+}
+
+/// `walk(value)`, done once per shared allocation: a list, tuple or struct seen before gives
+/// what its first walk gave.
+fn walk_once<T: Clone>(
+    value: &HotVal,
+    seen: &mut Walked<T>,
+    walk: impl FnOnce(&mut Walked<T>) -> T,
+) -> T {
+    let Some(at) = shared_at(value) else {
+        return walk(seen);
+    };
+    if let Some(known) = seen.get(&at) {
+        return known.clone();
+    }
+    let found = walk(seen);
+    seen.insert(at, found.clone());
+    found
+}
+
+/// [`walk_once`] of a walk that can fail (a failure ends the whole walk, so it is not kept).
+fn try_walk_once<T: Clone, E>(
+    value: &HotVal,
+    seen: &mut Walked<T>,
+    walk: impl FnOnce(&mut Walked<T>) -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(at) = shared_at(value) else {
+        return walk(seen);
+    };
+    if let Some(known) = seen.get(&at) {
+        return Ok(known.clone());
+    }
+    let found = walk(seen)?;
+    seen.insert(at, found.clone());
+    Ok(found)
 }

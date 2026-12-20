@@ -180,6 +180,9 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     ) -> EResult<String>;
     /// Counts `bytes` against the run's heap budget.
     fn alloc_bytes(&mut self, bytes: usize, span: Span) -> EResult<()>;
+    /// `a == b`, compared part by part, each value visited inside a compound counted as one of
+    /// the run's operations; running out is the run's fuel diagnostic at `span`.
+    fn eq_counted(&mut self, a: &HotVal, b: &HotVal, span: Span) -> EResult<bool>;
     /// Runs a closure and also returns the final value of its first parameter (so
     /// `state.update(cx, |n, cx| { *n += 1; })` sees the change to `n`).
     fn invoke_closure_tracking_first(
@@ -1037,8 +1040,10 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         }
         "contains" => {
             let needle = args.first().and_then(RtVal::as_hot);
-            let found =
-                needle.is_some_and(|n| items.iter().any(|it| it.as_hot().is_some_and(|h| h == n)));
+            let found = match needle {
+                Some(n) => contains_counted(rt, items.iter().filter_map(RtVal::as_hot), n, span)?,
+                None => false,
+            };
             Ok(RtVal::Data(HotVal::Bool(found)))
         }
         "join" => {
@@ -1370,10 +1375,10 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     }));
                 }
                 "contains" => {
-                    let found = args
-                        .first()
-                        .and_then(RtVal::as_hot)
-                        .is_some_and(|n| items.iter().any(|it| it == n));
+                    let found = match args.first().and_then(RtVal::as_hot) {
+                        Some(n) => contains_counted(rt, items.iter(), n, span)?,
+                        None => false,
+                    };
                     return Ok(RtVal::Data(HotVal::Bool(found)));
                 }
                 "iter" | "into_iter" | "cloned" | "copied" | "clone" | "as_slice" => {
@@ -2359,6 +2364,22 @@ pub(crate) fn cast_val<B: UiBackend>(v: RtVal<B>, ty: &str) -> Result<RtVal<B>, 
         Some(out) => Ok(RtVal::Data(out)),
         None => Ok(v),
     }
+}
+
+/// Whether one of `values` equals `needle`, each comparison counted (see
+/// [`Runtime::eq_counted`]).
+fn contains_counted<'a, 'h, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    values: impl Iterator<Item = &'h HotVal>,
+    needle: &HotVal,
+    span: Span,
+) -> EResult<bool> {
+    for v in values {
+        if rt.eq_counted(v, needle, span)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `.join(sep)` of `values` (and `.collect::<String>()`, with no separator): the `{}` text of
