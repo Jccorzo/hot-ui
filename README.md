@@ -181,7 +181,7 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 - `let` / `let mut`, tuple & struct destructuring, `*n += 1`, `*open = !*open`
 - `if` / `else if` / `else`, `if let`, `match` (guards, OR-patterns `A | B`, struct/tuple/unit variants, `Some`/`None`, ranges, `_`)
 - `for`, `while`, `loop`, `break`, `continue`, `return`, `?` on `Option`
-- Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.collect::<Vec<_>>()`)
+- Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.collect()` into a `Vec<..>` or a `String`, named by a turbofish, the `let`'s type or the function's return type, through type aliases; another target, such as `Option<Vec<_>>` or a set, is a compile error)
 - Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`

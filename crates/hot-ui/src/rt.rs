@@ -987,7 +987,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         "is_empty" => Ok(RtVal::Data(HotVal::Bool(items.is_empty()))),
         "iter" | "into_iter" | "cloned" | "copied" | "clone" | "as_slice" => Ok(pack_list(items)),
         "collect" => {
-            if turbofish.is_some_and(|t| t.contains("String")) {
+            if turbofish == Some("String") {
                 join_text(rt, items.iter().filter_map(RtVal::as_hot), "", span)
             } else {
                 Ok(pack_list(items))
@@ -1389,7 +1389,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     let sep = args.first().and_then(RtVal::as_str).unwrap_or("");
                     return join_text(rt, items.iter(), sep, span);
                 }
-                "collect" if turbofish.is_some_and(|t| t.contains("String")) => {
+                "collect" if turbofish == Some("String") => {
                     return join_text(rt, items.iter(), "", span);
                 }
                 _ => {}

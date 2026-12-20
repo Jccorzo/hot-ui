@@ -111,6 +111,14 @@ struct Gen<'c, 'a> {
     label: usize,
 }
 
+/// What a `.collect()` builds.
+enum Collect {
+    /// A list.
+    List,
+    /// One string, the items' text joined.
+    Text,
+}
+
 /// Methods that work on a local variable in place: the mutating ones, plus `len` and `is_empty`
 /// (which borrow, so a list of elements stays in its variable).
 const MUT_METHODS: &[&str] = &["push", "pop", "extend", "push_str", "retain", "sort_by_key"];
@@ -1263,6 +1271,11 @@ impl<'c, 'a> Gen<'c, 'a> {
         let back = std::iter::once(mut_local.or(recv_local))
             .chain(arg_locals.iter().copied())
             .collect();
+        let turbofish = if method == "collect" {
+            self.collect_target(turbofish, span)?
+        } else {
+            turbofish
+        };
         self.methods.push(MethodDesc {
             name: Rc::from(method),
             turbofish: turbofish.map(Rc::from),
@@ -1281,6 +1294,89 @@ impl<'c, 'a> Gen<'c, 'a> {
             self.depth -= i32::from(argc);
         }
         Ok(ix)
+    }
+
+    /// What `.collect()` builds, from the type written for it (its turbofish, or the type of
+    /// the `let` or the function's return it is the value of, which the lowering writes as its
+    /// turbofish): `Some("String")` to join the items' text, `None` for a list. The outermost
+    /// constructor decides, through aliases the module's types resolve: `String` is text,
+    /// `Vec<..>` a list whatever its items, `_` (or no type) a list. Anything else (`Option<..>`,
+    /// `Result<..>`, sets, maps, tuples, a struct) is refused here rather than built as a
+    /// different type.
+    fn collect_target(&self, turbofish: Option<&str>, span: Span) -> R<Option<&'static str>> {
+        let Some(text) = turbofish else {
+            return Ok(None);
+        };
+        let refuse = |shown: &str| {
+            self.error(
+                span,
+                format!(
+                    "`.collect()` into `{shown}` is not supported in a hot view: collect into a \
+                     `Vec<..>` or a `String`"
+                ),
+            )
+        };
+        let args: syn::AngleBracketedGenericArguments =
+            syn::parse_str(text).map_err(|_| refuse(text.trim_start_matches("::")))?;
+        let ty = match args.args.iter().collect::<Vec<_>>()[..] {
+            [syn::GenericArgument::Type(ty)] => ty,
+            _ => return Err(refuse(text.trim_start_matches("::"))),
+        };
+        match self.collect_kind(ty) {
+            Some(Collect::List) => Ok(None),
+            Some(Collect::Text) => Ok(Some("String")),
+            None => Err(refuse(
+                &quote::ToTokens::to_token_stream(ty)
+                    .to_string()
+                    .replace(' ', ""),
+            )),
+        }
+    }
+
+    /// What collecting into `ty` builds, when the engine can build it.
+    fn collect_kind(&self, ty: &syn::Type) -> Option<Collect> {
+        match ty {
+            syn::Type::Infer(_) => Some(Collect::List),
+            syn::Type::Paren(p) => self.collect_kind(&p.elem),
+            syn::Type::Group(g) => self.collect_kind(&g.elem),
+            syn::Type::Path(p) if p.qself.is_none() => {
+                let last = p.path.segments.last()?;
+                match (last.ident.to_string().as_str(), &last.arguments) {
+                    ("String", syn::PathArguments::None) => Some(Collect::Text),
+                    ("Vec", syn::PathArguments::AngleBracketed(_)) => Some(Collect::List),
+                    _ => {
+                        let segs: Vec<String> = p
+                            .path
+                            .segments
+                            .iter()
+                            .map(|s| s.ident.to_string())
+                            .collect();
+                        self.alias_kind(&segs)
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What collecting into the alias `segs` names builds, following aliases of aliases (at
+    /// most 16, so a cycle of aliases is refused rather than followed for ever).
+    fn alias_kind(&self, segs: &[String]) -> Option<Collect> {
+        use crate::types::{TypeHint, TypeRef};
+        let (types, module) = self.ctx.types?;
+        let mut at = (module, segs.to_vec());
+        for _ in 0..16 {
+            let TypeRef::Alias(m, hint) = types.resolve_type(at.0, &at.1)? else {
+                return None;
+            };
+            match hint {
+                TypeHint::Str => return Some(Collect::Text),
+                TypeHint::Vec(_) => return Some(Collect::List),
+                TypeHint::Named(path) => at = (m, path.clone()),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// `base.m1(..).m2(..)..`, every call with literal arguments: the calls as usual, each but

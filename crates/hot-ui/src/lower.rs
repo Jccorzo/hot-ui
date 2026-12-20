@@ -848,7 +848,13 @@ impl Lower<'_> {
                 syn::Stmt::Local(l) => out.stmts.push(StmtIr::Let {
                     pat: self.pat(&l.pat)?,
                     init: match &l.init {
-                        Some(init) => Some(self.expr(&init.expr)?),
+                        Some(init) => {
+                            let mut e = self.expr(&init.expr)?;
+                            if let syn::Pat::Type(t) = &l.pat {
+                                collect_into(&mut e, &t.ty);
+                            }
+                            Some(e)
+                        }
                         None => None,
                     },
                     diverge: match l.init.as_ref().and_then(|i| i.diverge.as_ref()) {
@@ -1330,6 +1336,9 @@ fn lower_fn_mode(
         }
     }
     let mut body = l.block(block)?;
+    if let (syn::ReturnType::Type(_, ty), Some(tail)) = (&sig.output, body.tail.as_deref_mut()) {
+        collect_into(tail, ty);
+    }
     if !destructure.is_empty() {
         destructure.append(&mut body.stmts);
         body.stmts = destructure;
@@ -1385,6 +1394,21 @@ pub fn type_shape(ty: &syn::Type) -> (String, bool) {
 
 fn path_segments(p: &syn::Path) -> Vec<String> {
     p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// `e`, when it is a `.collect()` with no turbofish, collects into `ty` (the type of the `let`
+/// it initializes, or of the function it is the value of), written as its turbofish.
+fn collect_into(e: &mut ExprIr, ty: &syn::Type) {
+    if let ExprKind::MethodCall {
+        method,
+        turbofish: turbofish @ None,
+        ..
+    } = &mut e.kind
+    {
+        if method == "collect" {
+            *turbofish = Some(format!("::<{}>", tokens_text(ty)));
+        }
+    }
 }
 
 fn tokens_text(t: &impl quote::ToTokens) -> String {
