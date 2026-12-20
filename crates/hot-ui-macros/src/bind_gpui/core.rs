@@ -925,7 +925,10 @@ pub(super) fn converters(gpui: &Path) -> TokenStream2 {
                 }
                 hot_ui::RtVal::Opt(::std::option::Option::Some(inner)) => rt_to_any_element(*inner),
                 hot_ui::RtVal::Data(other) => {
-                    ::std::result::Result::Ok(#gpui::SharedString::from(other.display()).into_any_element())
+                    // The text is refused before it is built when it would pass the run's
+                    // string limit (a value with shared references can be huge as text).
+                    let text = hot_ui::value::spec::display_within_limit(&other)?;
+                    ::std::result::Result::Ok(#gpui::SharedString::from(text).into_any_element())
                 }
                 other => ::std::result::Result::Err(format!(
                     "cannot convert {} into AnyElement",

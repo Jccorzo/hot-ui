@@ -178,6 +178,8 @@ An interpreted run is counted and bounded, so an endless `loop`, a runaway recur
 
 Sizes are checked before anything is allocated, so `(0..1_000_000_000).collect()` fails at once. A `for i in 0..n` loop counts without building the range. No limit reads a clock: the same code trips at the same place every time.
 
+Text made from a value (`format!` and its relatives, `dbg!`, `.to_string()`, `.join(..)`, `.collect::<String>()`, a keyed state's key) is written piece by piece and stops before it would pass `max_string_bytes`, however long the whole text would be: a list that holds 512 references to one list of 512 references to one 1 KiB string takes a few KiB of memory but would be 256 MiB of text, and is refused after at most the limit. Each value visited inside a list, tuple, struct or enum while writing it counts as one operation. A diagnostic that shows a value (`called Result::unwrap() on Err(..)`) shows at most `max_string_bytes` of it, ending in `…` when cut.
+
 To change them, set them on the registry, or with the watcher configuration that forwards to it:
 
 ```rust

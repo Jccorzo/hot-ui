@@ -71,7 +71,8 @@ impl<A: HotAction + 'static, W: ?Sized + 'static, C: ?Sized + 'static> HotCallba
                         Ok(())
                     }
                     None => Err(format!(
-                        "{v:?} is not a {}",
+                        "{} is not a {}",
+                        crate::text::preview(v),
                         short_name(std::any::type_name::<A>())
                     )),
                 },

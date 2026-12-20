@@ -685,9 +685,11 @@ impl TypeRegistry {
                             f.name,
                             def.name,
                             f.hint.display(),
+                            // Shown as the engine shows values in diagnostics: cut at
+                            // the string limit, however much text the value would make.
                             match v {
-                                HotVal::Str(s) => format!("{:?}", &**s),
-                                v => v.display(),
+                                HotVal::Str(_) => crate::text::preview(v),
+                                v => crate::text::display_preview(v),
                             }
                         )),
                         None => f.hint.default_value(self, &def.module).ok_or_else(|| {

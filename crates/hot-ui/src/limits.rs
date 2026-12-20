@@ -34,7 +34,10 @@ pub struct EvalLimits {
     /// like, checked before the list is allocated. Default: 16,384.
     pub max_collection_len: usize,
     /// Bytes in one string built by `format!`, `.repeat(..)`, `.push_str(..)`, `+` and the
-    /// like, checked before the string is allocated. Default: 262,144.
+    /// like, checked before the string is allocated. Text made from a value (`format!`,
+    /// `dbg!`, `.to_string()`, `.join(..)`, ...) is written piece by piece and stops before it
+    /// passes this, however long the value's whole text would be; a diagnostic that shows a
+    /// value shows at most this much of it. Default: 262,144.
     pub max_string_bytes: usize,
     /// Approximate bytes of lists, strings, structs and closures one run may allocate in all,
     /// counted as they are built. Default: 64 MiB.

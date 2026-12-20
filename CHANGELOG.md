@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Turning a value into text can no longer allocate past `EvalLimits::max_string_bytes`. A value with shared references is small in memory and can be huge as text (a list of 512 references to one list of 512 references to one 1 KiB string is a few KiB and 256 MiB of text; one level more is 8 TiB), and `format!`, `.join(..)` and the other routes built the whole text before checking the limit, so a guest could make the process abort on the allocation. Now every route writes into one bounded text that refuses the piece that would pass the limit before copying it, and fails with the string-limit diagnostic at the guest's call: `format!`, `print!`, `println!`, `eprint!`, `eprintln!`, `panic!`, `unreachable!` and `todo!` messages, `dbg!`, `.to_string()`, `.join(..)`, `.collect::<String>()`, a keyed state's key that is not a string, and the text a bridge made by `bind_gpui!` shows for a child that is data. `.to_uppercase()` and `.to_lowercase()`, which can grow a string, are checked before they build it.
+- A diagnostic that shows a value (`.unwrap()` and `.expect(..)` of an `Err`, a `HotCallback` action that does not convert, a kept field that no longer fits its type after a reload) shows at most `max_string_bytes` of it, ending in `…` when cut; before, it built the value's whole text.
+- Writing a value as text visits its parts without recursing on the native stack: `{:?}` of a value nested thousands deep (a `Some(Some(..))` chain, lists in lists) no longer overflows the stack. `HotVal`'s `Debug` (without `#`) and `HotVal::display` write the same way.
+- A precision past 65,535 (`{:.100000}`) no longer panics inside Rust's formatter: it is written as Rust writes a precision (the exact digits, then zeros), within the string limit.
+
+### Behaviour changes
+
+- Writing a value as text counts each value visited inside a list, tuple, struct or enum as one operation of the run (`max_render_ops` or `max_callback_ops`): formatting a value with many parts can now exhaust the run's fuel, at the call that formats it. A scalar costs nothing more than before.
+- A text refused at the string limit reports how long it would have been with the piece that did not fit (at least the limit plus one byte), not its whole length, which is no longer computed.
+- The strings `.to_string()`, `.join(..)`, `.collect::<String>()`, `.to_uppercase()` and `.to_lowercase()` build count against `max_heap_bytes`, as `format!`'s did.
+
 ## 0.2.4 (2026-12-13)
 
 ### Added

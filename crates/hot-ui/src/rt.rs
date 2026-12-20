@@ -9,6 +9,7 @@ use crate::diag::{closest_match, BinOp, HotDiagnostic, Span};
 use crate::engine::OutsideItem;
 use crate::fmtspec::FmtArg;
 use crate::slots::HotSlots;
+use crate::text::{self, Bounded, Sink, Stop};
 use crate::value::{EnumFields, HotVal, LocalStateHandle};
 use std::rc::Rc;
 
@@ -162,6 +163,23 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     fn check_len(&self, len: u128, span: Span) -> EResult<()>;
     /// Refuses a string of `len` bytes when it is over the limit.
     fn check_str(&self, len: u128, span: Span) -> EResult<()>;
+    /// A text that becomes a string value: it stops before passing the string limit (or the
+    /// heap the run has left), and its walks may visit as many values as the run has
+    /// operations left.
+    fn text_value(&self) -> Bounded;
+    /// A text a diagnostic shows: cut at the string limit.
+    fn text_preview(&self) -> Bounded;
+    /// Charges the values `out`'s walks visited to the run's operations, and gives the text, or
+    /// the diagnostic at `span` of the limit that stopped it (a preview that was cut ends with
+    /// `…` instead).
+    fn text_finish(
+        &mut self,
+        out: Bounded,
+        stopped: Result<(), Stop>,
+        span: Span,
+    ) -> EResult<String>;
+    /// Counts `bytes` against the run's heap budget.
+    fn alloc_bytes(&mut self, bytes: usize, span: Span) -> EResult<()>;
     /// Runs a closure and also returns the final value of its first parameter (so
     /// `state.update(cx, |n, cx| { *n += 1; })` sees the change to `n`).
     fn invoke_closure_tracking_first(
@@ -594,7 +612,11 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         let key_arg = args.pop().unwrap();
         let key_str = match key_arg.as_hot() {
             Some(HotVal::Str(s)) => s.to_string(),
-            Some(other) => other.display(),
+            Some(other) => {
+                let mut out = rt.text_value();
+                let stopped = text::write_display(other, &mut out);
+                rt.text_finish(out, stopped, span)?
+            }
             None => return rt.err(span, "keyed state key must be a string or data"),
         };
         let handle = LocalStateHandle::new(&key_str);
@@ -963,15 +985,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         "iter" | "into_iter" | "cloned" | "copied" | "clone" | "as_slice" => Ok(pack_list(items)),
         "collect" => {
             if turbofish.is_some_and(|t| t.contains("String")) {
-                let mut s = String::new();
-                for item in items {
-                    if let Some(h) = item.as_hot() {
-                        let piece = h.display();
-                        rt.check_str(s.len() as u128 + piece.len() as u128, span)?;
-                        s.push_str(&piece);
-                    }
-                }
-                Ok(RtVal::Data(HotVal::str(s)))
+                join_text(rt, items.iter().filter_map(RtVal::as_hot), "", span)
             } else {
                 Ok(pack_list(items))
             }
@@ -1029,14 +1043,7 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
         }
         "join" => {
             let sep = args.first().and_then(RtVal::as_str).unwrap_or("");
-            let parts: Vec<String> = items
-                .into_iter()
-                .filter_map(|it| it.as_hot().map(HotVal::display))
-                .collect();
-            let total: u128 = parts.iter().map(|p| p.len() as u128).sum::<u128>()
-                + (sep.len() as u128) * (parts.len().saturating_sub(1) as u128);
-            rt.check_str(total, span)?;
-            Ok(RtVal::Data(HotVal::str(parts.join(sep))))
+            join_text(rt, items.iter().filter_map(RtVal::as_hot), sep, span)
         }
         "zip" => {
             let other = args
@@ -1372,6 +1379,14 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 "iter" | "into_iter" | "cloned" | "copied" | "clone" | "as_slice" => {
                     return Ok(RtVal::Data(HotVal::List(items)));
                 }
+                // Text from the items where they are, without a copy of the list.
+                "join" => {
+                    let sep = args.first().and_then(RtVal::as_str).unwrap_or("");
+                    return join_text(rt, items.iter(), sep, span);
+                }
+                "collect" if turbofish.is_some_and(|t| t.contains("String")) => {
+                    return join_text(rt, items.iter(), "", span);
+                }
                 _ => {}
             }
             let rt_items = Rc::unwrap_or_clone(items)
@@ -1391,7 +1406,11 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 return Ok(RtVal::Data(val));
             }
             if !matches!(val, HotVal::Opaque(_)) || val.is_int() {
-                return Ok(RtVal::Data(HotVal::str(val.display())));
+                let mut out = rt.text_value();
+                let stopped = text::write_display(&val, &mut out);
+                let s = rt.text_finish(out, stopped, span)?;
+                rt.alloc_bytes(s.len(), span)?;
+                return Ok(RtVal::Data(HotVal::str(s)));
             }
         }
         _ => {}
@@ -1406,8 +1425,29 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             "trim" => return Ok(RtVal::Data(HotVal::str(s.trim()))),
             "trim_start" => return Ok(RtVal::Data(HotVal::str(s.trim_start()))),
             "trim_end" => return Ok(RtVal::Data(HotVal::str(s.trim_end()))),
-            "to_lowercase" => return Ok(RtVal::Data(HotVal::str(s.to_lowercase()))),
-            "to_uppercase" => return Ok(RtVal::Data(HotVal::str(s.to_uppercase()))),
+            "to_lowercase" | "to_uppercase" => {
+                // Case mapping can grow a string (`ß` is `SS`): its length is known before it
+                // is built (a final `Σ` is `ς` or `σ`, two bytes either way).
+                let lower = method == "to_lowercase";
+                let len: usize = s
+                    .chars()
+                    .map(|c| {
+                        if lower {
+                            c.to_lowercase().map(char::len_utf8).sum::<usize>()
+                        } else {
+                            c.to_uppercase().map(char::len_utf8).sum::<usize>()
+                        }
+                    })
+                    .sum();
+                rt.check_str(len as u128, span)?;
+                rt.alloc_bytes(len, span)?;
+                let mapped = if lower {
+                    s.to_lowercase()
+                } else {
+                    s.to_uppercase()
+                };
+                return Ok(RtVal::Data(HotVal::str(mapped)));
+            }
             "to_ascii_lowercase" => {
                 return Ok(RtVal::Data(HotVal::str(s.to_ascii_lowercase())));
             }
@@ -1641,10 +1681,8 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     return if is_ok {
                         Ok(RtVal::Data(payload))
                     } else {
-                        rt.err(
-                            span,
-                            format!("called `Result::unwrap()` on `Err({payload:?})`"),
-                        )
+                        let shown = preview_of(rt, &payload, span)?;
+                        rt.err(span, format!("called `Result::unwrap()` on `Err({shown})`"))
                     };
                 }
                 "expect" => {
@@ -1656,7 +1694,8 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                     return if is_ok {
                         Ok(RtVal::Data(payload))
                     } else {
-                        rt.err(span, format!("{msg}: {payload:?}"))
+                        let shown = preview_of(rt, &payload, span)?;
+                        rt.err(span, format!("{msg}: {shown}"))
                     };
                 }
                 "unwrap_or" => {
@@ -2322,43 +2361,88 @@ pub(crate) fn cast_val<B: UiBackend>(v: RtVal<B>, ty: &str) -> Result<RtVal<B>, 
     }
 }
 
-pub(crate) fn format_rt_val<B: UiBackend>(val: &RtVal<B>, spec: &FmtArg) -> String {
-    let raw = match val {
+/// `.join(sep)` of `values` (and `.collect::<String>()`, with no separator): the `{}` text of
+/// each, written into one bounded text that stops before the string limit, each value counted
+/// as one operation besides what its own text visits.
+fn join_text<'a, 'h, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    values: impl Iterator<Item = &'h HotVal>,
+    sep: &str,
+    span: Span,
+) -> EResult<RtVal<B>> {
+    let mut out = rt.text_value();
+    let mut stopped = Ok(());
+    for (i, h) in values.enumerate() {
+        stopped = out
+            .visit()
+            .and_then(|()| if i > 0 { out.put(sep) } else { Ok(()) })
+            .and_then(|()| text::write_display(h, &mut out));
+        if stopped.is_err() {
+            break;
+        }
+    }
+    let s = rt.text_finish(out, stopped, span)?;
+    rt.alloc_bytes(s.len(), span)?;
+    Ok(RtVal::Data(HotVal::str(s)))
+}
+
+/// What a diagnostic shows of `v` (`{:?}`), cut at the string limit, its walk charged to the
+/// run's operations.
+pub(crate) fn preview_of<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    v: &HotVal,
+    span: Span,
+) -> EResult<String> {
+    let mut out = rt.text_preview();
+    let stopped = text::write_debug(v, &mut out);
+    rt.text_finish(out, stopped, span)
+}
+
+/// Writes `val` into `out` as the placeholder `spec` asks: `{:?}` or `{}`, a precision for a
+/// number, then padding to a width. Every piece goes through `out`, which refuses what would
+/// take the text past its limit before it is written, so no step builds more than the limit.
+pub(crate) fn write_fmt_arg<B: UiBackend>(
+    out: &mut Bounded,
+    val: &RtVal<B>,
+    spec: &FmtArg,
+) -> Result<(), Stop> {
+    let start = out.len();
+    match val {
         RtVal::Data(h) => {
             if spec.debug {
-                format!("{h:?}")
+                text::write_debug(h, out)?;
             } else if let Some(prec) = spec.precision {
                 match h.as_float() {
-                    Some(f) => format!("{f:.prec$}"),
-                    None => h.display(),
+                    Some(f) => text::write_float_precision(out, f, prec)?,
+                    None => text::write_display(h, out)?,
                 }
             } else {
-                h.display()
+                text::write_display(h, out)?;
             }
         }
-        other => format!("<{}>", other.kind_name()),
-    };
+        other => {
+            out.put("<")?;
+            out.put(other.kind_name())?;
+            out.put(">")?;
+        }
+    }
     let Some(width) = spec.width else {
-        return raw;
+        return Ok(());
     };
-    let len = raw.chars().count();
+    let len = out.as_str()[start..].chars().count();
     if len >= width {
-        return raw;
+        return Ok(());
     }
     let pad_n = width - len;
     let pad_ch = if spec.zero_pad { '0' } else { ' ' };
     match spec.align {
-        Some('<') => format!("{raw}{}", pad_ch.to_string().repeat(pad_n)),
+        Some('<') => out.pad(out.len(), pad_n, pad_ch),
         Some('^') => {
             let left = pad_n / 2;
-            let right = pad_n - left;
-            format!(
-                "{}{raw}{}",
-                pad_ch.to_string().repeat(left),
-                pad_ch.to_string().repeat(right)
-            )
+            out.pad(start, left, pad_ch)?;
+            out.pad(out.len(), pad_n - left, pad_ch)
         }
-        _ => format!("{}{raw}", pad_ch.to_string().repeat(pad_n)),
+        _ => out.pad(start, pad_n, pad_ch),
     }
 }
 

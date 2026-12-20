@@ -340,7 +340,7 @@ impl HotVal {
     }
 
     /// The value of an unsigned integer above `i64::MAX`.
-    fn wide_uint(&self) -> Option<u64> {
+    pub(crate) fn wide_uint(&self) -> Option<u64> {
         match self {
             HotVal::Opaque(o) => o.downcast_ref::<WideUint>().map(|w| w.0),
             _ => None,
@@ -472,37 +472,20 @@ impl HotVal {
     }
 
     /// The text `{}` prints.
+    ///
+    /// Written without recursing on the native stack, so a deeply nested value does not
+    /// overflow it; the text has no limit (the engine's own routes to text are bounded by
+    /// `EvalLimits::max_string_bytes` and never call this).
     pub fn display(&self) -> String {
-        match self {
-            HotVal::Unit => "()".into(),
-            HotVal::Bool(b) => b.to_string(),
-            HotVal::Int(i) => i.to_string(),
-            HotVal::Float(f) => {
-                if f.fract() == 0.0 && f.is_finite() && f.abs() < 1e16 {
-                    format!("{f:.0}")
-                } else {
-                    f.to_string()
-                }
-            }
-            HotVal::Char(c) => c.to_string(),
-            HotVal::Str(s) => s.to_string(),
-            other => match other.wide_uint() {
-                Some(u) => u.to_string(),
-                None => format!("{other:?}"),
-            },
-        }
+        let mut out = String::new();
+        // Writing into a `String` cannot fail.
+        let _ = crate::text::write_display(self, &mut crate::text::Unbounded(&mut out));
+        out
     }
-}
 
-impl fmt::Debug for HotVal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    /// The `{:#?}` text, with the standard library's builders (which indent nested values).
+    fn fmt_pretty(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HotVal::Unit => write!(f, "()"),
-            HotVal::Bool(b) => write!(f, "{b}"),
-            HotVal::Int(i) => write!(f, "{i}"),
-            HotVal::Float(x) => write!(f, "{x:?}"),
-            HotVal::Char(c) => write!(f, "{c:?}"),
-            HotVal::Str(s) => write!(f, "{:?}", &**s),
             HotVal::List(items) => f.debug_list().entries(items.iter()).finish(),
             HotVal::Tuple(items) => {
                 let mut t = f.debug_tuple("");
@@ -511,7 +494,6 @@ impl fmt::Debug for HotVal {
                 }
                 t.finish()
             }
-            HotVal::Opt(None) => write!(f, "None"),
             HotVal::Opt(Some(v)) => f.debug_tuple("Some").field(v).finish(),
             HotVal::Struct(st) => {
                 let mut s = f.debug_struct(&st.name);
@@ -521,29 +503,41 @@ impl fmt::Debug for HotVal {
                 s.finish()
             }
             HotVal::Enum {
-                variant, fields, ..
-            } => match fields {
-                EnumFields::Unit => write!(f, "{variant}"),
-                EnumFields::Tuple(items) => {
-                    let mut t = f.debug_tuple(variant);
-                    for i in items {
-                        t.field(i);
-                    }
-                    t.finish()
+                variant,
+                fields: EnumFields::Tuple(items),
+                ..
+            } => {
+                let mut t = f.debug_tuple(variant);
+                for i in items {
+                    t.field(i);
                 }
-                EnumFields::Named(named) => {
-                    let mut s = f.debug_struct(variant);
-                    for (n, v) in named {
-                        s.field(n, v);
-                    }
-                    s.finish()
+                t.finish()
+            }
+            HotVal::Enum {
+                variant,
+                fields: EnumFields::Named(named),
+                ..
+            } => {
+                let mut s = f.debug_struct(variant);
+                for (n, v) in named {
+                    s.field(n, v);
                 }
-            },
-            HotVal::Opaque(o) => match self.wide_uint() {
-                Some(u) => write!(f, "{u}"),
-                None => write!(f, "<{}>", o.type_name()),
-            },
+                s.finish()
+            }
+            scalar => crate::text::write_debug(scalar, &mut crate::text::Unbounded(f))
+                .map_err(|_| fmt::Error),
         }
+    }
+}
+
+impl fmt::Debug for HotVal {
+    /// `{:?}` is written without recursing on the native stack (a deeply nested value does not
+    /// overflow it); `{:#?}` indents nested values with the standard library's builders.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            return self.fmt_pretty(f);
+        }
+        crate::text::write_debug(self, &mut crate::text::Unbounded(f)).map_err(|_| fmt::Error)
     }
 }
 
@@ -1023,6 +1017,15 @@ pub mod spec {
         fn __hot_to(&self) -> HotVal {
             HotVal::opaque(self.0.clone())
         }
+    }
+
+    /// `{}` of `v` for a backend that turns data into text (a child element made from a value):
+    /// the text, or the string-limit message when it would be longer than the string limit of
+    /// the run going on on this thread (`EvalLimits::max_string_bytes`; its default outside a
+    /// run). The text is refused before it is built, so a value with shared references cannot
+    /// make it huge. Used by the code `bind_gpui!` generates.
+    pub fn display_within_limit(v: &HotVal) -> Result<String, String> {
+        crate::text::display_within_limit(v)
     }
 
     /// Names a field type for the conversion back from [`HotVal`].

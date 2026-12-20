@@ -43,6 +43,7 @@ use crate::limits::{EvalLimits, FuelKind, HotEvalError};
 use crate::rt::{self, EResult, Flow, Runtime};
 use crate::scope::{FileScope, NotLowerable, ScopeConst};
 use crate::slots::HotSlots;
+use crate::text::{self, Bounded, Sink, Stop};
 use crate::types::TypeRegistry;
 use crate::value::{EnumFields, HotVal, StructVal};
 use op::{a_of, bx_of, op_of, Op};
@@ -431,6 +432,9 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     /// In a task step: where in its chain a task spawned by this step is
     /// ([`EvalLimits::max_task_chain`]), as the running task decided.
     task_chain: u32,
+    /// This run's string limit, for code that shows a value without being handed the limits
+    /// (put back to the enclosing run's when the run ends).
+    _preview: text::PreviewLimit,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -472,6 +476,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             batches: 0,
             task: false,
             task_chain: 0,
+            _preview: text::PreviewLimit::set(limits.max_string_bytes),
         }
     }
 
@@ -601,6 +606,57 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }));
         }
         Ok(())
+    }
+
+    /// A text that becomes a string value of this run: at most the string limit, and at most
+    /// the heap the run has left; its walks may visit as many values as there are operations
+    /// left.
+    fn text_value(&self) -> Bounded {
+        let heap_left = (self.limits.max_heap_bytes as u128).saturating_sub(self.heap);
+        let max = (self.limits.max_string_bytes as u128).min(heap_left) as usize;
+        Bounded::new(max, u64::from(self.fuel))
+    }
+
+    /// Charges the values `out`'s walks visited, and gives its text or the diagnostic of the
+    /// limit that stopped it (see [`Runtime::text_finish`]).
+    fn text_finish(
+        &mut self,
+        out: Bounded,
+        stopped: Result<(), Stop>,
+        span: Span,
+    ) -> EResult<String> {
+        let spent = u32::try_from(out.spent()).unwrap_or(u32::MAX);
+        self.fuel = self.fuel.saturating_sub(spent);
+        match stopped {
+            Ok(()) => Ok(out.into_string()),
+            Err(Stop::Long { .. }) if out.is_preview() => {
+                let mut shown = out.into_string();
+                shown.push('…');
+                Ok(shown)
+            }
+            Err(Stop::Long { requested }) => {
+                let max = self.limits.max_string_bytes;
+                if requested > max as u128 {
+                    Err(self.limit(HotEvalError::StringLimitExceeded {
+                        span,
+                        requested,
+                        max,
+                    }))
+                } else {
+                    // Within the string limit, past the heap the run has left.
+                    Err(self.limit(HotEvalError::HeapLimitExceeded {
+                        span,
+                        requested: self.heap.saturating_add(requested),
+                        max: self.limits.max_heap_bytes,
+                    }))
+                }
+            }
+            Err(Stop::Ops) => {
+                self.fuel = 0;
+                self.tick(span).map(|()| String::new())
+            }
+            Err(Stop::Fmt) => self.fail(span, "a value could not be written as text"),
+        }
     }
 
     // ---- frames ----
@@ -1374,7 +1430,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::Dbg => {
                         let span = proto.span_at(pc - 1);
                         let text = match self.stack.last() {
-                            Some(Slot::Data(h)) => format!("{h:?}"),
+                            Some(Slot::Data(h)) => {
+                                let h = h.clone();
+                                let mut out = self.text_value();
+                                let stopped = text::write_debug(&h, &mut out);
+                                self.text_finish(out, stopped, span)?
+                            }
                             Some(other) => format!("<{}>", other.kind_name()),
                             None => String::new(),
                         };
@@ -2730,15 +2791,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     ) -> EResult<RtVal<B>> {
         let named = self.pop_n(fd.nnamed);
         let pos = self.pop_n(fd.npos);
-        let mut out = String::new();
+        let mut text = self.text_value();
+        let mut stopped = Ok(());
         let mut next_pos = 0usize;
         let mut name_ix = 0usize;
         for piece in &fd.pieces {
             match piece {
-                FmtPiece::Text(t) => {
-                    self.vm_check_str(out.len() as u128 + t.len() as u128, span)?;
-                    out.push_str(t);
-                }
+                FmtPiece::Text(t) => stopped = text.put(t),
                 FmtPiece::Arg(arg) => {
                     let val = match &arg.arg {
                         FmtRef::Next => {
@@ -2763,14 +2822,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         return self.fail(span, format!("missing format argument {:?}", arg.arg));
                     };
                     if let Some(width) = arg.width {
-                        self.vm_check_str(out.len() as u128 + width as u128, span)?;
+                        self.vm_check_str(text.len() as u128 + width as u128, span)?;
                     }
-                    let piece = rt::format_rt_val(&val, arg);
-                    self.vm_check_str(out.len() as u128 + piece.len() as u128, span)?;
-                    out.push_str(&piece);
+                    stopped = rt::write_fmt_arg(&mut text, &val, arg);
                 }
             }
+            if stopped.is_err() {
+                break;
+            }
         }
+        let mut out = self.text_finish(text, stopped, span)?;
         self.alloc(out.len(), span)?;
         match &*fd.mac {
             "format" => Ok(RtVal::Data(HotVal::str(out))),
@@ -3698,6 +3759,27 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
 
     fn check_str(&self, len: u128, span: Span) -> EResult<()> {
         self.vm_check_str(len, span)
+    }
+
+    fn text_value(&self) -> Bounded {
+        Vm::text_value(self)
+    }
+
+    fn text_preview(&self) -> Bounded {
+        Bounded::preview(self.limits.max_string_bytes, u64::from(self.fuel))
+    }
+
+    fn text_finish(
+        &mut self,
+        out: Bounded,
+        stopped: Result<(), Stop>,
+        span: Span,
+    ) -> EResult<String> {
+        Vm::text_finish(self, out, stopped, span)
+    }
+
+    fn alloc_bytes(&mut self, bytes: usize, span: Span) -> EResult<()> {
+        self.alloc(bytes, span)
     }
 
     fn invoke_closure_tracking_first(

@@ -16,6 +16,7 @@
 
 pub mod callback;
 pub mod slots;
+mod text;
 pub mod value;
 
 #[cfg(feature = "vm")]
