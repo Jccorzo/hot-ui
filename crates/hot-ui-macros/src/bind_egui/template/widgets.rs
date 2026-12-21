@@ -77,6 +77,7 @@ pub fn hot_widget_call(
     let a = &*args;
     let c = method;
     if m == NodeM::Ui {
+        hot_arity(a, c, 1)?;
         hot_expect_ui(a, c, 0)?;
         let (ui, _, _) = hot_split_ctx(ctx, c)?;
         let r = hot_widget_show(kind, ui, HotAdd::Ui, c)?;
@@ -166,6 +167,10 @@ pub fn hot_widget_show(
         NodeKind::Hyperlink(w) => how.add(ui, w),
         NodeKind::Link(w) => how.add(ui, w),
         NodeKind::RadioButton(w) => how.add(ui, w),
+        k @ (NodeKind::Checkbox(_)
+        | NodeKind::Slider(_)
+        | NodeKind::DragValue(_)
+        | NodeKind::TextEdit(_)) => return hot_place_widget_show(k, ui, how),
         other => {
             return ::std::result::Result::Err(format!(
                 "`{call}` takes a widget; {} is a container, shown with `.show(ui, |ui| ..)`",

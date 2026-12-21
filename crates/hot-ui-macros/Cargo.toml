@@ -17,7 +17,8 @@ proc-macro = true
 [features]
 default = []
 # `bind_gpui!`, `bind_gpui_kit!`, `bind_egui!` and `#[derive(HotWidget)]`: a GPUI or egui backend for the embedded
-# engine. `#[hot_ui]` stays a pass-through.
+# engine (without it, `bind_egui!` emits only its keyed-state helpers). `#[hot_ui]` stays a
+# pass-through.
 vm = []
 # On top of `vm`: `#[hot_ui]` dispatches through the registry, and the bridge emits the watcher
 # glue (`start_hot_ui_watcher` and the refresh loop).

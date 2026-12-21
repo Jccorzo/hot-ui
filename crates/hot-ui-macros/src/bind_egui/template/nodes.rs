@@ -6,10 +6,9 @@
 // node holds the egui value and a builder method is applied to it at once, so a wrong argument
 // fails at the method's own line. A builder that borrows (`Slider<'a>` over `&mut f64`,
 // `Checkbox<'a>`, `TextEdit<'a>`, `Window::open(&mut bool)`) cannot be held past the call, so
-// its node will hold the place it writes (`hot_ui::HotPlace`) and its builder calls as typed
-// ops; showing it reads the place into a local, builds the egui widget over that local, replays
-// the ops, shows it, and writes the place back when the response says it changed. Such kinds
-// are added here as new `NodeKind` variants, with their methods in `widgets.rs`.
+// its node holds the place it writes (`hot_ui::HotPlace`) and its builder calls as ops; showing
+// it reads the place into a local, builds the egui widget over that local, replays the ops,
+// shows it, and writes the place back when the local changed (`places.rs`, `windows.rs`).
 
 /// An egui widget or container under construction.
 pub struct EguiNode(pub ::std::boxed::Box<NodeKind>);
@@ -40,6 +39,30 @@ pub enum NodeKind {
     CollapsingHeader(__egui::CollapsingHeader<'static>),
     /// `Grid::new(..)`.
     Grid(__egui::Grid),
+    /// `Checkbox::new(&mut on, ..)`.
+    Checkbox(HotCheckbox),
+    /// `Slider::new(&mut v, range)`.
+    Slider(HotSlider),
+    /// `DragValue::new(&mut v)`.
+    DragValue(HotDragValue),
+    /// `TextEdit::singleline(&mut s)`, `TextEdit::multiline(&mut s)`.
+    TextEdit(HotTextEdit),
+    /// `Window::new(..)`.
+    Window(HotWindow),
+    /// `Panel::left(..)` and the other sides.
+    Panel(__egui::Panel),
+    /// `CentralPanel::default()`.
+    CentralPanel(__egui::CentralPanel),
+    /// `Area::new(id)`.
+    Area(__egui::Area),
+    /// `Modal::new(id)`.
+    Modal(__egui::Modal),
+    /// `ComboBox::from_label(..)` and friends.
+    ComboBox(__egui::ComboBox<'static>),
+    /// `MenuBar::new()`.
+    MenuBar(__egui::MenuBar),
+    /// `Popup::menu(&response)` and friends.
+    Popup(__egui::Popup<'static>),
     /// What a node holds while a builder method runs on it.
     Taken,
 }
@@ -60,6 +83,18 @@ impl NodeKind {
             NodeKind::ScrollArea(_) => "ScrollArea",
             NodeKind::CollapsingHeader(_) => "CollapsingHeader",
             NodeKind::Grid(_) => "Grid",
+            NodeKind::Checkbox(_) => "Checkbox",
+            NodeKind::Slider(_) => "Slider",
+            NodeKind::DragValue(_) => "DragValue",
+            NodeKind::TextEdit(_) => "TextEdit",
+            NodeKind::Window(_) => "Window",
+            NodeKind::Panel(_) => "Panel",
+            NodeKind::CentralPanel(_) => "CentralPanel",
+            NodeKind::Area(_) => "Area",
+            NodeKind::Modal(_) => "Modal",
+            NodeKind::ComboBox(_) => "ComboBox",
+            NodeKind::MenuBar(_) => "MenuBar",
+            NodeKind::Popup(_) => "Popup",
             NodeKind::Taken => "a used builder",
         }
     }
@@ -99,12 +134,13 @@ pub fn hot_node_call(
     args: &mut hot_ui::Args<'_, EguiBackend>,
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<hot_ui::NodeCall<EguiBackend>, ::std::string::String> {
-    let want = hot_node_arity(m);
-    if args.len() != want {
-        return ::std::result::Result::Err(format!(
-            "`.{method}()` takes {want} argument(s), got {}",
-            args.len()
-        ));
+    if let ::std::option::Option::Some(want) = hot_node_arity(m) {
+        if args.len() != want {
+            return ::std::result::Result::Err(format!(
+                "`.{method}()` takes {want} argument(s), got {}",
+                args.len()
+            ));
+        }
     }
     let kind = ::std::mem::replace(&mut *node.0, NodeKind::Taken);
     let out = match kind {
@@ -112,6 +148,18 @@ pub fn hot_node_call(
         | NodeKind::ScrollArea(_)
         | NodeKind::CollapsingHeader(_)
         | NodeKind::Grid(_)) => hot_container_call(k, m, method, args, ctx),
+        k @ (NodeKind::Checkbox(_)
+        | NodeKind::Slider(_)
+        | NodeKind::DragValue(_)
+        | NodeKind::TextEdit(_)) => hot_place_widget_call(k, m, method, args, ctx),
+        k @ (NodeKind::Window(_)
+        | NodeKind::Panel(_)
+        | NodeKind::CentralPanel(_)
+        | NodeKind::Area(_)
+        | NodeKind::Modal(_)
+        | NodeKind::ComboBox(_)
+        | NodeKind::MenuBar(_)
+        | NodeKind::Popup(_)) => hot_window_call(k, m, method, args, ctx),
         NodeKind::Taken => {
             ::std::result::Result::Err(format!("`.{method}()` on a builder that was already used"))
         }
@@ -126,19 +174,32 @@ pub fn hot_node_call(
     }
 }
 
-/// How many arguments builder method `m` takes (the same on every node that has it).
-pub fn hot_node_arity(m: NodeM) -> usize {
-    match m {
-        NodeM::Show | NodeM::ShowUnindented => 2,
+/// How many arguments builder method `m` takes when that is the same on every node that has
+/// it; `None` when it differs by node (`.show(ui, |ui| ..)` and `.show(|ui| ..)`), which the
+/// node's own arm checks.
+pub fn hot_node_arity(m: NodeM) -> ::std::option::Option<usize> {
+    ::std::option::Option::Some(match m {
+        NodeM::Show
+        | NodeM::Ui
+        | NodeM::Anchor
+        | NodeM::ShowInside
+        | NodeM::ShowCollapsible
+        | NodeM::ShowUi
+        | NodeM::ShowIndex => return ::std::option::Option::None,
+        NodeM::ShowUnindented => 2,
         NodeM::Wrap
         | NodeM::Truncate
         | NodeM::Small
         | NodeM::Extend
         | NodeM::Horizontal
         | NodeM::Vertical
-        | NodeM::ShowPercentage => 0,
+        | NodeM::ShowPercentage
+        | NodeM::Integer
+        | NodeM::CodeEditor
+        | NodeM::AutoSized
+        | NodeM::AtPointer => 0,
         _ => 1,
-    }
+    })
 }
 
 /// How a widget is added to a `Ui`.

@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Ui, pos2, vec2};
+#[cfg(feature = "vm")]
 use egui_demo::EguiBackend;
+#[cfg(feature = "vm")]
 use hot_ui::{HotEngine, HotVal};
 
 /// The input of frame `i`: a fixed screen and clock, plus `events`.
@@ -68,6 +70,7 @@ pub fn run<T>(events: &[Vec<Event>], mut view: impl FnMut(&mut Ui) -> T) -> (Vec
 }
 
 /// Runs `module::function` on the engine as an egui view with `args`.
+#[cfg(feature = "vm")]
 pub fn interpreted<'a>(
     engine: &'a HotEngine,
     backend: &'a EguiBackend,
@@ -116,4 +119,118 @@ pub fn first_widget_center() -> Pos2 {
 pub fn frame_text_cheap(out: egui::FullOutput) {
     let mut out = out;
     out.textures_delta.clear();
+}
+
+/// One step of a scripted interaction, resolved against the frame before it.
+#[derive(Clone, Debug)]
+pub enum Step {
+    /// A frame without input.
+    Idle,
+    /// Click the middle of the first text painted as this.
+    ClickText(&'static str),
+    /// Click at a point.
+    ClickAt(Pos2),
+    /// Drag from `from` to `to` (relative to the left middle of the text), over a few frames.
+    DragFromText(&'static str, egui::Vec2, egui::Vec2),
+    /// Click at the x of the right edge of the first text plus `dx`, the y of the second's
+    /// middle (a button without text, such as a window's close button).
+    ClickRightOf(&'static str, &'static str, f32),
+    /// Type text (into the focused widget).
+    Type(&'static str),
+}
+
+/// Every text egui painted in `shapes`, with where its galley sits.
+pub fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect)> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(t) => out.push((
+                t.galley.text().to_string(),
+                t.galley.rect.translate(t.pos.to_vec2()),
+            )),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for s in shapes {
+        walk(&s.shape, &mut out);
+    }
+    out
+}
+
+fn find_text(texts: &[(String, Rect)], text: &str) -> Rect {
+    texts
+        .iter()
+        .find(|(t, _)| t == text)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| {
+            panic!(
+                "no text {text:?} painted; painted: {:?}",
+                texts.iter().map(|(t, _)| t).collect::<Vec<_>>()
+            )
+        })
+}
+
+/// Runs `view` through `steps` in one headless context, each step's events placed by the
+/// frame before it; returns every frame's text and the view's value on each.
+pub fn drive<T>(steps: &[Step], mut view: impl FnMut(&mut Ui) -> T) -> (Vec<String>, Vec<T>) {
+    let ctx = Context::default();
+    let mut frames = Vec::new();
+    let mut values = Vec::new();
+    let mut texts: Vec<(String, Rect)> = Vec::new();
+    let mut i = 0;
+    let mut frame = |events: Vec<Event>,
+                     frames: &mut Vec<String>,
+                     values: &mut Vec<T>,
+                     texts: &mut Vec<(String, Rect)>| {
+        let mut last = None;
+        let out = ctx.run_ui(input(i, events), |ui| last = Some(view(ui)));
+        i += 1;
+        *texts = painted_texts(&out.shapes);
+        frames.push(frame_text(out));
+        values.push(last.expect("the view ran"));
+    };
+    frame(vec![], &mut frames, &mut values, &mut texts);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    for step in steps {
+        let batches: Vec<Vec<Event>> = match step {
+            Step::Idle => vec![vec![]],
+            Step::ClickText(t) => {
+                let at = find_text(&texts, t).center();
+                click_at(at).into_iter().skip(1).collect()
+            }
+            Step::ClickAt(at) => click_at(*at).into_iter().skip(1).collect(),
+            Step::ClickRightOf(x_of, y_of, dx) => {
+                let at = Pos2::new(
+                    find_text(&texts, x_of).right() + dx,
+                    find_text(&texts, y_of).center().y,
+                );
+                click_at(at).into_iter().skip(1).collect()
+            }
+            Step::DragFromText(t, from, to) => {
+                let r = find_text(&texts, t);
+                let base = r.left_center();
+                let (a, b) = (base + *from, base + *to);
+                let mid = a + (b - a) * 0.5;
+                vec![
+                    vec![Event::PointerMoved(a)],
+                    vec![button(a, true)],
+                    vec![Event::PointerMoved(mid)],
+                    vec![Event::PointerMoved(b)],
+                    vec![button(b, false)],
+                    vec![],
+                ]
+            }
+            Step::Type(s) => vec![vec![Event::Text(s.to_string())], vec![]],
+        };
+        for events in batches {
+            frame(events, &mut frames, &mut values, &mut texts);
+        }
+    }
+    (frames, values)
 }

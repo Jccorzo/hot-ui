@@ -17,6 +17,9 @@ pub fn hot_ui_method(
     }
     let (ui, _, _) = hot_split_ctx(ctx, c)?;
     let a: &[hot_ui::RtVal<EguiBackend>] = &args;
+    if let ::std::option::Option::Some(r) = hot_ui_place_method(m, a, ui)? {
+        return ::std::result::Result::Ok(hot_opaque_val(r));
+    }
     let n = |k: usize| hot_arity(a, c, k);
     let resp = |r: __egui::Response| ::std::result::Result::Ok(hot_opaque_val(r));
     let unit = || ::std::result::Result::Ok(hot_data(hot_ui::HotVal::Unit));
@@ -307,6 +310,30 @@ pub fn hot_ui_method(
             n(1)?;
             let style: __egui::TextStyle = hot_enum(a, c, 0, "TextStyle")?;
             float(ui.text_style_height(&style))
+        }
+        UiM::Close => {
+            n(0)?;
+            ui.close();
+            unit()
+        }
+        // The methods that write through `&mut` were answered above (`places.rs`).
+        UiM::Checkbox
+        | UiM::ToggleValue
+        | UiM::RadioValue
+        | UiM::SelectableValue
+        | UiM::TextEditSingleline
+        | UiM::TextEditMultiline
+        | UiM::CodeEditor
+        | UiM::DragAngle
+        | UiM::DragAngleTau
+        | UiM::ColorEditButtonSrgba
+        | UiM::ColorEditButtonSrgb
+        | UiM::ColorEditButtonRgb
+        | UiM::ColorEditButtonSrgbaPremultiplied
+        | UiM::ColorEditButtonSrgbaUnmultiplied
+        | UiM::ColorEditButtonRgbaPremultiplied
+        | UiM::ColorEditButtonRgbaUnmultiplied => {
+            ::std::unreachable!("answered by `hot_ui_place_method`")
         }
         // The closure-taking methods were answered above.
         UiM::Horizontal

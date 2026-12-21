@@ -87,9 +87,24 @@ impl EguiBackend {
         ui: &mut __egui::Ui,
         args: ::std::vec::Vec<hot_ui::HotVal>,
     ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
+        let args = args.into_iter().map(hot_ui::RtVal::Data).collect();
+        self.run_view_with(engine, module, function, ui, args)
+    }
+
+    /// [`EguiBackend::run_view`] with arguments of any kind: pass a `&mut` parameter as
+    /// `RtVal::MutRef(place)` (a `hot_ui::HotPlace::new(value)`), and its final value is in
+    /// the place when the run succeeds.
+    pub fn run_view_with(
+        &self,
+        engine: &hot_ui::HotEngine,
+        module: &str,
+        function: &str,
+        ui: &mut __egui::Ui,
+        args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
+    ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
         let mut all = ::std::vec::Vec::with_capacity(args.len() + 1);
         all.push(hot_ui::RtVal::Window);
-        all.extend(args.into_iter().map(hot_ui::RtVal::Data));
+        all.extend(args);
         let out = engine.call(
             self,
             module,
@@ -441,6 +456,29 @@ impl hot_ui::UiBackend for EguiBackend {
         }
     }
 
+    /// A reloaded view failed partway through a frame: what it drew is thrown away by asking
+    /// egui for another pass (`Context::request_discard`), in which the registry runs the last
+    /// version that ran cleanly (or the compiled function) instead, since a failed version is
+    /// not tried again (`retry_failed_version`). egui grants the pass only while the frame has
+    /// passes left (`Options::max_passes`, 2 by default); otherwise this frame shows both.
+    fn run_failed(&self, diag: &hot_ui::HotDiagnostic, ctx: &mut hot_ui::Ctx<'_, Self>) {
+        let _ = diag;
+        let ectx = match ctx.window.as_deref() {
+            ::std::option::Option::Some(ui) => ::std::option::Option::Some(ui.ctx().clone()),
+            ::std::option::Option::None => HOT_LAST_CONTEXT.with(|c| c.borrow().clone()),
+        };
+        if let ::std::option::Option::Some(ectx) = ectx {
+            ectx.request_discard("hot-ui: a reloaded view failed; showing the last good version");
+        }
+    }
+
+    /// `false`: a version that failed at run time is skipped until its file is saved again,
+    /// so the pass egui reruns after `run_failed` shows the last good version, and later
+    /// frames do not fail (and discard) again.
+    fn retry_failed_version(&self) -> bool {
+        false
+    }
+
     fn known_methods(&self) -> ::std::vec::Vec<&'static str> {
         hot_egui_known_methods()
     }
@@ -454,16 +492,32 @@ impl hot_ui::UiBackend for EguiBackend {
     }
 }
 
+::std::thread_local! {
+    /// The last `egui::Context` a view without a `ui` handed to the bridge (`Window::show(ctx,
+    /// ..)`): where `run_failed` asks for a discard when the failed run had no `ui`.
+    pub static HOT_LAST_CONTEXT: ::std::cell::RefCell<::std::option::Option<__egui::Context>> =
+        const { ::std::cell::RefCell::new(::std::option::Option::None) };
+}
+
 /// Calls function `f` (`Button::new`, `vec2`, ...): node constructors first, then values.
 pub fn hot_call_fn<S: ArgSource + ?Sized>(
     f: FnM,
     args: &S,
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<hot_ui::RtVal<EguiBackend>, ::std::string::String> {
+    if matches!(f, FnM::HotState | FnM::SetHotState) {
+        return hot_state_call(f, args, ctx);
+    }
     if let ::std::option::Option::Some(node) = hot_widget_ctor(f, args)? {
         return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
     }
     if let ::std::option::Option::Some(node) = hot_container_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    if let ::std::option::Option::Some(node) = hot_place_widget_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    if let ::std::option::Option::Some(node) = hot_window_ctor(f, args)? {
         return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
     }
     hot_value_fn(f, args, ctx)

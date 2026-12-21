@@ -253,3 +253,16 @@ fn hover_tooltip() {
         "the tooltip showed"
     );
 }
+
+#[test]
+fn closures_change_the_variables_they_capture() {
+    let (a, b) = parity(
+        &frames(1),
+        views::layout::counted_rows,
+        "views::layout",
+        "counted_rows",
+        vec![],
+    );
+    assert_eq!(a, vec![13]);
+    assert_eq!(b, vec![HotVal::Int(13)]);
+}

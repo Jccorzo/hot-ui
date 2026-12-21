@@ -16,6 +16,8 @@ pub trait ArgSource {
     ) -> ::std::option::Option<::std::rc::Rc<hot_ui::HotClosure<EguiBackend>>>;
     /// Whether argument `i` is the `ui` (`RtVal::Window`).
     fn is_ui(&self, i: usize) -> bool;
+    /// Argument `i` when it is a `&mut` place of guest code.
+    fn place_at(&self, i: usize) -> ::std::option::Option<hot_ui::HotPlace>;
     /// What argument `i` is, for messages.
     fn kind(&self, i: usize) -> &'static str;
 }
@@ -48,8 +50,16 @@ impl ArgSource for [hot_ui::RtVal<EguiBackend>] {
         )
     }
 
+    fn place_at(&self, i: usize) -> ::std::option::Option<hot_ui::HotPlace> {
+        self.get(i).and_then(hot_ui::RtVal::as_place).cloned()
+    }
+
     fn kind(&self, i: usize) -> &'static str {
-        self.get(i).map_or("nothing", hot_ui::RtVal::kind_name)
+        match self.get(i) {
+            ::std::option::Option::Some(hot_ui::RtVal::MutRef(_)) => "a `&mut` place",
+            ::std::option::Option::Some(v) => v.kind_name(),
+            ::std::option::Option::None => "nothing",
+        }
     }
 }
 
@@ -76,7 +86,14 @@ impl ArgSource for hot_ui::Args<'_, EguiBackend> {
         )
     }
 
+    fn place_at(&self, i: usize) -> ::std::option::Option<hot_ui::HotPlace> {
+        self.place(i).cloned()
+    }
+
     fn kind(&self, i: usize) -> &'static str {
+        if self.place(i).is_some() {
+            return "a `&mut` place";
+        }
         self.kind_name(i).unwrap_or("nothing")
     }
 }
@@ -84,6 +101,12 @@ impl ArgSource for hot_ui::Args<'_, EguiBackend> {
 /// What an argument is, for messages: the type name of an opaque value (`Color32`), else the
 /// interpreter's kind name (`str`, `closure`).
 pub fn hot_arg_kind<S: ArgSource + ?Sized>(args: &S, i: usize) -> ::std::string::String {
+    if let ::std::option::Option::Some(p) = args.place_at(i) {
+        return match p.get() {
+            hot_ui::HotVal::Opaque(o) => format!("`&mut {}`", o.short_type_name()),
+            v => format!("`&mut` {}", v.type_name()),
+        };
+    }
     match args.data(i) {
         ::std::option::Option::Some(hot_ui::HotVal::Opaque(o)) => o.short_type_name().to_string(),
         _ => args.kind(i).to_string(),
@@ -150,6 +173,15 @@ pub fn hot_f32<S: ArgSource + ?Sized>(
     hot_arg(args, call, i, "a number", |h| {
         h.as_float().map(|f| f as f32)
     })
+}
+
+/// An `f64` argument.
+pub fn hot_f64<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f64, ::std::string::String> {
+    hot_arg(args, call, i, "a number", hot_ui::HotVal::as_float)
 }
 
 /// A `bool` argument.

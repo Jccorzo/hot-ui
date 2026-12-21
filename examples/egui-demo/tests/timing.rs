@@ -12,7 +12,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use egui_demo::{EguiBackend, engine, views};
-use hot_ui::HotVal;
+use hot_ui::{HotPlace, HotVal, HotValue, RtVal};
+use views::bench::BenchRow;
 
 /// Rows of the bench view: 3 widgets per row, plus a row of `ROWS / 4` buttons.
 const ROWS: usize = 32;
@@ -80,4 +81,45 @@ fn hundred_widgets() {
     compare("bench_rows", |ui| {
         views::bench::bench_rows(ui, ROWS);
     });
+}
+
+#[test]
+#[ignore = "timing; run with --release --ignored --nocapture"]
+fn hundred_writing_widgets() {
+    let rows = || {
+        (0..25)
+            .map(|i| BenchRow {
+                on: i % 2 == 0,
+                level: i,
+                name: format!("name {i}"),
+                speed: i as f64,
+            })
+            .collect::<Vec<_>>()
+    };
+    let engine = engine();
+    let backend = EguiBackend::current();
+    let mut state = rows();
+    let (cf, cv) = measure(|ui| {
+        views::bench::bench_form(ui, &mut state);
+    });
+    let place = HotPlace::new(rows().to_hot());
+    let (iff, iv) = measure(|ui| {
+        backend
+            .run_view_with(
+                &engine,
+                "views::bench",
+                "bench_form",
+                ui,
+                vec![RtVal::MutRef(place.clone())],
+            )
+            .unwrap();
+    });
+    println!("bench_form: 100 writing widgets (25 rows of 4), median of {FRAMES} frames");
+    println!("  compiled:    frame {cf:?}, view {cv:?}");
+    println!("  interpreted: frame {iff:?}, view {iv:?}");
+    println!(
+        "  view time interpreted / compiled: {:.2}x; frame time: {:.2}x",
+        iv.as_secs_f64() / cv.as_secs_f64(),
+        iff.as_secs_f64() / cf.as_secs_f64()
+    );
 }

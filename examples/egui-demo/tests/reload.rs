@@ -1,0 +1,371 @@
+//! `#[hot_ui]` views through the real registry: compiled before any reload, interpreted after
+//! a reload of edited source, every return shape, `&mut` state written back, keyed state that
+//! survives a reload, and what a frame looks like when a reloaded view fails halfway.
+
+#![cfg(feature = "hot-ui")]
+
+mod common;
+
+use std::num::NonZeroUsize;
+use std::sync::{Mutex, MutexGuard};
+
+use common::{frame_text_cheap, input, painted_texts};
+use egui::{Context, Event, PointerButton, Ui};
+use egui_demo::views::{buttons, form, responses, text};
+use egui_demo::{hot_egui, sources};
+use hot_ui::HotRegistry;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+fn setup() -> MutexGuard<'static, ()> {
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    HotRegistry::global().reset_for_test();
+    egui_demo::install_hot_ui_backend();
+    hot_egui::clear_hot_state();
+    guard
+}
+
+/// The source of view module `name` (`buttons`).
+fn source(name: &str) -> String {
+    let module = format!("views::{name}");
+    sources::ALL
+        .iter()
+        .find(|(m, _)| *m == module)
+        .map(|(_, s)| s.to_string())
+        .expect("a view module")
+}
+
+/// `name`'s source with `from` replaced by `to` (which must occur).
+fn edited(name: &str, from: &str, to: &str) -> String {
+    let src = source(name);
+    assert!(src.contains(from), "{from:?} is not in views/{name}.rs");
+    src.replace(from, to)
+}
+
+/// Reloads `src` as `src/views/<name>.rs`.
+fn reload(name: &str, src: &str) {
+    HotRegistry::reload_file_for_test(
+        env!("CARGO_MANIFEST_DIR"),
+        &format!("src/views/{name}.rs"),
+        src,
+    )
+    .unwrap_or_else(|d| panic!("views/{name}.rs does not reload: {}", d.one_line()));
+}
+
+/// One frame of `ctx` running `view`; returns the painted texts, the view's value and the
+/// number of passes egui ran.
+fn frame<T>(
+    ctx: &Context,
+    i: usize,
+    events: Vec<Event>,
+    mut view: impl FnMut(&mut Ui) -> T,
+) -> (Vec<String>, T, usize) {
+    let mut value = None;
+    // A discarded pass runs the closure again: the value is the last pass's.
+    let out = ctx.run_ui(input(i, events), |ui| value = Some(view(ui)));
+    let texts = painted_texts(&out.shapes)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    let passes = out.platform_output.num_completed_passes;
+    frame_text_cheap(out);
+    (texts, value.expect("the view ran"), passes)
+}
+
+/// One frame of `ctx` running `view` on every pass; returns the painted texts, the shapes as
+/// text, and the number of passes.
+fn frame_each(
+    ctx: &Context,
+    i: usize,
+    events: Vec<Event>,
+    mut view: impl FnMut(&mut Ui),
+) -> (Vec<String>, String, usize) {
+    let out = ctx.run_ui(input(i, events), |ui| view(ui));
+    let texts = painted_texts(&out.shapes)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    let shapes = format!("{:?}", out.shapes);
+    let passes = out.platform_output.num_completed_passes;
+    frame_text_cheap(out);
+    (texts, shapes, passes)
+}
+
+fn has(texts: &[String], t: &str) -> bool {
+    texts.iter().any(|x| x == t)
+}
+
+#[test]
+fn compiled_before_any_reload() {
+    let _g = setup();
+    let ctx = Context::default();
+    let (texts, clicked, _) = frame(&ctx, 0, vec![], |ui| buttons::counter(ui, 3));
+    assert!(has(&texts, "Count: 3"), "{texts:?}");
+    assert!(!clicked);
+}
+
+#[test]
+fn interpreted_after_a_reload_of_edited_source() {
+    let _g = setup();
+    reload(
+        "buttons",
+        &edited("buttons", "Count: {count}", "Clicks: {count}"),
+    );
+    let ctx = Context::default();
+    let (texts, _, _) = frame(&ctx, 0, vec![], |ui| buttons::counter(ui, 3));
+    assert!(has(&texts, "Clicks: 3"), "{texts:?}");
+    assert!(!has(&texts, "Count: 3"), "{texts:?}");
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
+}
+
+#[test]
+fn every_return_shape() {
+    let _g = setup();
+    let ctx = Context::default();
+    // Compiled values, before any reload.
+    let (_, compiled_text, _) = frame(&ctx, 0, vec![], responses::responses);
+    let src = edited(
+        "buttons",
+        "format!(\"[{title}]\")",
+        "format!(\"<{title}>\")",
+    )
+    .replace("ui.button(\"maybe\")", "ui.button(\"perhaps\")");
+    reload("buttons", &src);
+    reload("responses", &source("responses"));
+    reload("text", &source("text"));
+
+    // `()`.
+    let (texts, (), _) = frame(&ctx, 1, vec![], text::text);
+    assert!(!texts.is_empty());
+    // A host value (`egui::Response`), by downcast.
+    let (texts, r, _) = frame(&ctx, 2, vec![], |ui| buttons::titled_button(ui, "x"));
+    assert!(has(&texts, "<x>"), "{texts:?}");
+    assert!(r.rect.width() > 0.0);
+    // `Option` of a host value.
+    let (texts, r, _) = frame(&ctx, 3, vec![], |ui| buttons::maybe_button(ui, true));
+    assert!(has(&texts, "perhaps"), "{texts:?}");
+    assert!(r.is_some());
+    let (_, r, _) = frame(&ctx, 4, vec![], |ui| buttons::maybe_button(ui, false));
+    assert!(r.is_none());
+    // Data: `bool`, `String`.
+    let (_, b, _) = frame(&ctx, 5, vec![], |ui| buttons::buttons(ui, 1));
+    assert!(!b);
+    let (_, s, _) = frame(&ctx, 6, vec![], responses::responses);
+    assert_eq!(s, compiled_text);
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
+}
+
+#[test]
+fn a_view_calling_a_sibling_view() {
+    let _g = setup();
+    reload(
+        "buttons",
+        &edited("buttons", "Count: {count}", "Sibling: {count}"),
+    );
+    let ctx = Context::default();
+    let (texts, _, _) = frame(&ctx, 0, vec![], buttons::toolbar);
+    assert!(has(&texts, "Sibling: 7"), "{texts:?}");
+    assert!(has(&texts, "[tool]"), "{texts:?}");
+}
+
+#[test]
+fn mut_state_is_written_back() {
+    let _g = setup();
+    reload(
+        "form",
+        &edited(
+            "form",
+            "    let mut changed = 0;\n",
+            "    form.level = 42;\n    let mut changed = 0;\n",
+        ),
+    );
+    let ctx = Context::default();
+    let mut state = form::Form::default();
+    let (texts, _, _) = frame(&ctx, 0, vec![], |ui| form::form(ui, &mut state));
+    assert_eq!(state.level, 42);
+    assert!(has(&texts, "false  42 fast alpha"), "{texts:?}");
+}
+
+#[test]
+fn a_view_without_a_ui() {
+    let _g = setup();
+    reload(
+        "form",
+        &edited("form", "Shown on the context", "Edited on the context"),
+    );
+    let ctx = Context::default();
+    let mut open = true;
+    // A window shows its contents from its second frame.
+    for i in 0..2 {
+        let (texts, (), _) = frame(&ctx, i, vec![], |ui| {
+            form::settings_window(ui.ctx(), &mut open)
+        });
+        if i == 1 {
+            assert!(has(&texts, "Edited on the context"), "{texts:?}");
+        }
+    }
+    assert!(open);
+}
+
+fn click(at: egui::Pos2) -> Vec<Vec<Event>> {
+    let b = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    vec![vec![Event::PointerMoved(at)], vec![b(true)], vec![b(false)]]
+}
+
+#[test]
+fn keyed_state_survives_a_reload() {
+    let _g = setup();
+    let ctx = Context::default();
+    let mut i = 0;
+    let mut step = |events: Vec<Event>| {
+        i += 1;
+        frame(&ctx, i, events, buttons::kept_counter)
+    };
+    let (texts, _, _) = step(vec![]);
+    assert!(has(&texts, "Kept: 0"));
+    let at = common::first_widget_center();
+    for _ in 0..2 {
+        for events in click(at) {
+            step(events);
+        }
+    }
+    let (texts, n, _) = step(vec![]);
+    assert_eq!(n, 2, "{texts:?}");
+
+    // Interpreted from here: the count is where the compiled view left it.
+    reload(
+        "buttons",
+        &edited("buttons", "Kept: {count}", "Still kept: {count}"),
+    );
+    let (texts, n, _) = step(vec![]);
+    assert!(has(&texts, "Still kept: 2"), "{texts:?}");
+    assert_eq!(n, 2);
+    for events in click(at) {
+        step(events);
+    }
+    let (_, n, _) = step(vec![]);
+    assert_eq!(n, 3);
+
+    // Compiled again: it reads what the interpreted view stored.
+    HotRegistry::global().reset_for_test();
+    let (texts, n, _) = step(vec![]);
+    assert!(has(&texts, "Kept: 3"), "{texts:?}");
+    assert_eq!(n, 3);
+}
+
+const COUNT_LINE: &str = "ui.label(format!(\"Count: {count}\"));";
+
+fn failing_counter() -> String {
+    edited(
+        "buttons",
+        COUNT_LINE,
+        "ui.label(\"partial\");\n    ui.add_space(\"x\");",
+    )
+}
+
+#[test]
+fn a_failed_frame_shows_the_last_good_version_alone() {
+    let _g = setup();
+    reload("buttons", &source("buttons"));
+    let view = |ui: &mut Ui| {
+        buttons::counter(ui, 3);
+    };
+    // The frames of the good version alone.
+    let reference = Context::default();
+    let expected: Vec<_> = (0..5)
+        .map(|i| frame_each(&reference, i, vec![], view))
+        .collect();
+
+    let ctx = Context::default();
+    for (i, want) in expected.iter().enumerate().take(3) {
+        assert_eq!(&frame_each(&ctx, i, vec![], view), want);
+    }
+    reload("buttons", &failing_counter());
+    // The failed run drew "partial", then asked egui to discard the pass; the second pass ran
+    // the last good version only.
+    let (texts, shapes, passes) = frame_each(&ctx, 3, vec![], view);
+    assert!(!has(&texts, "partial"), "{texts:?}");
+    assert_eq!(passes, 2);
+    assert_eq!(shapes, expected[3].1);
+    assert_eq!(texts, expected[3].0);
+    // The failed version is not tried again until a save: one pass, the good version.
+    assert_eq!(frame_each(&ctx, 4, vec![], view), expected[4]);
+    let diags = hot_ui::all_diagnostics();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0].message.contains("`add_space` expects a number"),
+        "{diags:?}"
+    );
+
+    // A fixed save renders the new version.
+    reload(
+        "buttons",
+        &edited("buttons", "Count: {count}", "Fixed: {count}"),
+    );
+    let (texts, _, passes) = frame_each(&ctx, 5, vec![], view);
+    assert!(has(&texts, "Fixed: 3"), "{texts:?}");
+    assert_eq!(passes, 1);
+    assert!(hot_ui::all_diagnostics().is_empty());
+}
+
+#[test]
+fn a_failed_run_leaves_mut_state_alone() {
+    let _g = setup();
+    reload(
+        "form",
+        &edited(
+            "form",
+            "    let mut changed = 0;\n",
+            "    form.level = 99;\n    form.name.push_str(\"!\");\n    ui.label(\"partial form\");\n    ui.add_space(\"x\");\n    let mut changed = 0;\n",
+        ),
+    );
+    let ctx = Context::default();
+    let mut state = form::Form::default();
+    let (texts, _, passes) = frame_each(&ctx, 0, vec![], |ui| {
+        form::form(ui, &mut state);
+    });
+    assert_eq!(state, form::Form::default());
+    assert!(!has(&texts, "partial form"), "{texts:?}");
+    assert_eq!(passes, 2);
+}
+
+#[test]
+fn a_refused_discard_shows_both_in_that_frame() {
+    let _g = setup();
+    reload("buttons", &source("buttons"));
+    let view = |ui: &mut Ui| {
+        buttons::counter(ui, 3);
+    };
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = NonZeroUsize::new(1).expect("one"));
+    let (texts, _, _) = frame_each(&ctx, 0, vec![], view);
+    assert!(has(&texts, "Count: 3"), "{texts:?}");
+    reload("buttons", &failing_counter());
+    // egui has no pass left to rerun: the frame shows the failed run's widgets, then the last
+    // good version's.
+    let (texts, _, passes) = frame_each(&ctx, 1, vec![], view);
+    assert_eq!(passes, 1);
+    assert!(has(&texts, "partial"), "{texts:?}");
+    assert!(has(&texts, "Count: 3"), "{texts:?}");
+    assert_eq!(
+        texts.iter().filter(|t| *t == "Increment").count(),
+        1,
+        "{texts:?}"
+    );
+    // The next frame skips the failed version.
+    let (texts, _, _) = frame_each(&ctx, 2, vec![], view);
+    assert!(!has(&texts, "partial"), "{texts:?}");
+}

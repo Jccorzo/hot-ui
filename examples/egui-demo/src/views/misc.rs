@@ -17,6 +17,7 @@ fn row(ui: &mut Ui, key: &str, value: f32) {
 }
 
 /// Helpers, sizes, ids, layouts, the context and the visuals.
+#[hot_ui::hot_ui]
 pub fn misc(ui: &mut Ui, names: Vec<String>) {
     section(ui, "sizes", |ui| {
         ui.set_max_width(300.0);

@@ -3,6 +3,7 @@
 use egui::{Color32, RichText, TextStyle};
 
 /// Every way to show text.
+#[hot_ui::hot_ui]
 pub fn text(ui: &mut egui::Ui) {
     ui.heading("Text");
     ui.label("A plain label");

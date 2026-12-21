@@ -3,6 +3,7 @@
 use egui::{CollapsingHeader, Color32, Frame, Grid, Margin, ScrollArea, Stroke};
 
 /// A frame, a scroll area, collapsing headers and a grid.
+#[hot_ui::hot_ui]
 pub fn containers(ui: &mut egui::Ui, rows: usize) {
     Frame::new()
         .fill(Color32::from_rgb(20, 30, 40))
@@ -47,6 +48,7 @@ pub fn containers(ui: &mut egui::Ui, rows: usize) {
 }
 
 /// The values containers hand back: `.inner`, `.response`, the scroll area's output.
+#[hot_ui::hot_ui]
 pub fn container_values(ui: &mut egui::Ui) -> f32 {
     let framed = Frame::new().inner_margin(4).show(ui, |ui| {
         ui.label("x");

@@ -28,20 +28,53 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("values.rs", include_str!("template/values.rs")),
     ("widgets.rs", include_str!("template/widgets.rs")),
     ("containers.rs", include_str!("template/containers.rs")),
+    ("places.rs", include_str!("template/places.rs")),
+    ("windows.rs", include_str!("template/windows.rs")),
+    ("state.rs", include_str!("template/state.rs")),
 ];
 
+/// `bind_egui!`: the whole backend with the engine (`vm`), only the keyed-state helpers and an
+/// empty `install_hot_ui_backend` without it, so views that use them compile in either build.
 pub fn expand_bind_egui(input: TokenStream) -> TokenStream {
     let egui = parse_macro_input!(input as Path);
-    let mut body = TokenStream2::new();
-    for (name, src) in TEMPLATES {
-        match src.parse::<TokenStream2>() {
-            Ok(tokens) => body.extend(tokens),
-            Err(e) => {
-                let msg = format!("hot-ui: the egui bridge template `{name}` does not parse: {e}");
-                return quote! { ::core::compile_error!(#msg); }.into();
+    let body = if cfg!(feature = "vm") {
+        let mut body = TokenStream2::new();
+        for (name, src) in TEMPLATES {
+            match src.parse::<TokenStream2>() {
+                Ok(tokens) => body.extend(tokens),
+                Err(e) => {
+                    let msg =
+                        format!("hot-ui: the egui bridge template `{name}` does not parse: {e}");
+                    return quote! { ::core::compile_error!(#msg); }.into();
+                }
             }
         }
-    }
+        body.extend(dev_glue());
+        body
+    } else {
+        without_engine()
+    };
+    let exports = if cfg!(feature = "dev") {
+        quote! {
+            #[allow(unused_imports)]
+            pub use hot_egui::{
+                hot_state, install_hot_ui_backend, register_host_setup, set_hot_state,
+                start_hot_ui_watcher, EguiBackend,
+            };
+        }
+    } else if cfg!(feature = "vm") {
+        quote! {
+            #[allow(unused_imports)]
+            pub use hot_egui::{
+                hot_state, install_hot_ui_backend, register_host_setup, set_hot_state, EguiBackend,
+            };
+        }
+    } else {
+        quote! {
+            #[allow(unused_imports)]
+            pub use hot_egui::{hot_state, install_hot_ui_backend, set_hot_state};
+        }
+    };
     quote! {
         #[doc(hidden)]
         #[allow(unused_imports)]
@@ -67,8 +100,77 @@ pub fn expand_bind_egui(input: TokenStream) -> TokenStream {
             #body
         }
 
-        #[allow(unused_imports)]
-        pub use hot_egui::{register_host_setup, EguiBackend};
+        #exports
     }
     .into()
+}
+
+/// `install_hot_ui_backend` (registers the runner of `#[hot_ui]` dispatch with `dev`, nothing
+/// without it) and, with `dev`, `start_hot_ui_watcher`.
+fn dev_glue() -> TokenStream2 {
+    if cfg!(feature = "dev") {
+        quote! {
+            /// Registers the egui backend as the runner of `#[hot_ui]` functions taking a
+            /// `&mut egui::Ui` (or an `&egui::Context`, or neither). Safe to call repeatedly,
+            /// and from headless tests: it starts no watcher.
+            pub fn install_hot_ui_backend() {
+                static ONCE: ::std::sync::Once = ::std::sync::Once::new();
+                ONCE.call_once(|| hot_ui::register_backend_runner(EguiBackend::current));
+            }
+
+            /// Installs the backend, starts the background file watcher, and repaints `ctx`
+            /// whenever a watched file was reloaded (egui's `Context` is `Send + Sync`, so the
+            /// watcher thread asks for the repaint itself).
+            pub fn start_hot_ui_watcher(ctx: &__egui::Context, config: hot_ui::WatchConfig) {
+                install_hot_ui_backend();
+                let ctx = ctx.clone();
+                hot_ui::HotRegistry::global().add_wake_handler(::std::sync::Arc::new(
+                    move |_event: hot_ui::HotWakeEvent| ctx.request_repaint(),
+                ));
+                if let ::std::result::Result::Err(err) = hot_ui::start_watching(config) {
+                    eprintln!("[hot-ui] watcher disabled: {err}");
+                }
+            }
+        }
+    } else {
+        quote! {
+            /// Nothing to install without hot-ui's `dev` feature: `#[hot_ui]` functions are the
+            /// compiled functions.
+            pub fn install_hot_ui_backend() {}
+        }
+    }
+}
+
+/// The module without the engine: the keyed-state helpers over egui's own memory.
+fn without_engine() -> TokenStream2 {
+    quote! {
+        /// The value kept under `key` in `ui`'s id scope, or `init` (which is then kept).
+        pub fn hot_state<T>(ui: &__egui::Ui, key: impl ::std::hash::Hash + ::std::fmt::Debug, init: T) -> T
+        where
+            T: hot_ui::HotValue
+                + ::std::clone::Clone
+                + ::std::marker::Send
+                + ::std::marker::Sync
+                + 'static,
+        {
+            let id = ui.make_persistent_id(key);
+            ui.data_mut(|d| d.get_temp_mut_or(id, init).clone())
+        }
+
+        /// Keeps `value` under `key` in `ui`'s id scope.
+        pub fn set_hot_state<T>(ui: &__egui::Ui, key: impl ::std::hash::Hash + ::std::fmt::Debug, value: T)
+        where
+            T: hot_ui::HotValue
+                + ::std::clone::Clone
+                + ::std::marker::Send
+                + ::std::marker::Sync
+                + 'static,
+        {
+            let id = ui.make_persistent_id(key);
+            ui.data_mut(|d| d.insert_temp(id, value));
+        }
+
+        /// Nothing to install without hot-ui's `vm` feature.
+        pub fn install_hot_ui_backend() {}
+    }
 }
