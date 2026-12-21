@@ -115,3 +115,18 @@ fn a_wide_integer_range_reaches_the_host_without_its_numbers() {
         .unwrap_err();
     assert!(d.message.contains("collection length"), "{d}");
 }
+
+#[test]
+fn reversed_and_empty_integer_ranges() {
+    let out = text(
+        r#"pub fn f(ui: &mut Ui) -> String {
+            let mut n = 0;
+            for _ in 10..=0 { n += 1; }
+            for _ in 3..3 { n += 1; }
+            let v: Vec<i64> = (10..0).collect();
+            let r = 10..=0;
+            format!("{} {:?} {} {} {} {}", n, v, r.is_empty(), r.len(), ui.bounds(r.clone()), r.contains(&5))
+        }"#,
+    );
+    assert_eq!(out, "0 [] true 0 10 0 true false");
+}
