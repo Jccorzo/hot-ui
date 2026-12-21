@@ -13,6 +13,18 @@
 //! - `bump(&mut i64)` (a host table function): adds one.
 //! - `ui.edit(|v| ..)`: calls the closure with a place of its own holding 1 and logs what the
 //!   closure left in it.
+//! - `ui.scope(|ui| ..)`: runs the closure at once as part of the run
+//!   (`Ctx::call_closure_in_run`) and passes its error on; `ui.scope_quiet(|ui| ..)` does the
+//!   same but drops the error and returns `()`.
+//! - Backend paths: `kit::Color::RED` and `Color::RED` (the text `"red"`), and the function
+//!   `kit::scale(f64)` (twice its argument), which `known_fns` lists; `kit::Knob::new` is
+//!   `Knob::new`.
+//! - The window is named `Ui` in messages, and only its own methods are near misses.
+//! - `vec2(x, y)` (a host table function): an opaque `V2` that prints with its `Debug`
+//!   (`[x y]`); `size(w, h)` an opaque `Size` that prints with `Debug` and `Display` (`wxh`);
+//!   `blob()` an opaque value that does not print.
+//! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
+//!   text, `start end inclusive`.
 
 #![allow(dead_code)]
 
@@ -47,8 +59,51 @@ impl Imm {
             p.set(HotVal::Int(n + 1));
             Ok(RtVal::Data(HotVal::Unit))
         });
+        t.register_fn("vec2", |args, _ctx| {
+            let f = |i: usize| args.get(i).and_then(RtVal::as_f64).unwrap_or(0.0);
+            Ok(RtVal::Data(HotVal::opaque_debug(V2(f(0), f(1)))))
+        });
+        t.register_fn("size", |args, _ctx| {
+            let f = |i: usize| args.get(i).and_then(RtVal::as_f64).unwrap_or(0.0);
+            Ok(RtVal::Data(HotVal::opaque_display(Size(f(0), f(1)))))
+        });
+        t.register_fn("blob", |_args, _ctx| {
+            Ok(RtVal::Data(HotVal::opaque(V2(0.0, 0.0))))
+        });
+        t.register_fn("bounds", |args, _ctx| {
+            Ok(RtVal::Data(HotVal::str(bounds(args.first())?)))
+        });
         Imm(Rc::new(t))
     }
+}
+
+/// A host value that prints with its `Debug`.
+#[derive(Clone, Copy)]
+pub struct V2(pub f64, pub f64);
+
+impl std::fmt::Debug for V2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{:?} {:?}]", self.0, self.1)
+    }
+}
+
+/// A host value that prints with its `Debug` and its `Display`.
+#[derive(Clone, Copy, Debug)]
+pub struct Size(pub f64, pub f64);
+
+impl std::fmt::Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}", self.0, self.1)
+    }
+}
+
+/// `start end inclusive` of a range argument.
+pub fn bounds(v: Option<&RtVal<Imm>>) -> Result<String, String> {
+    let (s, e, inc) = v
+        .and_then(RtVal::as_hot)
+        .and_then(HotVal::as_range)
+        .ok_or("`bounds` expects a range")?;
+    Ok(format!("{s:?} {e:?} {inc}"))
 }
 
 fn place(args: &[RtVal<Imm>], i: usize, what: &str) -> Result<HotPlace, String> {
@@ -76,7 +131,13 @@ impl UiBackend for Imm {
         _ctx: &mut Ctx<'_, Self>,
     ) -> Result<Option<RtVal<Self>>, String> {
         match path {
-            [k, n] if k == "Knob" && n == "new" => Ok(Some(RtVal::Node(Knob {
+            [kit, f] if kit == "kit" && f == "scale" => Ok(Some(RtVal::Data(HotVal::Float(
+                2.0 * args
+                    .first()
+                    .and_then(RtVal::as_f64)
+                    .ok_or("`scale` expects f64")?,
+            )))),
+            [k, n] | [_, k, n] if k == "Knob" && n == "new" => Ok(Some(RtVal::Node(Knob {
                 place: place(&args, 0, "`Knob::new`")?,
                 step: 1.0,
             }))),
@@ -164,6 +225,17 @@ impl UiBackend for Imm {
                 };
                 ctx.call_closure(&c, vec![RtVal::Window]).map(Some)
             }
+            "scope" | "scope_quiet" => {
+                let Some(RtVal::Closure(c)) = args.pop() else {
+                    return Err("`scope` expects a closure".into());
+                };
+                let out = ctx.call_closure_in_run(&c, vec![RtVal::Window]);
+                if method == "scope_quiet" {
+                    return unit;
+                }
+                out.map(Some)
+            }
+            "bounds" => Ok(Some(RtVal::Data(HotVal::str(bounds(args.first())?)))),
             "label" => {
                 let text = args
                     .first()
@@ -208,6 +280,36 @@ impl UiBackend for Imm {
 
     fn error_element(&self, d: &HotDiagnostic, _: &mut Ctx<'_, Self>) -> String {
         d.one_line()
+    }
+
+    fn path_value(&self, path: &[String]) -> Option<RtVal<Self>> {
+        let p: Vec<&str> = path.iter().map(String::as_str).collect();
+        match p.as_slice() {
+            ["kit", "Color", "RED"] | ["Color", "RED"] => Some(RtVal::Data(HotVal::str("red"))),
+            _ => None,
+        }
+    }
+
+    fn window_type_name(&self) -> &'static str {
+        "Ui"
+    }
+
+    fn known_window_methods(&self) -> Option<Vec<&'static str>> {
+        Some(vec![
+            "checkbox",
+            "text",
+            "add",
+            "group",
+            "label",
+            "edit",
+            "scope",
+            "scope_quiet",
+            "bounds",
+        ])
+    }
+
+    fn known_fns(&self) -> Vec<&'static str> {
+        vec!["kit::scale", "Knob::new", "kit::Knob::new"]
     }
 
     fn known_methods(&self) -> Vec<&'static str> {

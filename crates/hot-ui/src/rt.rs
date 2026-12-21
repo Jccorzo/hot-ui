@@ -4,7 +4,7 @@
 //! An engine provides a [`Runtime`] (its diagnostics, limit checks and closure calls) and gets the
 //! same behaviour, the same messages and the same limits as the other.
 
-use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
+use crate::backend::{HotClosure, RtVal, UiBackend};
 use crate::diag::{closest_match, BinOp, HotDiagnostic, Span};
 use crate::engine::OutsideItem;
 use crate::fmtspec::FmtArg;
@@ -153,7 +153,7 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// The backend of the run.
     fn backend(&self) -> &'a B;
     /// The window and app context of the run.
-    fn ctx(&mut self) -> Ctx<'_, B>;
+    fn ctx(&mut self) -> crate::vm::nested::HostCtx<'_, B>;
     /// The slots the running view was given, when it was given any.
     fn slots(&mut self) -> Option<&mut HotSlots<B::Element>>;
     /// Whether `cx.notify()` ran since the flag was last reset.
@@ -416,6 +416,7 @@ pub(crate) fn ctor_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     } else {
         Ok(None)
     };
+    drop(ctx);
     match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => {
@@ -454,7 +455,42 @@ pub(crate) fn fn_hint<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 .map(String::as_str)
                 .filter(|p| allowed(p, true)),
         );
-    closest_match(typo, candidates).map(|s| format!("Did you mean `{s}(...)`?"))
+    closest_path(typo, candidates).map(|s| format!("Did you mean `{s}(...)`?"))
+}
+
+/// The candidate path nearest `typo`, comparing as many trailing segments as the shorter of the
+/// two has: `egui::Color32::from_rgbx` is near `Color32::from_rgb`, and `Knob::neww` near
+/// `kit::Knob::new`.
+fn closest_path<'c>(typo: &str, candidates: impl IntoIterator<Item = &'c str>) -> Option<&'c str> {
+    fn tail(p: &str, n: usize) -> &str {
+        let mut at = p.len();
+        for _ in 0..n {
+            match p[..at].rfind("::") {
+                Some(i) => at = i,
+                None => return p,
+            }
+        }
+        &p[at + 2..]
+    }
+    let typo_segs = typo.split("::").count();
+    let mut best: Option<(&'c str, usize)> = None;
+    for cand in candidates {
+        let n = typo_segs.min(cand.split("::").count());
+        let (t, c) = (tail(typo, n), tail(cand, n));
+        if t == c {
+            continue;
+        }
+        let max_dist = match t.len() {
+            0..=2 => 1,
+            3..=5 => 2,
+            _ => 3,
+        };
+        let dist = crate::diag::levenshtein(t, c);
+        if dist <= max_dist && best.is_none_or(|(_, d)| dist < d) {
+            best = Some((cand, dist));
+        }
+    }
+    best.map(|(s, _)| s)
 }
 
 /// Calls a closure from outside a run (an event handler, a `.hover` style closure) on the engine
@@ -668,13 +704,26 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
     let backend = rt.backend();
     let mut ctx = rt.ctx();
-    match backend.window_method(method, args, &mut ctx) {
+    let out = backend.window_method(method, args, &mut ctx);
+    drop(ctx);
+    match out {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => rt.err_hint(
-            span,
-            format!("unknown method `.{method}()` on Window"),
-            rt.method_hint(method),
-        ),
+        Ok(None) => {
+            let hint = match backend.known_window_methods() {
+                Some(names) => {
+                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
+                }
+                None => rt.method_hint(method),
+            };
+            rt.err_hint(
+                span,
+                format!(
+                    "unknown method `.{method}()` on {}",
+                    backend.window_type_name()
+                ),
+                hint,
+            )
+        }
         Err(m) => rt.err(span, m),
     }
 }
@@ -691,13 +740,23 @@ pub(crate) fn eval_cx_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
     let backend = rt.backend();
     let mut ctx = rt.ctx();
-    match backend.cx_method(method, args, &mut ctx) {
+    let out = backend.cx_method(method, args, &mut ctx);
+    drop(ctx);
+    match out {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => rt.err_hint(
-            span,
-            format!("unknown method `.{method}()` on App context"),
-            rt.method_hint(method),
-        ),
+        Ok(None) => {
+            let hint = match backend.known_cx_methods() {
+                Some(names) => {
+                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
+                }
+                None => rt.method_hint(method),
+            };
+            rt.err_hint(
+                span,
+                format!("unknown method `.{method}()` on {}", backend.cx_type_name()),
+                hint,
+            )
+        }
         Err(m) => rt.err(span, m),
     }
 }
@@ -1774,9 +1833,9 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     if let Some(host_meth) = backend.host().method_for(&val) {
         if rt.outside_allows(OutsideItem::HostMethod { type_name, method }) {
             let mut ctx = rt.ctx();
-            if let Some(res) = host_meth(&val, method, args, &mut ctx)
-                .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-            {
+            let out = host_meth(&val, method, args, &mut ctx);
+            drop(ctx);
+            if let Some(res) = out.map_err(|m| Flow::Err(rt.diag(span, m, None)))? {
                 return Ok(res);
             }
         }
@@ -1791,10 +1850,9 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     if rt.outside_allows(OutsideItem::ValueMethod { type_name, method }) {
         let backend = rt.backend();
         let mut ctx = rt.ctx();
-        if let Some(res) = backend
-            .value_method(&val, method, args, &mut ctx)
-            .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-        {
+        let out = backend.value_method(&val, method, args, &mut ctx);
+        drop(ctx);
+        if let Some(res) = out.map_err(|m| Flow::Err(rt.diag(span, m, None)))? {
             return Ok(res);
         }
     }

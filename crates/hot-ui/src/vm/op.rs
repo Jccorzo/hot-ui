@@ -94,7 +94,7 @@ ops! {
     MakeRepeat,
     /// Build the struct of struct descriptor `bx`.
     MakeStruct,
-    /// Build a range list with flags `a` (1 start, 2 end, 4 inclusive).
+    /// Build a range value with flags `a` (1 start, 2 end, 4 inclusive).
     MakeRange,
     /// `as` cast to the type named by string `bx`.
     Cast,

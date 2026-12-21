@@ -83,6 +83,9 @@ pub(crate) fn write_display<S: Sink + ?Sized>(v: &HotVal, out: &mut S) -> Result
         }
         HotVal::Char(c) => out.put(c.encode_utf8(&mut [0; 4])),
         HotVal::Str(s) => out.put(s),
+        HotVal::Opaque(o) if o.has_debug() && v.wide_uint().is_none() => {
+            put_fmt(out, format_args!("{}", crate::value::OpaqueText(o, true)))
+        }
         other => match other.wide_uint() {
             Some(u) => put_fmt(out, format_args!("{u}")),
             None => write_debug(other, out),
@@ -171,7 +174,14 @@ fn open<'v, S: Sink + ?Sized>(
         HotVal::Tuple(items) => tuple(out, stack, "", items),
         HotVal::Opt(None) => out.put("None"),
         HotVal::Opt(Some(inner)) => tuple(out, stack, "Some", std::slice::from_ref(&**inner)),
-        HotVal::Struct(st) => named(out, stack, &st.name, &st.fields),
+        HotVal::Struct(st) => match v.as_range() {
+            Some((start, end, inclusive)) => {
+                open(start, out, stack)?;
+                out.put(if inclusive { "..=" } else { ".." })?;
+                open(end, out, stack)
+            }
+            None => named(out, stack, &st.name, &st.fields),
+        },
         HotVal::Enum {
             variant, fields, ..
         } => match fields {
@@ -181,6 +191,9 @@ fn open<'v, S: Sink + ?Sized>(
         },
         HotVal::Opaque(o) => match v.wide_uint() {
             Some(u) => put_fmt(out, format_args!("{u}")),
+            None if o.has_debug() => {
+                put_fmt(out, format_args!("{}", crate::value::OpaqueText(o, false)))
+            }
             None => {
                 out.put("<")?;
                 out.put(o.type_name())?;

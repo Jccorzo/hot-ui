@@ -303,9 +303,56 @@ impl HotVal {
         }
     }
 
+    /// A range value: `start..end`, or `start..=end` when `inclusive`: what guest code's
+    /// `a..b` and `a..=b` evaluate to, integer or float, as a struct named `Range` or
+    /// `RangeInclusive` with the fields `start` and `end`. [`HotVal::as_range`] reads it. Guest
+    /// code that iterates or collects an integer range, or hands it to a built-in method, gets
+    /// its numbers there.
+    pub fn range(start: HotVal, end: HotVal, inclusive: bool) -> Self {
+        let name = if inclusive { "RangeInclusive" } else { "Range" };
+        HotVal::Struct(Rc::new(StructVal::new(
+            name,
+            vec![(Rc::from("start"), start), (Rc::from("end"), end)],
+        )))
+    }
+
+    /// The bounds of a range value ([`HotVal::range`]): `(start, end, inclusive)`, each bound an
+    /// `Int` or a `Float`. `None` for anything else, a struct declared in guest code under the
+    /// same name included.
+    pub fn as_range(&self) -> Option<(&HotVal, &HotVal, bool)> {
+        let HotVal::Struct(st) = self else {
+            return None;
+        };
+        let inclusive = match &*st.name {
+            "Range" => false,
+            "RangeInclusive" => true,
+            _ => return None,
+        };
+        if st.layout().is_some() {
+            return None;
+        }
+        match st.fields.as_slice() {
+            [(a, start), (b, end)] if &**a == "start" && &**b == "end" => {
+                Some((start, end, inclusive))
+            }
+            _ => None,
+        }
+    }
+
     /// An opaque host value.
     pub fn opaque<T: Any + Clone>(v: T) -> Self {
         HotVal::Opaque(OpaqueVal::new(v))
+    }
+
+    /// An opaque host value that prints with its `Debug` (see [`OpaqueVal::with_debug`]).
+    pub fn opaque_debug<T: Any + Clone + fmt::Debug>(v: T) -> Self {
+        HotVal::Opaque(OpaqueVal::with_debug(v))
+    }
+
+    /// An opaque host value that prints with its `Debug` and `Display` (see
+    /// [`OpaqueVal::with_display`]).
+    pub fn opaque_display<T: Any + Clone + fmt::Debug + fmt::Display>(v: T) -> Self {
+        HotVal::Opaque(OpaqueVal::with_display(v))
     }
 
     /// The integer `v`: an `Int` when it fits in `i64`, otherwise the engine's form for an
@@ -575,6 +622,11 @@ impl HotVal {
                 t.finish()
             }
             HotVal::Opt(Some(v)) => f.debug_tuple("Some").field(v).finish(),
+            HotVal::Struct(_) if self.as_range().is_some() => {
+                let (start, end, inclusive) = self.as_range().expect("checked above");
+                let dots = if inclusive { "..=" } else { ".." };
+                write!(f, "{start:#?}{dots}{end:#?}")
+            }
             HotVal::Struct(st) => {
                 let mut s = f.debug_struct(&st.name);
                 for (n, v) in &st.fields {
@@ -657,6 +709,22 @@ pub struct OpaqueVal {
     value: Rc<dyn Any>,
     type_name: &'static str,
     clone_fn: fn(&dyn Any) -> Rc<dyn Any>,
+    /// How the value writes itself for `{:?}` (`false`) and `{}` (`true`), when it can.
+    fmt_fn: Option<FmtFn>,
+}
+
+type FmtFn = fn(&dyn Any, bool, &mut fmt::Formatter<'_>) -> fmt::Result;
+
+/// An opaque value written with its own `Debug` (`{:?}`) or `Display` (`{}`).
+pub(crate) struct OpaqueText<'a>(pub &'a OpaqueVal, pub bool);
+
+impl fmt::Display for OpaqueText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.fmt_fn {
+            Some(write) => write(&*self.0.value, self.1, f),
+            None => write!(f, "<{}>", self.0.type_name),
+        }
+    }
 }
 
 impl OpaqueVal {
@@ -673,7 +741,53 @@ impl OpaqueVal {
             value: Rc::new(v),
             type_name: std::any::type_name::<T>(),
             clone_fn: clone_it::<T>,
+            fmt_fn: None,
         }
+    }
+
+    /// Wraps a host value that guest code prints with its `Debug`: `{:?}` (and `{}`, as for
+    /// any compound value) writes what the compiled code writes, where an [`OpaqueVal::new`]
+    /// value prints as `<type name>`.
+    pub fn with_debug<T: Any + Clone + fmt::Debug>(v: T) -> Self {
+        fn write<T: Any + fmt::Debug>(
+            v: &dyn Any,
+            _display: bool,
+            f: &mut fmt::Formatter<'_>,
+        ) -> fmt::Result {
+            match v.downcast_ref::<T>() {
+                Some(v) => fmt::Debug::fmt(v, f),
+                None => Ok(()),
+            }
+        }
+        OpaqueVal {
+            fmt_fn: Some(write::<T>),
+            ..OpaqueVal::new(v)
+        }
+    }
+
+    /// Wraps a host value that guest code prints with its `Debug` (`{:?}`) and its `Display`
+    /// (`{}`).
+    pub fn with_display<T: Any + Clone + fmt::Debug + fmt::Display>(v: T) -> Self {
+        fn write<T: Any + fmt::Debug + fmt::Display>(
+            v: &dyn Any,
+            display: bool,
+            f: &mut fmt::Formatter<'_>,
+        ) -> fmt::Result {
+            match v.downcast_ref::<T>() {
+                Some(v) if display => fmt::Display::fmt(v, f),
+                Some(v) => fmt::Debug::fmt(v, f),
+                None => Ok(()),
+            }
+        }
+        OpaqueVal {
+            fmt_fn: Some(write::<T>),
+            ..OpaqueVal::new(v)
+        }
+    }
+
+    /// Whether the value prints with its own `Debug` ([`OpaqueVal::with_debug`]).
+    pub fn has_debug(&self) -> bool {
+        self.fmt_fn.is_some()
     }
 
     /// The value, when it is a `T`.
@@ -713,6 +827,7 @@ impl OpaqueVal {
             value: (self.clone_fn)(&*self.value),
             type_name: self.type_name,
             clone_fn: self.clone_fn,
+            fmt_fn: self.fmt_fn,
         }
     }
 }
@@ -987,6 +1102,16 @@ impl<T: HotValue, const N: usize> HotValue for [T; N] {
     fn to_hot(&self) -> HotVal {
         HotVal::list(self.iter().map(HotValue::to_hot).collect())
     }
+    /// A list of exactly `N` elements.
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::List(items) if items.len() == N => {
+                let items: Vec<T> = items.iter().map(T::from_hot).collect::<Option<_>>()?;
+                items.try_into().ok()
+            }
+            _ => None,
+        }
+    }
 }
 
 macro_rules! tuple_value {
@@ -997,7 +1122,9 @@ macro_rules! tuple_value {
             }
             fn from_hot(v: &HotVal) -> Option<Self> {
                 match v {
-                    HotVal::Tuple(items) => Some(($($name::from_hot(items.get($idx)?)?,)+)),
+                    HotVal::Tuple(items) if items.len() == [$($idx),+].len() => {
+                        Some(($($name::from_hot(items.get($idx)?)?,)+))
+                    }
                     _ => None,
                 }
             }

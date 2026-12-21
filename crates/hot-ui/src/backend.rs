@@ -275,6 +275,29 @@ pub trait UiBackend: Clone + 'static {
     /// check a reloaded file before it is used).
     fn known_methods(&self) -> Vec<&'static str>;
 
+    /// The name of the window type in diagnostics ("unknown method `.foo()` on Window"):
+    /// `"Ui"` for a toolkit whose window parameter is its `Ui`. The default is `"Window"`.
+    fn window_type_name(&self) -> &'static str {
+        "Window"
+    }
+
+    /// The name of the app context type in diagnostics. The default is `"App context"`.
+    fn cx_type_name(&self) -> &'static str {
+        "App context"
+    }
+
+    /// The methods of the window, for the "did you mean" hint of a window method the backend
+    /// does not have: only these are offered. `None` (the default) offers
+    /// [`UiBackend::known_methods`] and the built-in methods, as before.
+    fn known_window_methods(&self) -> Option<Vec<&'static str>> {
+        None
+    }
+
+    /// The methods of the app context, as [`UiBackend::known_window_methods`].
+    fn known_cx_methods(&self) -> Option<Vec<&'static str>> {
+        None
+    }
+
     /// Every function path the backend knows, joined with `::` (`div`, `Button::new`).
     fn known_fns(&self) -> Vec<&'static str> {
         Vec::new()
@@ -341,6 +364,47 @@ impl<'a, B: UiBackend> Ctx<'a, B> {
             self.cx,
         )
     }
+}
+
+impl<'a, B: UiBackend> Ctx<'a, B> {
+    /// Calls an interpreted closure at once, as part of the run that made this host call (a
+    /// container's `|ui| ..` body): see [`call_closure_in_run`].
+    pub fn call_closure_in_run(
+        &mut self,
+        closure: &HotClosure<B>,
+        args: Vec<RtVal<B>>,
+    ) -> Result<RtVal<B>, String> {
+        call_closure_in_run(
+            self.backend,
+            closure,
+            args,
+            self.window.as_deref_mut(),
+            self.cx,
+        )
+    }
+}
+
+/// Calls an interpreted closure at once, as part of the run whose host call is running it (the
+/// body of a container, `ui.horizontal(|ui| ..)`), with `window` and `cx`.
+///
+/// The closure goes on from the run: from its call depth and the native stack it has used
+/// ([`crate::EvalLimits::max_call_depth`]), and it draws on the run's fuel. When it fails, the
+/// `Err` is the diagnostic as one line, and nothing is recorded: the host returns an error
+/// (any `Err`; or it goes on, and the run stops at its next fuel check, a call or a loop
+/// iteration, or at its end) and the run fails with the
+/// closure's own diagnostic (its file, line, column, message and hint), reported once, as the
+/// run's failure.
+///
+/// Called outside a host call of a run (from a listener after the run), it is
+/// [`invoke_event_closure`]: one callback run, whose failure is recorded.
+pub fn call_closure_in_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, String> {
+    crate::vm::call_closure_in_run(backend, closure, args, window, cx)
 }
 
 /// An interpreted closure: its compiled body, the version of the module it was created in, and
@@ -424,6 +488,9 @@ pub struct HotPlace {
     inner: Rc<PlaceCell>,
 }
 
+/// Where a write to a place also goes (see `PlaceCell::forward`).
+type PlaceForward = Box<dyn Fn(&HotVal)>;
+
 struct PlaceCell {
     /// The value when the place was made: what the accessors that lend plain data
     /// ([`RtVal::as_hot`], [`Args::hot`]) read.
@@ -431,6 +498,9 @@ struct PlaceCell {
     value: std::cell::RefCell<HotVal>,
     /// Written by [`HotPlace::set`] since the interpreter last took the value.
     dirty: std::cell::Cell<bool>,
+    /// Where a write goes once the frame that handed the place out has returned while a host
+    /// still holds it (a widget built in a helper or a closure, added later).
+    forward: std::cell::RefCell<Option<PlaceForward>>,
 }
 
 impl HotPlace {
@@ -440,6 +510,7 @@ impl HotPlace {
             inner: Rc::new(PlaceCell {
                 value: std::cell::RefCell::new(value.clone()),
                 dirty: std::cell::Cell::new(false),
+                forward: std::cell::RefCell::new(None),
                 seen: value,
             }),
         }
@@ -452,8 +523,16 @@ impl HotPlace {
 
     /// Writes `value` to the place.
     pub fn set(&self, value: HotVal) {
+        if let Some(f) = &*self.inner.forward.borrow() {
+            f(&value);
+        }
         *self.inner.value.borrow_mut() = value;
         self.inner.dirty.set(true);
+    }
+
+    /// From now on a write also goes to `to` (see `PlaceCell::forward`).
+    pub(crate) fn forward(&self, to: PlaceForward) {
+        *self.inner.forward.borrow_mut() = Some(to);
     }
 
     /// The value when the place was made (what [`RtVal::as_hot`] lends).

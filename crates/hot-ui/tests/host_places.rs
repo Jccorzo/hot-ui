@@ -356,3 +356,137 @@ pub fn spins(ui: &mut Ui, state: &mut State) {
         assert_eq!(field(&state, "count"), &HotVal::Int(0), "{f}");
     }
 }
+
+#[test]
+fn a_mut_parameter_passed_on_as_it_is_is_the_same_place() {
+    let e = engine(
+        r#"
+fn flip(ui: &mut Ui, open: &mut bool) {
+    ui.checkbox(open, "open");
+}
+fn edit_name(ui: &mut Ui, name: &mut String) {
+    ui.text(name);
+    ui.label(name);
+}
+fn inner(ui: &mut Ui, s: &mut State) {
+    edit_name(ui, &mut s.name);
+    bump(&mut s.count);
+}
+fn count(n: &mut i64) {
+    bump(n);
+    bump(n);
+}
+pub fn f(ui: &mut Ui, state: &mut State) -> i64 {
+    flip(ui, &mut state.on);
+    inner(ui, state);
+    count(&mut state.count);
+    ui.group(|ui| {
+        edit_name(ui, &mut state.items[1].name);
+        ui.group(|ui| flip(ui, &mut state.items[0].on));
+    });
+    let mut k = 1;
+    count(&mut k);
+    k
+}
+pub fn g(ui: &mut Ui, state: &mut State) {
+    ui.text(&mut state.name);
+    bump(&mut state.count);
+    flip(ui, &mut state.on);
+    count(&mut state.count);
+}
+"#,
+    );
+    let (out, state, log) = run(&e, "f");
+    assert_eq!(out, HotVal::Int(3));
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+    assert_eq!(field(&state, "count"), &HotVal::Int(3));
+    assert_eq!(field(&state, "items.1.name"), &HotVal::str("y+"));
+    assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
+    assert_eq!(log, vec!["checkbox open", "a+", "y+", "checkbox open"]);
+    let (_, state, _) = run(&e, "g");
+    assert_eq!(field(&state, "count"), &HotVal::Int(3));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+}
+
+#[test]
+fn a_closure_parameter_given_a_place_is_passed_on_as_one() {
+    let e = engine(
+        r#"
+pub fn f(ui: &mut Ui, state: &mut State) {
+    ui.edit(|v| {
+        bump(v);
+        bump(v);
+    });
+    ui.edit(|v: &mut i64| bump(v));
+    let add = |n: i64| n + 1;
+    state.count = add(state.count);
+    let xs = vec![1, 2];
+    let ys: Vec<i64> = xs.iter().map(|x| add(*x)).collect();
+    state.count += ys[1];
+}
+"#,
+    );
+    let (_, state, log) = run(&e, "f");
+    assert_eq!(log, vec!["edited 3", "edited 2"]);
+    assert_eq!(field(&state, "count"), &HotVal::Int(4));
+}
+
+#[test]
+fn a_mut_parameter_through_closures_and_helpers_reaches_a_host_widget() {
+    let e = engine(
+        r#"
+fn row(ui: &mut Ui, s: &mut State) { ui.checkbox(&mut s.on, "on"); }
+fn rename(ui: &mut Ui, name: &mut String) { ui.text(name); }
+fn count(n: &mut i64) { bump(n); }
+fn panel(ui: &mut Ui, s: &mut State) {
+    ui.group(|ui| row(ui, s));
+    ui.group(|ui| ui.group(|ui| rename(ui, &mut s.name)));
+    let mut again = || count(&mut s.count);
+    again();
+    again();
+}
+pub fn view(ui: &mut Ui, state: &mut State) -> (bool, i64) {
+    ui.group(|ui| panel(ui, state));
+    (state.on, state.count)
+}
+"#,
+    );
+    let (out, state, log) = run(&e, "view");
+    assert_eq!(out, HotVal::tuple(vec![HotVal::Bool(true), HotVal::Int(2)]));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+    assert_eq!(log, vec!["checkbox on"]);
+}
+
+#[test]
+fn a_widget_outlives_the_frames_that_built_it() {
+    let e = engine(
+        r#"
+fn knob(v: &mut f64) -> Knob { Knob::new(v).step(2.0) }
+fn knob_of(s: &mut State) -> Knob { knob(&mut s.v) }
+fn local_knob() -> Knob { let mut gone = 0.0; Knob::new(&mut gone) }
+pub fn view(ui: &mut Ui, state: &mut State) -> (f64, f64, f64) {
+    ui.add(knob_of(state));
+    let mut mine = init();
+    let k = knob_of(&mut mine);
+    ui.add(k);
+    let mut x = 0.5;
+    let make = || Knob::new(&mut x);
+    let k = make();
+    ui.add(k);
+    ui.add(local_knob());
+    (state.v, mine.v, x)
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![
+            HotVal::Float(3.0),
+            HotVal::Float(3.0),
+            HotVal::Float(1.5)
+        ])
+    );
+    assert_eq!(field(&state, "v"), &HotVal::Float(3.0));
+}

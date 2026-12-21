@@ -15,7 +15,9 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod coro;
+mod edit;
 pub(crate) mod link;
+pub(crate) mod nested;
 #[doc(hidden)]
 pub mod op;
 pub(crate) mod slot;
@@ -48,6 +50,7 @@ use crate::slots::HotSlots;
 use crate::text::{self, Bounded, Sink, Stop};
 use crate::types::TypeRegistry;
 use crate::value::{EnumFields, HotVal, StructVal};
+use nested::HostCtx;
 use op::{a_of, bx_of, op_of, Op};
 
 /// How much native stack nested runs (closures called by builtin methods) may use.
@@ -529,6 +532,8 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     cell_stash: Vec<(usize, Option<slot::Cell<B>>)>,
     /// Whether the arguments on top of the stack are, or may hold, places.
     arg_places: ArgPlaces,
+    /// A run nested in one of this run's host calls failed with this: the run fails with it.
+    nested_fail: Cell<Option<Box<HotDiagnostic>>>,
 }
 
 /// What the arguments of the call about to be made have to do with places.
@@ -589,6 +594,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             _copies: nest::CopyCount::start(),
             cell_stash: Vec::new(),
             arg_places: ArgPlaces::None,
+            nested_fail: Cell::new(None),
         }
     }
 
@@ -646,6 +652,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     fn mk_diag(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> HotDiagnostic {
+        if let Some(d) = self.nested_fail.take() {
+            return *d;
+        }
         HotDiagnostic {
             file: self.cur_file().to_path_buf(),
             line: span.line,
@@ -660,6 +669,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     fn limit(&self, e: HotEvalError) -> Flow {
+        if let Some(d) = self.nested_fail.take() {
+            return Flow::Err(*d);
+        }
         Flow::Err(e.to_diagnostic(&self.cur_file()))
     }
 
@@ -1113,6 +1125,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
+    /// The end of a run: a run nested in one of its host calls that failed while the host went
+    /// on fails the run, with its own diagnostic.
+    fn settle(&self, res: EResult<RtVal<B>>) -> EResult<RtVal<B>> {
+        match (res, self.nested_fail.take()) {
+            (Err(Flow::Suspend(f)), None) => Err(Flow::Suspend(f)),
+            (res, None) => res,
+            (_, Some(d)) => Err(Flow::Err(*d)),
+        }
+    }
+
     /// Runs a closure to completion from native code (a builtin method or a backend callback).
     fn run_closure_nested(
         &mut self,
@@ -1360,7 +1382,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::Path => {
                         let span = proto.span_at(pc - 1);
-                        match self.path_value(&module, &proto.paths[bx], span)? {
+                        match self.path_value(
+                            &module,
+                            &proto.paths[bx],
+                            &proto.path_routes[bx],
+                            span,
+                        )? {
                             PathOut::Value(v) => self.push(v),
                             PathOut::Frame(m, p) => {
                                 self.frames[fi].pc = pc;
@@ -1431,13 +1458,27 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 window,
                                 cx,
                                 backend,
+                                fuel,
+                                heap,
+                                kind,
+                                depth,
+                                stack_base,
+                                nested_fail,
                                 ..
                             } = self;
-                            let mut ctx = Ctx {
-                                window: window.as_deref_mut(),
-                                cx: &mut **cx,
-                                backend: *backend,
-                            };
+                            let mut ctx = HostCtx::new(
+                                Ctx {
+                                    window: window.as_deref_mut(),
+                                    cx: &mut **cx,
+                                    backend: *backend,
+                                },
+                                fuel,
+                                heap,
+                                *kind,
+                                *depth,
+                                *stack_base,
+                                nested_fail,
+                            );
                             let id = desc.id.get::<B>(|| backend.fn_id(&desc.path));
                             let out = backend.fn_call(
                                 &desc.path,
@@ -1445,6 +1486,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 &mut Args::slots(&mut stack[at..]),
                                 &mut ctx,
                             );
+                            drop(ctx);
                             self.stack.truncate(at);
                             match out {
                                 Ok(Some(v)) => {
@@ -1456,7 +1498,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 Err(m) => return self.fail(span, m),
                             }
                         }
-                        let args = self.pop_n(argc);
+                        let mut args = self.pop_n(argc);
+                        if crate::compiler::codegen::builtin_path(&desc.path) {
+                            args = self.unrange(args, span)?;
+                        }
                         let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
                             Ok(v) => {
                                 self.nest_rt(&v, 0, false, span)?;
@@ -1526,25 +1571,41 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 window,
                                 cx,
                                 backend,
+                                fuel,
+                                heap,
+                                kind,
+                                depth,
+                                stack_base,
+                                nested_fail,
                                 ..
                             } = self;
                             let (recv, rest) = stack.split_at_mut(recv_ix + 1);
                             let Slot::Node(node) = &mut recv[recv_ix] else {
                                 unreachable!("checked above")
                             };
-                            let mut ctx = Ctx {
-                                window: window.as_deref_mut(),
-                                cx: &mut **cx,
-                                backend: *backend,
-                            };
+                            let mut ctx = HostCtx::new(
+                                Ctx {
+                                    window: window.as_deref_mut(),
+                                    cx: &mut **cx,
+                                    backend: *backend,
+                                },
+                                fuel,
+                                heap,
+                                *kind,
+                                *depth,
+                                *stack_base,
+                                nested_fail,
+                            );
                             let id = desc.id.get::<B>(|| backend.method_id(&desc.name));
-                            match backend.node_call(
+                            let out = backend.node_call(
                                 node,
                                 &desc.name,
                                 id,
                                 &mut Args::slots(rest),
                                 &mut ctx,
-                            ) {
+                            );
+                            drop(ctx);
+                            match out {
                                 Ok(NodeCall::Applied) => {
                                     self.stack.truncate(recv_ix + 1);
                                     self.in_place_hits += 1;
@@ -1736,14 +1797,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.push(v);
                     }
                     Op::MakeRange => {
+                        // A range is its bounds: what guest code iterates or collects is made
+                        // from them there, and a host reads them.
                         let span = proto.span_at(pc - 1);
-                        let end = self.pop_i128() + i128::from(a & 4 != 0);
-                        let start = if a & 1 != 0 { self.pop_i128() } else { 0 };
-                        let count = (end - start).max(0);
-                        self.vm_check_len(count as u128, span)?;
-                        self.alloc(count as usize * 16, span)?;
-                        let out: Vec<HotVal> = (start..end).map(rt::int_val).collect();
-                        self.push(RtVal::Data(HotVal::list(out)));
+                        let end = self.pop();
+                        let start = if a & 1 != 0 { Some(self.pop()) } else { None };
+                        let v = self.range_value(start, end, a & 4 != 0, span)?;
+                        self.push(RtVal::Data(v));
                     }
                     Op::Cast => {
                         let span = proto.span_at(pc - 1);
@@ -1867,6 +1927,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         if a == 0 {
                             let v = self.pop();
+                            if let Some((start, end, inclusive)) =
+                                v.as_hot().and_then(HotVal::as_range)
+                            {
+                                let (Some(s), Some(e)) = (start.int_value(), end.int_value())
+                                else {
+                                    return self
+                                        .fail(span, "`for` cannot step through a float range");
+                                };
+                                self.iters.push(Iter::Range(s, e + i128::from(inclusive)));
+                                continue;
+                            }
                             let Some(items) = rt::into_rt_vec(v) else {
                                 return self.fail(span, "`for` expects a list or range");
                             };
@@ -1963,17 +2034,33 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             window,
                             cx,
                             backend,
+                            fuel,
+                            heap,
+                            kind,
+                            depth,
+                            stack_base,
+                            nested_fail,
                             ..
                         } = self;
                         let Some(Slot::Node(node)) = stack.last_mut() else {
                             unreachable!("checked above")
                         };
-                        let mut ctx = Ctx {
-                            window: window.as_deref_mut(),
-                            cx: &mut **cx,
-                            backend: *backend,
-                        };
-                        match backend.apply_style_batch(node, &f.batch, &mut ctx) {
+                        let mut ctx = HostCtx::new(
+                            Ctx {
+                                window: window.as_deref_mut(),
+                                cx: &mut **cx,
+                                backend: *backend,
+                            },
+                            fuel,
+                            heap,
+                            *kind,
+                            *depth,
+                            *stack_base,
+                            nested_fail,
+                        );
+                        let out = backend.apply_style_batch(node, &f.batch, &mut ctx);
+                        drop(ctx);
+                        match out {
                             Ok(true) => {
                                 self.fused += u64::from(f.calls);
                                 self.batches += 1;
@@ -2255,6 +2342,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let Some(extra) = self.frames[fi].extra.as_mut() else {
             return Ok(());
         };
+        let held = std::mem::take(&mut extra.pending);
+        if !held.is_empty() {
+            self.outlive_frame(fi, held);
+        }
+        let Some(extra) = self.frames[fi].extra.as_mut() else {
+            return Ok(());
+        };
         for (slot, place) in std::mem::take(&mut extra.params) {
             let v = match &self.stack[base + slot as usize] {
                 Slot::Cell(c) => c.borrow().try_clone(),
@@ -2265,6 +2359,69 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         Ok(())
+    }
+
+    /// Places frame `fi` handed out that a host still holds as the frame returns (a widget built
+    /// in a helper, `Knob::new(&mut s.v)`, added by the caller): a later write goes where the
+    /// place is still there. Below a `&mut` parameter the caller passed a local for, the place
+    /// moves to the caller's frame, on that local; below a parameter passed as a place, or a
+    /// variable shared with a closure (a cell), a write goes to that place or cell when the host
+    /// makes it. Below a local of the frame alone, the place is gone with it (in Rust it could
+    /// not outlive the frame), and a write goes nowhere.
+    #[cold]
+    fn outlive_frame(&mut self, fi: usize, held: Vec<Pending>) {
+        let base = self.frames[fi].base;
+        for p in held {
+            if let Some(&(c, _)) = self.frames[fi].writeback.iter().find(|(_, s)| *s == p.root) {
+                if fi > 0 {
+                    // The caller passed a place below one of its locals (`knob(&mut s.v)`)
+                    // through a slot that holds it for the call: the place is that one.
+                    let caller = &self.frames[fi - 1];
+                    let proto = caller.proto.clone();
+                    let moved = match proto.places.iter().find(|pd| pd.held == c) {
+                        Some(pd) => Pending {
+                            root: pd.root,
+                            steps: self.place_steps(pd, caller.base, p.steps.into_vec()),
+                            place: p.place,
+                        },
+                        None => Pending { root: c, ..p },
+                    };
+                    self.frames[fi - 1]
+                        .extra
+                        .get_or_insert_with(Box::default)
+                        .pending
+                        .push(moved);
+                }
+                continue;
+            }
+            let param = self.frames[fi].extra.as_ref().and_then(|e| {
+                e.params
+                    .iter()
+                    .find(|(s, _)| *s == p.root)
+                    .map(|(_, place)| place.clone())
+            });
+            let steps: Rc<[Step]> = Rc::from(p.steps);
+            if let Some(outer) = param {
+                p.place.forward(Box::new(move |v: &HotVal| {
+                    let mut at: Slot<B> = Slot::Data(outer.get());
+                    if write_local(&mut at, &steps, v.clone()).is_ok() {
+                        if let Ok(h) = at.into_rt().into_hot() {
+                            outer.set(h);
+                        }
+                    }
+                }));
+                continue;
+            }
+            if let Slot::Cell(c) = &self.stack[base + p.root as usize] {
+                let c = c.clone();
+                p.place.forward(Box::new(move |v: &HotVal| {
+                    // A cell the run is changing right now is left as it is.
+                    if c.try_borrow_mut().is_ok() {
+                        let _ = write_local(&mut Slot::<B>::Cell(c.clone()), &steps, v.clone());
+                    }
+                }));
+            }
+        }
     }
 
     /// [`Op::Flush`]: what host calls wrote through the places the top frame handed over goes to
@@ -2368,32 +2525,32 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 continue;
             };
             // A reference to something that is not data (an element) is passed as it is.
+            let Slot::Data(_) = slot else {
+                continue;
+            };
+            if let MutTo::IfPlace(p) = m.to {
+                let fi = self.frames.len() - 1;
+                let given = self.frames[fi]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|e| e.params.iter().any(|(s, _)| *s == p));
+                if !given {
+                    continue;
+                }
+            }
+            let Some(slot) = self.stack.get_mut(at + m.at as usize) else {
+                continue;
+            };
             let Slot::Data(v) = slot else {
                 continue;
             };
             let place = HotPlace::new(std::mem::replace(v, HotVal::Unit));
             *slot = Slot::Other(Box::new(RtVal::MutRef(place.clone())));
             let (root, steps) = match &m.to {
-                MutTo::Local(s) => (*s, Box::default()),
+                MutTo::Local(s) | MutTo::IfPlace(s) => (*s, Box::default()),
                 MutTo::Place(ix) => {
                     let pd = &proto.places[*ix as usize];
-                    let mut steps = Vec::with_capacity(pd.steps.len());
-                    for step in pd.steps.iter() {
-                        steps.push(match step {
-                            PlaceStep::Field(name, _) => Step::Field(name.clone()),
-                            PlaceStep::Index(s) => {
-                                let ix = match &self.stack[base + *s as usize] {
-                                    Slot::Data(h) => h.int_value(),
-                                    _ => None,
-                                };
-                                Step::Index(
-                                    ix.and_then(|i| usize::try_from(i).ok())
-                                        .unwrap_or(usize::MAX),
-                                )
-                            }
-                        });
-                    }
-                    (pd.root, steps.into_boxed_slice())
+                    (pd.root, self.place_steps(pd, base, Vec::new()))
                 }
                 MutTo::Temp => continue,
             };
@@ -2405,6 +2562,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 .push(Pending { place, root, steps });
         }
         self.arg_places = ArgPlaces::Adopt;
+    }
+
+    /// The steps of place `pd` of the frame at `base` as they are now (its indexes read from
+    /// their slots), then `then`.
+    fn place_steps(&self, pd: &PlaceDesc, base: usize, then: Vec<Step>) -> Box<[Step]> {
+        let mut steps = Vec::with_capacity(pd.steps.len() + then.len());
+        for step in pd.steps.iter() {
+            steps.push(match step {
+                PlaceStep::Field(name, _) => Step::Field(name.clone()),
+                PlaceStep::Index(s) => {
+                    let ix = match &self.stack[base + *s as usize] {
+                        Slot::Data(h) => h.int_value(),
+                        _ => None,
+                    };
+                    Step::Index(
+                        ix.and_then(|i| usize::try_from(i).ok())
+                            .unwrap_or(usize::MAX),
+                    )
+                }
+            });
+        }
+        steps.extend(then);
+        steps.into_boxed_slice()
     }
 
     #[inline]
@@ -2437,6 +2617,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     /// The integer on top of the stack (an `ExpectInt` checked it), at its full value.
+    /// A range value ([`HotVal::range`]): what a range with a float bound, or a range a host may
+    /// read, evaluates to.
+    #[cold]
+    #[inline(never)]
+    fn range_value(
+        &mut self,
+        start: Option<RtVal<B>>,
+        end: RtVal<B>,
+        inclusive: bool,
+        span: Span,
+    ) -> EResult<HotVal> {
+        let num = |v: &RtVal<B>| {
+            v.as_hot()
+                .filter(|h| h.int_value().is_some() || matches!(h, HotVal::Float(_)))
+                .cloned()
+        };
+        let Some(end_v) = num(&end) else {
+            return self.fail(span, "range end must be a number");
+        };
+        let start_v = match &start {
+            Some(s) => match num(s) {
+                Some(v) => v,
+                None => return self.fail(span, "range start must be a number"),
+            },
+            None if matches!(end_v, HotVal::Float(_)) => {
+                return self.fail(span, "a float range needs a start (`0.0..x`)")
+            }
+            None => HotVal::Int(0),
+        };
+        if matches!(start_v, HotVal::Float(_)) != matches!(end_v, HotVal::Float(_)) {
+            return self.fail(
+                span,
+                "range bounds must be the same type: both integers or both floats",
+            );
+        }
+        self.alloc(64, span)?;
+        Ok(HotVal::range(start_v, end_v, inclusive))
+    }
+
     fn pop_i128(&mut self) -> i128 {
         self.pop()
             .as_hot()
@@ -2528,33 +2747,84 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         &mut self,
         module: &Rc<VmModule>,
         segs: &[String],
+        routes: &crate::compiler::RouteCache,
         span: Span,
     ) -> EResult<PathOut<B>> {
+        let key = self.route_key(module);
+        if let Some(route) = key.and_then(|k| routes.get(k)) {
+            match route.downcast_ref::<ValueRoute>() {
+                Some(ValueRoute::Value(v)) => return Ok(PathOut::Value(RtVal::Data(v.clone()))),
+                Some(ValueRoute::Backend(path)) => {
+                    if let Some(v) = self.backend.path_value(path) {
+                        return Ok(PathOut::Value(v));
+                    }
+                }
+                None => {}
+            }
+        }
+        let (out, route) = self.path_value_slow(module, segs, span)?;
+        if let (Some(k), Some(route)) = (key, route) {
+            routes.set(k, Rc::new(route));
+        }
+        Ok(out)
+    }
+
+    /// What a link epoch, host table, outside filter and backend type keep the host's answer
+    /// for (see [`crate::compiler::RouteCache`]); `None` for a watched file, whose names the
+    /// registry resolves.
+    #[inline]
+    fn route_key(&self, module: &VmModule) -> Option<crate::compiler::RouteKey> {
+        let shared = module.engine();
+        #[cfg(feature = "dev")]
+        if shared.as_ref().is_some_and(|s| s.is_registry()) {
+            return None;
+        }
+        Some((
+            shared.map_or(0, |s| s.link_epoch.get()) + 1,
+            self.backend.host().stamp(),
+            module.outside.gen(),
+            std::any::TypeId::of::<B>(),
+        ))
+    }
+
+    /// [`Vm::path_value`], and how the host answered it when nothing in the engine did.
+    fn path_value_slow(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<(PathOut<B>, Option<ValueRoute>)> {
         if (segs.len() == 1 && segs[0] == "None")
             || (segs.len() == 2 && segs[0] == "Option" && segs[1] == "None")
         {
-            return Ok(PathOut::Value(RtVal::Data(HotVal::none())));
+            return Ok((PathOut::Value(RtVal::Data(HotVal::none())), None));
         }
         if let Some(out) = self.scope_const(module, segs, span)? {
-            return Ok(out);
+            return Ok((out, None));
+        }
+        if let Some(v) = edit::ordering_const(segs) {
+            return Ok((PathOut::Value(RtVal::Data(v)), None));
         }
         if let Some(v) = rt::int_type_const(segs) {
             return match v {
-                Ok(v) => Ok(PathOut::Value(RtVal::Data(v))),
+                Ok(v) => Ok((PathOut::Value(RtVal::Data(v)), None)),
                 Err(m) => self.fail(span, m),
             };
         }
         // As for calls: what the engine names first, then the host, for a path nothing in the
         // engine names, at a registered path that agrees with it (see `HostTable::register_fn`).
         let (outside, failed) = match self.linked_const(module, segs, span)? {
-            ConstOut::Found(out) => return Ok(out),
+            ConstOut::Found(out) => return Ok((out, None)),
             ConstOut::Failed(why) => (None, Some(why)),
             ConstOut::Unknown(out) => (Some(out), None),
         };
         let allow = module.outside.host_consts();
         let vis = visible(&allow);
         if let Some(v) = self.backend.host().exact_const(segs, vis) {
-            return Ok(PathOut::Value(RtVal::Data(v)));
+            return Ok((
+                PathOut::Value(RtVal::Data(v.clone())),
+                Some(ValueRoute::Value(v)),
+            ));
         }
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
@@ -2566,7 +2836,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             .host()
             .lookup_const(&outside.path, import.is_none(), vis)
         {
-            HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+            HostLookup::Found(v) => {
+                return Ok((
+                    PathOut::Value(RtVal::Data(v.clone())),
+                    Some(ValueRoute::Value(v)),
+                ))
+            }
             HostLookup::Ambiguous(paths) => {
                 return self.fail(span, ambiguous_host("const", &outside.path, &paths))
             }
@@ -2575,7 +2850,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         #[cfg(feature = "dev")]
         if let Some(path) = self.reexported(module, segs, &outside) {
             match self.backend.host().lookup_const(&path, false, vis) {
-                HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+                HostLookup::Found(v) => return Ok((PathOut::Value(RtVal::Data(v)), None)),
                 HostLookup::Ambiguous(paths) => {
                     return self.fail(span, ambiguous_host("const", &path, &paths))
                 }
@@ -2584,35 +2859,78 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         if import.is_none() && Self::backend_value_allowed(&module.outside, segs) {
             if let Some(v) = self.backend.path_value(segs) {
-                return Ok(PathOut::Value(v));
+                return Ok((PathOut::Value(v), Some(ValueRoute::Backend(Rc::from(segs)))));
+            }
+        }
+        // An imported name: the backend's own paths, at the path it stands for, then without its
+        // leading segments, down to as many as were written.
+        if import.is_some() {
+            for cand in backend_candidates(module, &outside.path, segs.len()) {
+                if Self::backend_value_allowed(&module.outside, cand) {
+                    if let Some(v) = self.backend.path_value(cand) {
+                        return Ok((PathOut::Value(v), Some(ValueRoute::Backend(Rc::from(cand)))));
+                    }
+                }
             }
         }
         if let Some(out) = self.scope_const_by_suffix(module, segs, span)? {
-            return Ok(out);
+            return Ok((out, None));
         }
         let upper = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
         // A capitalized name read as a unit variant of a type the engine does not know, unless
         // a `use` says where it comes from.
         if import.is_none() {
-            if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
-                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                    &segs[segs.len() - 2],
-                    &segs[segs.len() - 1],
-                ))));
-            }
-            if segs.len() == 1 && upper(&segs[0]) {
-                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                    "", &segs[0],
-                ))));
+            let ty = match segs {
+                [.., ty, v] if upper(v) => Some(ty.as_str()),
+                [v] if upper(v) => Some(""),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                let v = HotVal::unit_variant(ty, &segs[segs.len() - 1]);
+                return Ok((
+                    PathOut::Value(RtVal::Data(v.clone())),
+                    Some(ValueRoute::Value(v)),
+                ));
             }
         }
         let shown = segs.join("::");
         let (message, hint) = unknown_item("variable or path", &shown, &near);
         let hint = match import {
-            Some((written, path)) => Some(import_hint(&written, &path)),
+            Some((written, path)) => Some(self.import_hint(module, &written, &path, false)),
             None => join_hints(hint, link::glob_note(module, segs)),
         };
         Err(Flow::Err(self.mk_diag(span, message, hint)))
+    }
+
+    /// The hint for an imported name that nothing answers: when the backend or the host has
+    /// other items under the import's first segment (a host crate, not a module to upsert), the
+    /// nearest of them (`function`: among functions), else that the module is not loaded.
+    fn import_hint(&self, module: &VmModule, written: &str, path: &str, function: bool) -> String {
+        let root = path.split("::").next().unwrap_or(path);
+        let under = format!("{root}::");
+        let host_crate = !engine_root(module, root)
+            && (self
+                .backend
+                .known_fns()
+                .iter()
+                .any(|p| p.starts_with(&under))
+                || self
+                    .backend
+                    .host()
+                    .function_names()
+                    .iter()
+                    .any(|p| p.starts_with(&under)));
+        if !host_crate {
+            return import_hint(written, path);
+        }
+        let near = if function {
+            rt::fn_hint(self, path)
+        } else {
+            None
+        };
+        near.unwrap_or_else(|| {
+            format!("`{written}` stands for `{path}`, which the host does not have")
+        })
     }
 
     /// For a watched file (whose names the registry resolves, not the engine's names): the
@@ -2648,6 +2966,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(slot) = desc.local {
             if let Some(c) = closure_in(&self.stack[base + slot as usize]) {
                 return Ok(CallOut::Closure(c, args));
+            }
+        }
+        // Where the host answered this call last, while nothing it depends on changed.
+        let key = self.route_key(module);
+        if let Some(route) = key.and_then(|k| desc.route.get(k)) {
+            match route.downcast_ref::<CallRoute<B>>() {
+                Some(CallRoute::Host(f)) => {
+                    let f = f.clone();
+                    return self.call_host_fn(&f, args, span);
+                }
+                Some(CallRoute::Backend(path)) => {
+                    let path = path.clone();
+                    return rt::ctor_call(self, &path, args, span).map(CallOut::Value);
+                }
+                None => {}
             }
         }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
@@ -2699,10 +3032,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         if let Some(f) = self.backend.host().exact_function_in(segs, vis) {
-            let mut ctx = self.ctx_now();
-            return f(args, &mut ctx)
-                .map(CallOut::Value)
-                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+            if let Some(k) = key {
+                desc.route.set(k, Rc::new(CallRoute::Host(f.clone())));
+            }
+            return self.call_host_fn(&f, args, span);
         }
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
@@ -2718,10 +3051,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             .lookup_fn(&outside.path, import.is_none(), vis)
         {
             HostLookup::Found(f) => {
-                let mut ctx = self.ctx_now();
-                return f(args, &mut ctx)
-                    .map(CallOut::Value)
-                    .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+                if let Some(k) = key {
+                    desc.route.set(k, Rc::new(CallRoute::Host(f.clone())));
+                }
+                return self.call_host_fn(&f, args, span);
             }
             HostLookup::Ambiguous(paths) => {
                 return self.fail(span, ambiguous_host("function", &outside.path, &paths))
@@ -2735,7 +3068,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             match self.backend.host().lookup_fn(&path, false, vis) {
                 HostLookup::Found(f) => {
                     let mut ctx = self.ctx_now();
-                    return f(args, &mut ctx)
+                    let out = f(args, &mut ctx);
+                    drop(ctx);
+                    return out
                         .map(CallOut::Value)
                         .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
                 }
@@ -2779,18 +3114,58 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
         }
-        match rt::ctor_call(self, segs, args, span) {
+        // An imported name: the backend's function at the path it stands for, or without its
+        // leading segments (down to as many as were written), the first the backend lists.
+        let mut chosen = None;
+        if import.is_some() {
+            let key = (epoch, std::any::TypeId::of::<B>());
+            let cached = match &*desc.backend_path.borrow() {
+                Some((e, t, p)) if (*e, *t) == key => Some(p.clone()),
+                _ => None,
+            };
+            chosen = match cached {
+                Some(p) => p,
+                None => {
+                    let known = self.backend.known_fns();
+                    let p = backend_candidates(module, &outside.path, segs.len())
+                        .find(|c| known.iter().any(|k| path_is(k, c)))
+                        .map(Rc::from);
+                    *desc.backend_path.borrow_mut() = Some((key.0, key.1, p.clone()));
+                    p
+                }
+            };
+        }
+        let asked: Rc<[String]> = chosen.unwrap_or_else(|| desc.path.clone());
+        let res = rt::ctor_call(self, &asked, args, span);
+        if let (Some(k), Ok(_)) = (key, &res) {
+            desc.route.set(k, Rc::new(CallRoute::<B>::Backend(asked)));
+        }
+        match res {
             Err(Flow::Err(mut d)) if d.message.starts_with("unknown function") => {
                 let (message, hint) = unknown_item("function", &segs.join("::"), &near);
                 d.message = message;
                 d.hint = match import {
-                    Some((written, path)) => Some(import_hint(&written, &path)),
+                    Some((written, path)) => Some(self.import_hint(module, &written, &path, true)),
                     None => join_hints(hint.or(d.hint), link::glob_note(module, segs)),
                 };
                 Err(Flow::Err(d))
             }
             other => other.map(CallOut::Value),
         }
+    }
+
+    /// Calls the host table function `f`.
+    fn call_host_fn(
+        &mut self,
+        f: &crate::backend::HostFn<B>,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<CallOut<B>> {
+        let mut ctx = self.ctx_now();
+        let out = f(args, &mut ctx);
+        drop(ctx);
+        out.map(CallOut::Value)
+            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))
     }
 
     /// The calls at the start of `run` the backend folds, when there are at least two.
@@ -2977,12 +3352,34 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn ctx_now(&mut self) -> Ctx<'_, B> {
-        Ctx {
-            window: self.window.as_deref_mut(),
-            cx: self.cx,
-            backend: self.backend,
-        }
+    /// The context of a host call (see [`nested::HostCtx`]).
+    #[inline]
+    fn ctx_now(&mut self) -> HostCtx<'_, B> {
+        let Vm {
+            window,
+            cx,
+            backend,
+            fuel,
+            heap,
+            kind,
+            depth,
+            stack_base,
+            nested_fail,
+            ..
+        } = self;
+        HostCtx::new(
+            Ctx {
+                window: window.as_deref_mut(),
+                cx: &mut **cx,
+                backend: *backend,
+            },
+            fuel,
+            heap,
+            *kind,
+            *depth,
+            *stack_base,
+            nested_fail,
+        )
     }
 
     // ---- values ----
@@ -3479,6 +3876,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let cl = args.pop().unwrap();
                 return self.call_rt_closure(cl, vec![recv], span);
             }
+            (RtVal::Data(a), "cmp" | "partial_cmp") if args.len() == 1 => {
+                if let Some(b) = args[0].as_hot() {
+                    let a = a.clone();
+                    let b = b.clone();
+                    return self
+                        .compare(&a, &b, method == "partial_cmp", span)
+                        .map(RtVal::Data);
+                }
+            }
+            (RtVal::Data(h), _) if edit::as_ordering(h).is_some() => {
+                let o = edit::as_ordering(h).expect("checked above");
+                let plain: Option<Vec<HotVal>> = args.iter().map(|a| a.as_hot().cloned()).collect();
+                if let Some(v) = plain.and_then(|a| edit::ordering_method(o, method, &a)) {
+                    return Ok(RtVal::Data(v));
+                }
+            }
+            (RtVal::Data(HotVal::List(_)) | RtVal::List(_), "iter_mut") => {
+                return self.fail(
+                    span,
+                    "`.iter_mut()` changes the elements of a list only as what a `for` loop goes \
+                     through (`for x in v.iter_mut()`, `.iter_mut().enumerate()`)",
+                );
+            }
             (RtVal::Data(HotVal::Bool(b)), "then") => {
                 if args.len() != 1 {
                     return self.fail(span, "`.then(|| ...)` expects 1 argument");
@@ -3494,6 +3914,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             _ => {}
         }
+        if let RtVal::Data(h) = &recv {
+            if h.as_range().is_some() {
+                return self.range_method(recv, method, args, turbofish, outside_ok, span);
+            }
+        }
         match recv {
             RtVal::Node(node) => {
                 let gen = self.frames.last().map_or(0, |f| f.module.outside.gen());
@@ -3508,9 +3933,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.node_calls += 1;
                 let backend = self.backend;
                 let mut ctx = self.ctx_now();
-                backend
-                    .node_method(node, method, args, &mut ctx)
-                    .map_err(|msg| self.node_method_error(span, method, msg))
+                let out = backend.node_method(node, method, args, &mut ctx);
+                drop(ctx);
+                out.map_err(|msg| self.node_method_error(span, method, msg))
             }
             RtVal::Element(_) if method == "into_any_element" || method == "into" => Ok(recv),
             RtVal::Element(_) => Err(Flow::Err(self.mk_diag(
@@ -3547,9 +3972,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             RtVal::Window => rt::eval_window_method(self, method, args, span),
             RtVal::Cx => rt::eval_cx_method(self, method, args, span),
             RtVal::State(state) => rt::eval_state_method(self, state, method, args, span),
-            RtVal::Opt(opt) => rt::eval_opt_method(self, opt.map(|b| *b), method, args, span),
-            RtVal::List(items) => rt::eval_list_method(self, items, method, args, turbofish, span),
-            RtVal::Data(val) => rt::eval_data_method(self, val, method, args, turbofish, span),
+            RtVal::Opt(opt) => {
+                let args = self.unrange(args, span)?;
+                rt::eval_opt_method(self, opt.map(|b| *b), method, args, span)
+            }
+            RtVal::List(items) => {
+                let args = self.unrange(args, span)?;
+                rt::eval_list_method(self, items, method, args, turbofish, span)
+            }
+            RtVal::Data(val) => {
+                // A built-in method takes a range as the list of its numbers; a host value's
+                // method reads its bounds.
+                let args = if matches!(val, HotVal::Opaque(_)) {
+                    args
+                } else {
+                    self.unrange(args, span)?
+                };
+                rt::eval_data_method(self, val, method, args, turbofish, span)
+            }
             RtVal::Tuple(items) => match method {
                 "clone" => Ok(RtVal::Tuple(items)),
                 _ => self.fail(span, format!("unknown method `.{method}()` on tuple")),
@@ -3567,6 +4007,85 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 span,
             ),
         }
+    }
+
+    /// `args` with each integer range made the list of its numbers (for a built-in function or
+    /// method, which takes lists).
+    fn unrange(&mut self, mut args: Vec<RtVal<B>>, span: Span) -> EResult<Vec<RtVal<B>>> {
+        for a in args.iter_mut() {
+            let Some((s, e, inclusive)) = a.as_hot().and_then(HotVal::as_range) else {
+                continue;
+            };
+            let (Some(s), Some(e)) = (s.int_value(), e.int_value()) else {
+                continue;
+            };
+            *a = RtVal::Data(self.range_list(s, e + i128::from(inclusive), span)?);
+        }
+        Ok(args)
+    }
+
+    /// The list of the numbers from `s` up to `e` (not included), within the run's limits.
+    fn range_list(&mut self, s: i128, e: i128, span: Span) -> EResult<HotVal> {
+        let count = (e - s).max(0);
+        self.vm_check_len(count as u128, span)?;
+        self.alloc(count as usize * 16, span)?;
+        Ok(HotVal::list((s..e).map(rt::int_val).collect()))
+    }
+
+    /// A method of a range value ([`HotVal::range`]): `start`, `end`, `contains`, `is_empty`
+    /// answer from the bounds; any other method runs on the range's items, for an integer range
+    /// (`(0..n).map(..)`), and fails for a float range.
+    #[cold]
+    #[inline(never)]
+    fn range_method(
+        &mut self,
+        recv: RtVal<B>,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        turbofish: Option<&str>,
+        outside_ok: Option<&Cell<u64>>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let h = recv.as_hot().expect("a range is data");
+        let (start, end, inclusive) = h.as_range().expect("a range");
+        let (start, end) = (start.clone(), end.clone());
+        let before = |a: &HotVal, b: &HotVal| -> bool {
+            match (a.int_value(), b.int_value()) {
+                (Some(x), Some(y)) => x < y,
+                _ => a.as_float().unwrap_or(f64::NAN) < b.as_float().unwrap_or(f64::NAN),
+            }
+        };
+        let within = |x: &HotVal| -> bool {
+            !before(x, &start) && (before(x, &end) || (inclusive && !before(&end, x)))
+        };
+        match method {
+            "start" if args.is_empty() => return Ok(RtVal::Data(start)),
+            "end" if args.is_empty() => return Ok(RtVal::Data(end)),
+            "clone" if args.is_empty() => return Ok(recv),
+            "is_empty" if args.is_empty() => {
+                let empty = !(before(&start, &end) || (inclusive && !before(&end, &start)));
+                return Ok(RtVal::Data(HotVal::Bool(empty)));
+            }
+            "contains" if args.len() == 1 => {
+                let Some(x) = args[0].as_hot() else {
+                    return self.fail(span, "`.contains` expects a number");
+                };
+                return Ok(RtVal::Data(HotVal::Bool(within(x))));
+            }
+            _ => {}
+        }
+        let (Some(s), Some(e)) = (start.int_value(), end.int_value()) else {
+            return self.fail(
+                span,
+                format!("unknown method `.{method}()` on a float range"),
+            );
+        };
+        let e = e + i128::from(inclusive);
+        if method == "len" && args.is_empty() {
+            return Ok(RtVal::Data(rt::int_val((e - s).max(0))));
+        }
+        let list = self.range_list(s, e, span)?;
+        self.method_at(RtVal::Data(list), method, args, turbofish, outside_ok, span)
     }
 
     /// `cx.spawn(async move |cx| ..)` (`window` false) or `window.spawn(cx, async move |cx| ..)`:
@@ -3657,9 +4176,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         };
         let mut ctx = self.ctx_now();
         let backend = ctx.backend;
-        backend
-            .spawn(task, &mut ctx)
-            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+        let out = backend.spawn(task, &mut ctx);
+        drop(ctx);
+        out.map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
         Ok(RtVal::Data(HotVal::Unit))
     }
 
@@ -3701,6 +4220,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         args: Vec<RtVal<B>>,
         span: Span,
     ) -> EResult<RtVal<B>> {
+        let args = if method == "drain" {
+            args
+        } else {
+            self.unrange(args, span)?
+        };
         // The local is changed as an `RtVal` where it stands, then put back in its plain form.
         self.stack[at].rt_mut();
         let out = self.mut_method_rt(at, method, args, span);
@@ -3977,6 +4501,18 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.stack[at] = Slot::from_rt(list);
                 Ok(unit)
             }
+            _ if edit::EDIT_METHODS.contains(&method) && self.editable(at) => {
+                self.edit_method(at, method, args, span)
+            }
+            // Anything else that is not a list or string takes the method as any value does
+            // (an `Ordering`'s `.reverse()`, a host value's `.clear()`).
+            _ if edit::EDIT_METHODS.contains(&method) => {
+                let v = match self.stack[at].try_clone() {
+                    Some(v) => v.into_rt(),
+                    None => std::mem::replace(self.stack[at].rt_mut(), RtVal::Moved),
+                };
+                self.method(v, method, args, None, span)
+            }
             _ => self.fail(span, format!("unknown method `.{method}()`")),
         }
     }
@@ -3988,6 +4524,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
     ) -> EResult<Option<HotVal>> {
+        if let Some(v) = edit::ordering_const(segs) {
+            return Ok(Some(v));
+        }
         if let Some(v) = rt::int_type_const(segs) {
             return Ok(v.ok());
         }
@@ -4325,6 +4864,38 @@ fn join_hints(a: Option<String>, b: Option<String>) -> Option<String> {
 /// The hint for a path that stands for `path` outside the engine (`written` is the part of
 /// the path as written that a `use` brought in: a name the module imports, or a path through a
 /// module that re-exports it).
+/// The paths the backend is asked for an imported name that stands for `path` (written with
+/// `written` segments): `path`, then without its leading segments, down to `written` segments.
+/// For a path into an engine module (one that is loaded, or `crate`, `self`, `super`), `path`
+/// alone.
+fn backend_candidates<'p>(
+    module: &VmModule,
+    path: &'p [String],
+    written: usize,
+) -> impl Iterator<Item = &'p [String]> {
+    let into_engine = path.first().is_some_and(|root| engine_root(module, root));
+    let shortest = if into_engine {
+        path.len()
+    } else {
+        written.clamp(1, path.len().max(1))
+    };
+    (0..=path.len().saturating_sub(shortest)).map(move |skip| &path[skip..])
+}
+
+/// Whether `root` names a module of the engine (loaded now), or is `crate`, `self` or `super`.
+fn engine_root(module: &VmModule, root: &str) -> bool {
+    matches!(root, "crate" | "self" | "super")
+        || module
+            .engine()
+            .is_some_and(|s| s.modules.borrow().contains_key(root))
+}
+
+/// Whether the `::`-joined `joined` is `segs`.
+fn path_is(joined: &str, segs: &[String]) -> bool {
+    let mut parts = joined.split("::");
+    segs.iter().all(|s| parts.next() == Some(s.as_str())) && parts.next().is_none()
+}
+
 fn import_hint(written: &str, path: &str) -> String {
     let root = path.split("::").next().unwrap_or(path);
     let what = if written.contains("::") {
@@ -4336,6 +4907,23 @@ fn import_hint(written: &str, path: &str) -> String {
         "`{written}` {what} `{path}`, and no module `{root}` is loaded: upsert it (or register \
          the host item)"
     )
+}
+
+/// How the host answered a path ([`Vm::path_value`]), kept at the path's site.
+enum ValueRoute {
+    /// A host table const or a unit variant: the value itself.
+    Value(HotVal),
+    /// The backend's own path, asked again each time.
+    Backend(Rc<[String]>),
+}
+
+/// How the host answered a call nothing in the engine answers ([`Vm::resolve_call`]), kept at
+/// the call site.
+enum CallRoute<B: UiBackend> {
+    /// A host table function.
+    Host(crate::backend::HostFn<B>),
+    /// The backend's function (or an enum variant) at this path.
+    Backend(Rc<[String]>),
 }
 
 /// What a const path names (see `Vm::linked_const`).
@@ -4363,7 +4951,7 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
         self.backend
     }
 
-    fn ctx(&mut self) -> Ctx<'_, B> {
+    fn ctx(&mut self) -> HostCtx<'_, B> {
         self.ctx_now()
     }
 
@@ -4571,6 +5159,7 @@ pub(crate) fn run_fn<B: UiBackend>(
         extra,
     });
     let res = vm.run();
+    let res = vm.settle(res);
     let span = vm
         .frames
         .last()
@@ -4596,8 +5185,9 @@ fn suspended_outside_task(file: &Path, span: Span) -> HotDiagnostic {
     }
 }
 
-/// Calls a VM closure from outside a run (an event handler) as one callback run. A failure is
-/// recorded where the closure's module reports errors and returned as one line.
+/// Calls a VM closure a host runs (an event handler, or a closure a host call runs at once),
+/// as [`closure_run`] describes. A failure not the run's is recorded where the closure's module
+/// reports errors and returned as one line.
 pub(crate) fn call_closure<B: UiBackend>(
     backend: &B,
     closure: &HotClosure<B>,
@@ -4605,30 +5195,83 @@ pub(crate) fn call_closure<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
+    closure_run(backend, closure, args, window, cx, false)
+}
+
+/// Calls a VM closure from a host call of a run, as part of that run (see
+/// [`crate::Ctx::call_closure_in_run`]); outside a host call, as [`call_closure`] does.
+pub(crate) fn call_closure_in_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, String> {
+    closure_run(backend, closure, args, window, cx, true)
+}
+
+/// Runs a closure a host calls. Outside a run's host call it has a callback budget of its own,
+/// and its failure is recorded as a callback error. Inside one (a container's `|ui| ..`, a
+/// `show_index` text closure), it draws on that run's fuel and heap, from its call depth and
+/// native stack, so a frame is bounded as a whole however many closures the host runs; running
+/// out of either fails the run with its limit diagnostic. Its other failures are the run's
+/// failure with `in_run`, and recorded as a callback error (the host gets the message and
+/// decides) without.
+fn closure_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+    in_run: bool,
+) -> Result<RtVal<B>, String> {
     let c = &closure.inner;
     let module = c.module.clone();
     let span = c.proto.span;
+    let link = nested::current();
     let mut vm = Vm::new(
         backend,
         module.limits(),
-        FuelKind::Callback,
+        link.map_or(FuelKind::Callback, |l| l.kind),
         module.file.clone(),
         None,
         window,
         cx,
     );
+    if let Some(l) = link {
+        vm.fuel = l.fuel;
+        vm.heap = l.heap;
+        vm.depth = l.depth;
+        vm.stack_base = l.stack_base;
+    }
     if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
         vm.arg_places = ArgPlaces::Adopt;
     }
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
+    let res = vm.settle(res);
+    let (fuel, heap) = (vm.fuel, vm.heap);
+    let over = fuel == 0 || heap > vm.limits.max_heap_bytes as u128;
     vm.finish();
     let d = match res {
-        Ok(v) => return Ok(v),
+        Ok(v) => {
+            if let Some(l) = link {
+                nested::nested_done(l, fuel, heap, None);
+            }
+            return Ok(v);
+        }
         Err(Flow::Err(d)) => d,
         Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
     };
-    module.record_error(&d);
-    Err(d.one_line())
+    let line = d.one_line();
+    match link {
+        Some(l) if in_run || over => nested::nested_done(l, fuel, heap, Some(d)),
+        Some(l) => {
+            module.record_error(&d);
+            nested::nested_done(l, fuel, heap, None);
+        }
+        None => module.record_error(&d),
+    }
+    Err(line)
 }
 
 /// The stacks of a suspended task (see [`coro::HotTask`]).
@@ -4704,6 +5347,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
             vm.resume_task(input, span)
         }
     };
+    let res = vm.settle(res);
     let out = match res {
         Ok(v) => StepOut::Done(v),
         Err(Flow::Err(d)) => StepOut::Failed(d),

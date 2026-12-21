@@ -37,11 +37,21 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
         kind: ExprKind::Block(ir.body.clone()),
         span: ir.span,
     };
-    g.cells = Rc::new(shared_locals(&body));
-    g.flush_calls = hands_out_places(&body);
+    let mut_names: Vec<&str> = ir
+        .params
+        .iter()
+        .filter(|p| p.by_mut_ref)
+        .map(|p| p.name.as_str())
+        .collect();
+    g.cells = Rc::new(shared_locals(&body, &mut_names));
+    g.flush_calls = hands_out_places(&body) || passes_on(&body, &mut_names);
     g.scopes.push(Vec::new());
     for p in &ir.params {
         let slot = g.new_slot(&p.name)?;
+        if p.by_mut_ref {
+            g.mut_params.push(slot);
+            g.ref_slots.push(slot);
+        }
         if p.name != "_" {
             g.scopes
                 .last_mut()
@@ -61,7 +71,7 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
 /// Compiles a const initializer as a function without parameters.
 pub(crate) fn compile_const(ctx: &ModuleCtx<'_>, key: &str, expr: &ExprIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(key), expr.span);
-    g.cells = Rc::new(shared_locals(expr));
+    g.cells = Rc::new(shared_locals(expr, &[]));
     g.flush_calls = hands_out_places(expr);
     g.scopes.push(Vec::new());
     g.expr(expr)?;
@@ -82,6 +92,9 @@ struct LoopCtx {
     depth: i32,
     continue_to: usize,
     breaks: Vec<usize>,
+    /// A loop over the elements of a place (`for row in &mut rows`): what puts the element
+    /// back, and what moves to the next one, run on every way out of an iteration.
+    put_back: Option<Rc<(BlockIr, BlockIr)>>,
 }
 
 type Binding = (String, u16, Option<Rc<StructShape>>);
@@ -115,6 +128,15 @@ struct Gen<'c, 'a> {
     new_cells: Vec<u16>,
     /// The code hands `&mut` places to calls: every call is followed by [`Op::Flush`].
     flush_calls: bool,
+    /// Parameters declared `&mut T`: passed on as they are (`bump(n)`), they are places.
+    mut_params: Vec<u16>,
+    /// Locals that are `&mut` references: the `&mut T` parameters, and closure captures of
+    /// them. A `move` closure moves the reference, so it shares them as a closure without
+    /// `move` does.
+    ref_slots: Vec<u16>,
+    /// The closure's plain parameters: passed on as they are, places when the closure was given
+    /// places for them ([`MutTo::IfPlace`]).
+    closure_params: Vec<u16>,
     nparams: u16,
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
@@ -142,7 +164,25 @@ enum Collect {
 
 /// Methods that work on a local variable in place: the mutating ones, plus `len` and `is_empty`
 /// (which borrow, so a list of elements stays in its variable).
-const MUT_METHODS: &[&str] = &["push", "pop", "extend", "push_str", "retain", "sort_by_key"];
+const MUT_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "extend",
+    "push_str",
+    "retain",
+    "sort_by_key",
+    "remove",
+    "insert",
+    "clear",
+    "truncate",
+    "swap",
+    "drain",
+    "dedup",
+    "sort",
+    "sort_by",
+    "reverse",
+    "insert_str",
+];
 
 impl<'c, 'a> Gen<'c, 'a> {
     fn new(ctx: &'c ModuleCtx<'a>, name: Rc<str>, span: Span) -> Self {
@@ -170,6 +210,9 @@ impl<'c, 'a> Gen<'c, 'a> {
             cells: Rc::default(),
             new_cells: Vec::new(),
             flush_calls: false,
+            mut_params: Vec::new(),
+            ref_slots: Vec::new(),
+            closure_params: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
             capture_shared: Vec::new(),
@@ -207,6 +250,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             spans,
             consts: self.consts,
             strs: self.strs,
+            path_routes: self.paths.iter().map(|_| Default::default()).collect(),
             paths: self.paths,
             calls: self.calls,
             methods: self.methods,
@@ -888,7 +932,6 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let mut flags = 0u8;
                 if let Some(f) = from {
                     self.expr(f)?;
-                    self.emit(Op::ExpectInt, 0, 0, f.span)?;
                     flags |= 1;
                 }
                 let Some(t) = to else {
@@ -899,7 +942,6 @@ impl<'c, 'a> Gen<'c, 'a> {
                     return Ok(());
                 };
                 self.expr(t)?;
-                self.emit(Op::ExpectInt, 1, 0, t.span)?;
                 flags |= 2;
                 if *inclusive {
                     flags |= 4;
@@ -924,6 +966,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     depth,
                     continue_to: top,
                     breaks: Vec::new(),
+                    put_back: None,
                 });
                 self.expr(cond)?;
                 let done = self.jump(Op::JumpIfFalse, 1, cond.span);
@@ -945,6 +988,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     depth,
                     continue_to: top,
                     breaks: Vec::new(),
+                    put_back: None,
                 });
                 self.block(body)?;
                 self.discard(span)?;
@@ -954,6 +998,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             ExprKind::Break(v) => {
                 let saved = self.depth;
+                if let Some(pb) = self.loops.last().and_then(|l| l.put_back.clone()) {
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
+                }
                 match v {
                     Some(v) => self.expr(v)?,
                     None => self.unit(span)?,
@@ -985,8 +1033,18 @@ impl<'c, 'a> Gen<'c, 'a> {
                     return Ok(());
                 };
                 let (to, ldepth) = (lp.continue_to, lp.depth);
+                let put_back = lp.put_back.clone();
                 for _ in 0..(self.depth - ldepth).max(0) {
                     self.emit(Op::Pop, 0, 0, span)?;
+                }
+                if let Some(pb) = put_back {
+                    let d = self.depth;
+                    self.depth = ldepth;
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
+                    self.block(&pb.1)?;
+                    self.discard(span)?;
+                    self.depth = d;
                 }
                 self.emit(Op::Jump, 0, to as u32, span)?;
                 self.depth = saved + 1;
@@ -997,6 +1055,16 @@ impl<'c, 'a> Gen<'c, 'a> {
                 match v {
                     Some(v) => self.expr(v)?,
                     None => self.unit(span)?,
+                }
+                let put_backs: Vec<_> = self
+                    .loops
+                    .iter()
+                    .rev()
+                    .filter_map(|l| l.put_back.clone())
+                    .collect();
+                for pb in put_backs {
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
                 }
                 self.emit(Op::Return, 0, 0, span)?;
                 self.depth = saved + 1;
@@ -1041,6 +1109,9 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn for_loop(&mut self, pat: &PatIr, iter: &ExprIr, body: &BlockIr, span: Span) -> R<()> {
+        if let Some((place, enumerate)) = self.place_elements(iter) {
+            return self.for_place_loop(pat, place, enumerate, body, span);
+        }
         if let ExprKind::Range {
             from,
             to: Some(to),
@@ -1071,6 +1142,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             depth,
             continue_to: top,
             breaks: Vec::new(),
+            put_back: None,
         });
         self.scopes.push(Vec::new());
         match pat {
@@ -1108,6 +1180,161 @@ impl<'c, 'a> Gen<'c, 'a> {
         self.patch(top, done)?;
         self.unit(span)?;
         self.end_loop()
+    }
+
+    /// The place whose elements a `for` loop changes where they are: `&mut place`,
+    /// `place.iter_mut()`, `place.iter_mut().enumerate()` (`true`), or a parameter declared
+    /// `&mut Vec<T>` itself; `None` for anything else (by value or `&`: as before).
+    fn place_elements<'e>(&self, iter: &'e ExprIr) -> Option<(&'e ExprIr, bool)> {
+        let is_place = |e: &ExprIr| root_var(e).and_then(|v| self.local(v)).is_some();
+        let (place, enumerate) = match &iter.kind {
+            ExprKind::RefMut(inner) => (&**inner, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "iter_mut" && args.is_empty() => (&**recv, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "enumerate" && args.is_empty() => match &recv.kind {
+                ExprKind::MethodCall {
+                    recv, method, args, ..
+                } if method == "iter_mut" && args.is_empty() => (&**recv, true),
+                _ => return None,
+            },
+            _ => {
+                let slot = iter.as_var().and_then(|v| self.local(v))?;
+                if !self.mut_params.contains(&slot) {
+                    return None;
+                }
+                (iter, false)
+            }
+        };
+        // `*rows` is `rows`.
+        let mut place = place;
+        while let ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } = &place.kind
+        {
+            place = expr;
+        }
+        is_place(place).then_some((place, enumerate))
+    }
+
+    /// `for row in &mut place { body }`: each element is read into `row`, and put back where it
+    /// was when the iteration ends (at the end of the body, `continue`, `break` or `return`), so
+    /// what the body changes, itself or through host calls it hands `&mut row.on` to, lands in
+    /// the place. Compiled as
+    /// `let len = place.len(); let mut i = 0; while i < len { let row = place[i]; body;
+    /// place[i] = row; i += 1; }`.
+    fn for_place_loop(
+        &mut self,
+        pat: &PatIr,
+        place: &ExprIr,
+        enumerate: bool,
+        body: &BlockIr,
+        span: Span,
+    ) -> R<()> {
+        let (index_pat, elem) = match (pat, enumerate) {
+            (PatIr::Ident { name, sub: None }, false) => (None, name.clone()),
+            (PatIr::Tuple(items), true) if items.len() == 2 => match &items[1] {
+                PatIr::Ident { name, sub: None } => (Some(items[0].clone()), name.clone()),
+                _ => {
+                    self.fail(
+                        "a loop that changes the elements of a list binds each one to a name (`for (i, row) in rows.iter_mut().enumerate()`)",
+                        span,
+                    )?;
+                    return self.unit(span);
+                }
+            },
+            _ => {
+                self.fail(
+                    "a loop that changes the elements of a list binds each one to a name (`for row in rows.iter_mut()`)",
+                    span,
+                )?;
+                return self.unit(span);
+            }
+        };
+        let n = self.places.len() + self.code.len();
+        let ix = format!("#i{n}");
+        let len = format!("#len{n}");
+        let e = |kind: ExprKind| ExprIr { kind, span };
+        let var = |name: &str| e(ExprKind::Path(vec![name.to_string()]));
+        let ident = |name: &str| PatIr::Ident {
+            name: name.to_string(),
+            sub: None,
+        };
+        let element = e(ExprKind::Index {
+            base: Box::new(place.clone()),
+            index: Box::new(var(&ix)),
+        });
+        let put = BlockIr {
+            stmts: vec![StmtIr::Expr(e(ExprKind::Assign {
+                target: Box::new(element.clone()),
+                value: Box::new(var(&elem)),
+            }))],
+            tail: None,
+        };
+        let next = BlockIr {
+            stmts: vec![StmtIr::Expr(e(ExprKind::AssignOp {
+                op: BinOp::Add,
+                target: Box::new(var(&ix)),
+                value: Box::new(e(ExprKind::Lit(LitIr::Int(1)))),
+            }))],
+            tail: None,
+        };
+        self.scopes.push(Vec::new());
+        let len_call = e(ExprKind::MethodCall {
+            recv: Box::new(place.clone()),
+            method: "len".to_string(),
+            args: Vec::new(),
+            turbofish: None,
+        });
+        self.let_stmt(&ident(&len), Some(&len_call), None)?;
+        self.let_stmt(&ident(&ix), Some(&e(ExprKind::Lit(LitIr::Int(0)))), None)?;
+        let top = self.here();
+        self.emit(Op::CheckFuel, 0, 0, span)?;
+        let depth = self.depth;
+        self.loops.push(LoopCtx {
+            kind: LoopKind::While,
+            depth,
+            continue_to: top,
+            breaks: Vec::new(),
+            put_back: Some(Rc::new((put.clone(), next.clone()))),
+        });
+        let cond = e(ExprKind::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(var(&ix)),
+            rhs: Box::new(var(&len)),
+        });
+        self.expr(&cond)?;
+        let done = self.jump(Op::JumpIfFalse, 1, span);
+        self.depth -= 1;
+        let mut stmts = vec![StmtIr::Let {
+            pat: ident(&elem),
+            init: Some(element),
+            diverge: None,
+        }];
+        if let Some(p) = index_pat {
+            stmts.push(StmtIr::Let {
+                pat: p,
+                init: Some(var(&ix)),
+                diverge: None,
+            });
+        }
+        // The body in a block of its own: a name it shadows is gone before the element is put
+        // back.
+        stmts.push(StmtIr::Expr(e(ExprKind::Block(body.clone()))));
+        stmts.extend(put.stmts.iter().cloned());
+        stmts.extend(next.stmts.iter().cloned());
+        self.block(&BlockIr { stmts, tail: None })?;
+        self.discard(span)?;
+        self.emit(Op::Jump, 0, top as u32, span)?;
+        let d = self.here();
+        self.patch(done, d)?;
+        self.unit(span)?;
+        self.end_loop()?;
+        self.scopes.pop();
+        Ok(())
     }
 
     fn match_expr(&mut self, scrut: &ExprIr, arms: &[ArmIr], span: Span) -> R<()> {
@@ -1251,6 +1478,19 @@ impl<'c, 'a> Gen<'c, 'a> {
                             None => MutTo::Temp,
                         };
                         muts.push(MutArg { at, to });
+                    } else if let Some(slot) = a.as_var().and_then(|v| self.local(v)) {
+                        // A `&mut` parameter passed on as it is: the same place.
+                        if self.mut_params.contains(&slot) {
+                            muts.push(MutArg {
+                                at,
+                                to: MutTo::Local(slot),
+                            });
+                        } else if self.closure_params.contains(&slot) {
+                            muts.push(MutArg {
+                                at,
+                                to: MutTo::IfPlace(slot),
+                            });
+                        }
                     }
                 }
             }
@@ -1266,6 +1506,24 @@ impl<'c, 'a> Gen<'c, 'a> {
         turbofish: Option<&str>,
         span: Span,
     ) -> R<()> {
+        // `v.drain(a..)` and `v.drain(..)`: the start alone (to the end of the list).
+        if let (
+            "drain",
+            [ExprIr {
+                kind: ExprKind::Range { from, to: None, .. },
+                span: rspan,
+            }],
+        ) = (method, args)
+        {
+            let start = match from {
+                Some(f) => (**f).clone(),
+                None => ExprIr {
+                    kind: ExprKind::Lit(LitIr::Int(0)),
+                    span: *rspan,
+                },
+            };
+            return self.method_call(recv, method, &[start], turbofish, span);
+        }
         // A run of calls with literal arguments ending here (`.flex().gap_2().opacity(0.5)`).
         if literal_call(method, args).is_some() {
             let mut run = vec![(method, args, turbofish, span)];
@@ -1374,6 +1632,31 @@ impl<'c, 'a> Gen<'c, 'a> {
         })?;
         self.emit_method(method, turbofish, argc, Some(held), Some(held), &[], span)?;
         self.put_place(ix, false, span)
+    }
+
+    /// `place = value` (`op` for `place op= value`) below local `root` (`rows[i] = row`,
+    /// `s.a.b += 1`), the value on the stack: the indexes are evaluated, and the value written
+    /// where the place is.
+    fn place_assign(
+        &mut self,
+        op: Option<BinOp>,
+        root: u16,
+        steps: &[PlaceIr<'_>],
+        span: Span,
+    ) -> R<()> {
+        let (ix, held) = self.place(root, steps, span)?;
+        if let Some(op) = op {
+            self.on_local(Some(root), span, |g| {
+                g.emit(Op::TakePlace, 1, ix, span).map(drop)
+            })?;
+            self.emit(Op::LoadLocal, 0, held as u32, span)?;
+            self.emit(Op::Binary, binop_ix(op), 1, span)?;
+        }
+        // The value's place on the stack is the assignment's `()` after.
+        self.emit(Op::StoreLocal, 0, held as u32, span)?;
+        self.put_place(ix, false, span)?;
+        self.emit(Op::Unit, 0, 0, span)?;
+        Ok(())
     }
 
     /// Records place `steps` below local `root`, evaluating its indexes into slots now; returns
@@ -1596,6 +1879,26 @@ impl<'c, 'a> Gen<'c, 'a> {
         {
             t = expr;
         }
+        let deep = match &t.kind {
+            ExprKind::Index { .. } => true,
+            ExprKind::Field { base, .. } => {
+                let mut b = base.as_ref();
+                while let ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr,
+                } = &b.kind
+                {
+                    b = expr;
+                }
+                b.as_var().is_none()
+            }
+            _ => false,
+        };
+        if deep {
+            if let Some((root, steps)) = self.place_path(t) {
+                return self.place_assign(op, root, &steps, span);
+            }
+        }
         match &t.kind {
             ExprKind::Path(segs) if segs.len() == 1 => {
                 let Some(slot) = self.local(&segs[0]) else {
@@ -1686,13 +1989,21 @@ impl<'c, 'a> Gen<'c, 'a> {
         );
         g.is_async = is_async;
         g.cells = self.cells.clone();
-        g.flush_calls = hands_out_places(body);
+        let names: Vec<&str> = params
+            .iter()
+            .filter_map(|p| match p {
+                PatIr::Ident { name, sub: None } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        g.flush_calls = hands_out_places(body) || passes_on(body, &names);
         g.scopes.push(Vec::new());
         let mut destructure = Vec::new();
         for (i, p) in params.iter().enumerate() {
             match p {
                 PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
                     let slot = g.new_slot(name)?;
+                    g.closure_params.push(slot);
                     g.scopes[0].push((name.clone(), slot, None));
                     g.mark_cell(name, slot);
                     if i == 0 {
@@ -1714,7 +2025,11 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.lookup(name).and_then(|b| b.2.clone()),
             ));
             g.captures.push(*parent_slot);
-            let shared = !moves && self.is_cell(*parent_slot);
+            let is_ref = self.ref_slots.contains(parent_slot);
+            if is_ref {
+                g.ref_slots.push(slot);
+            }
+            let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);
             if shared {
                 g.slot_cell[slot as usize] = true;
@@ -1883,11 +2198,12 @@ fn root_var(e: &ExprIr) -> Option<&str> {
 }
 
 /// The names of the locals of `body` that a closure without `move` captures and that something
-/// changes (an assignment, `&mut`, a method that changes its receiver), in the closure or out
-/// of it: those are shared between the function and its closures, in a cell each. By name, over
+/// may change (an assignment, `&mut`, a method that changes its receiver, a call it is handed
+/// to as it is, which may take it as `&mut`), in the closure or out of it: those are shared between the function and its closures, in a cell each. By name, over
 /// every function and closure in `body`, so it may name more locals than need a cell (a shadowed
-/// name, a local of another closure), never fewer.
-fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
+/// name, a local of another closure), never fewer. `refs` are the `&mut T` parameters: a
+/// `move` closure that captures one moves the reference, so it shares it too.
+fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut captured: HashSet<String> = HashSet::new();
     let mut changed: HashSet<String> = HashSet::new();
@@ -1897,25 +2213,65 @@ fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
             moves: false,
             ..
         } => captured.extend(captures.iter().cloned()),
+        // A `move` closure moves a `&mut` reference it captures, not the value behind it.
+        ExprKind::Closure {
+            captures,
+            moves: true,
+            ..
+        } => captured.extend(
+            captures
+                .iter()
+                .filter(|c| refs.contains(&c.as_str()))
+                .cloned(),
+        ),
         ExprKind::Assign { target, .. } | ExprKind::AssignOp { target, .. } => {
             changed.extend(root_var(target).map(str::to_string));
         }
         ExprKind::RefMut(inner) => changed.extend(root_var(inner).map(str::to_string)),
-        ExprKind::MethodCall { recv, method, .. } => {
+        ExprKind::MethodCall {
+            recv, method, args, ..
+        } => {
             let bare = unwrap_deref_var(recv).is_some();
             if MUT_METHODS.contains(&method.as_str())
                 || (bare && !crate::rt::BUILTIN_METHODS.contains(&method.as_str()))
             {
                 changed.extend(root_var(recv).map(str::to_string));
             }
+            changed.extend(passed_bare(args));
         }
+        // A variable handed to a call as it is may be a `&mut` the callee writes through
+        // (`inc(state)` with `state: &mut State`).
+        ExprKind::Call { args, .. } => changed.extend(passed_bare(args)),
         _ => {}
     });
     captured.retain(|n| changed.contains(n));
     captured
 }
 
-/// Whether `body` passes `&mut` anywhere: its calls are then followed by [`Op::Flush`].
+/// The variables among `args` passed as they are (`f(x)`, `f(*x)`).
+fn passed_bare(args: &[ExprIr]) -> impl Iterator<Item = String> + '_ {
+    args.iter()
+        .filter_map(|a| unwrap_deref_var(a).map(str::to_string))
+}
+
+/// Whether `body` passes one of `names` as it is, as the argument of a call.
+fn passes_on(body: &ExprIr, names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    crate::ir::visit_expr(body, &mut |e| {
+        let args = match &e.kind {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args,
+            _ => return,
+        };
+        found |= args
+            .iter()
+            .any(|a| a.as_var().is_some_and(|v| names.contains(&v)));
+    });
+    found
+}
+
 fn hands_out_places(body: &ExprIr) -> bool {
     let mut found = false;
     crate::ir::visit_expr(body, &mut |e| {
@@ -1940,4 +2296,33 @@ fn unwrap_deref_var(expr: &ExprIr) -> Option<&str> {
         cur = expr;
     }
     cur.as_var()
+}
+
+/// A path the engine itself answers (`Some`, `Vec::from`, `String::new`): its range arguments
+/// are made lists. Any other call may reach a host, which reads a range as its bounds.
+pub(crate) fn builtin_path(segs: &[String]) -> bool {
+    if matches!(segs.last().map(String::as_str), Some("Some" | "Ok" | "Err")) {
+        return true;
+    }
+    segs.len() > 1
+        && matches!(
+            segs[0].as_str(),
+            "String"
+                | "Vec"
+                | "VecDeque"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "Option"
+                | "Result"
+                | "Default"
+                | "Box"
+                | "Rc"
+                | "Arc"
+                | "std"
+                | "core"
+                | "alloc"
+                | "iter"
+        )
 }

@@ -58,7 +58,6 @@ fn frame(ctx: &Context, i: usize, mut view: impl FnMut(&mut Ui)) -> (Vec<String>
 }
 
 #[test]
-#[ignore = "review: `colors` state has array fields without from_hot, so its interpreted run never copies out"]
 fn the_colors_view_runs_interpreted_after_a_reload() {
     let _g = setup();
     reload(
@@ -77,7 +76,6 @@ fn the_colors_view_runs_interpreted_after_a_reload() {
 }
 
 #[test]
-#[ignore = "review: state handed bare to a helper inside `ui.horizontal(|ui| ..)` gets no cell; the change is lost"]
 fn a_helper_called_inside_a_container_closure_writes_the_state() {
     let _g = setup();
     // The view changes its state only through helpers, called from `|ui| ..` closures.

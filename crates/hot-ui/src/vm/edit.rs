@@ -1,0 +1,550 @@
+//! The methods that change a list or a string where it stands, past `push`, `pop`, `extend`,
+//! `push_str`, `retain` and `sort_by_key`: `remove`, `insert`, `clear`, `truncate`, `swap`,
+//! `drain`, `dedup`, `sort`, `sort_by` and `reverse` on a list; `clear`, `truncate`, `insert`,
+//! `insert_str` and `remove` on a string. The receiver is a local, a field or element below one,
+//! or a `&mut` parameter (see [`Vm::mut_method`]); what Rust panics on is a diagnostic.
+
+use std::cmp::Ordering;
+use std::rc::Rc;
+
+use super::Vm;
+use crate::backend::{RtVal, UiBackend};
+use crate::deep;
+use crate::diag::Span;
+use crate::nest;
+use crate::rt::{self, EResult, Flow, Runtime};
+use crate::value::HotVal;
+
+/// The in-place methods of this module.
+pub(crate) const EDIT_METHODS: &[&str] = &[
+    "remove",
+    "insert",
+    "clear",
+    "truncate",
+    "swap",
+    "drain",
+    "dedup",
+    "sort",
+    "sort_by",
+    "reverse",
+    "insert_str",
+];
+
+/// A change that does not look at the elements.
+enum Edit {
+    Clear,
+    Truncate(usize),
+    Remove(usize),
+    Swap(usize, usize),
+    Drain(usize, usize),
+    Reverse,
+}
+
+/// Applies `e` to `v`; returns what it took out.
+fn edit_vec<T>(v: &mut Vec<T>, e: &Edit) -> Result<Vec<T>, String> {
+    let len = v.len();
+    Ok(match *e {
+        Edit::Clear => std::mem::take(v),
+        Edit::Truncate(n) => {
+            if n < len {
+                v.split_off(n)
+            } else {
+                Vec::new()
+            }
+        }
+        Edit::Remove(i) => {
+            if i >= len {
+                return Err(format!("removal index (is {i}) should be < len (is {len})"));
+            }
+            vec![v.remove(i)]
+        }
+        Edit::Swap(a, b) => {
+            if a >= len || b >= len {
+                return Err(format!(
+                    "index out of bounds: the len is {len} but the index is {}",
+                    a.max(b)
+                ));
+            }
+            v.swap(a, b);
+            Vec::new()
+        }
+        Edit::Drain(s, e) => {
+            if s > e {
+                return Err(format!("slice index starts at {s} but ends at {e}"));
+            }
+            if e > len {
+                return Err(format!(
+                    "range end index {e} out of range for slice of length {len}"
+                ));
+            }
+            v.drain(s..e).collect()
+        }
+        Edit::Reverse => {
+            v.reverse();
+            Vec::new()
+        }
+    })
+}
+
+/// The `Ordering` value guest code sees (`a.cmp(&b)`, `Ordering::Less`).
+pub(crate) fn ordering_val(o: Ordering) -> HotVal {
+    HotVal::unit_variant(
+        "Ordering",
+        match o {
+            Ordering::Less => "Less",
+            Ordering::Equal => "Equal",
+            Ordering::Greater => "Greater",
+        },
+    )
+}
+
+/// The `Ordering` `v` is, if it is one.
+pub(crate) fn as_ordering(v: &HotVal) -> Option<Ordering> {
+    match v {
+        HotVal::Enum { ty, variant, .. } if &**ty == "Ordering" => match &**variant {
+            "Less" => Some(Ordering::Less),
+            "Equal" => Some(Ordering::Equal),
+            "Greater" => Some(Ordering::Greater),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `Ordering::Less`, `Equal` and `Greater` written as paths (also `cmp::Ordering::..`,
+/// `std::cmp::Ordering::..`, `core::cmp::Ordering::..`).
+pub(crate) fn ordering_const(segs: &[String]) -> Option<HotVal> {
+    let [prefix @ .., ty, name] = segs else {
+        return None;
+    };
+    let std_path = match prefix {
+        [] => true,
+        [b] => b == "cmp",
+        [a, b] => (a == "std" || a == "core") && b == "cmp",
+        _ => false,
+    };
+    if !std_path || ty != "Ordering" {
+        return None;
+    }
+    Some(ordering_val(match name.as_str() {
+        "Less" => Ordering::Less,
+        "Equal" => Ordering::Equal,
+        "Greater" => Ordering::Greater,
+        _ => return None,
+    }))
+}
+
+/// A method of an `Ordering` value: `reverse`, `then`, `is_lt`, `is_le`, `is_gt`, `is_ge`,
+/// `is_eq`, `is_ne`.
+pub(crate) fn ordering_method(o: Ordering, method: &str, args: &[HotVal]) -> Option<HotVal> {
+    Some(match (method, args) {
+        ("reverse", []) => ordering_val(o.reverse()),
+        ("then", [other]) => ordering_val(o.then(as_ordering(other)?)),
+        ("is_lt", []) => HotVal::Bool(o.is_lt()),
+        ("is_le", []) => HotVal::Bool(o.is_le()),
+        ("is_gt", []) => HotVal::Bool(o.is_gt()),
+        ("is_ge", []) => HotVal::Bool(o.is_ge()),
+        ("is_eq", []) => HotVal::Bool(o.is_eq()),
+        ("is_ne", []) => HotVal::Bool(o.is_ne()),
+        _ => return None,
+    })
+}
+
+fn want(method: &str, args: usize, n: usize) -> Result<(), String> {
+    if args == n {
+        Ok(())
+    } else {
+        Err(format!(
+            "`.{method}()` expects {n} argument{}",
+            if n == 1 { "" } else { "s" }
+        ))
+    }
+}
+
+fn index_arg<B: UiBackend>(method: &str, v: &RtVal<B>) -> Result<usize, String> {
+    v.as_hot()
+        .and_then(HotVal::int_value)
+        .and_then(|i| usize::try_from(i).ok())
+        .ok_or_else(|| format!("`.{method}()` expects an index (a `usize`)"))
+}
+
+impl<'a, B: UiBackend> Vm<'a, B> {
+    /// Whether the value in boxed local `at` is a list or a string, which the methods of
+    /// [`EDIT_METHODS`] change in place.
+    pub(super) fn editable(&self, at: usize) -> bool {
+        matches!(
+            self.stack[at].other(),
+            Some(RtVal::Data(HotVal::List(_) | HotVal::Str(_)) | RtVal::List(_))
+        )
+    }
+
+    /// `a.cmp(&b)` and `a.partial_cmp(&b)` of plain data, counted as a comparison is.
+    pub(super) fn compare(
+        &mut self,
+        a: &HotVal,
+        b: &HotVal,
+        partial: bool,
+        span: Span,
+    ) -> EResult<HotVal> {
+        let o = self.walk_counted(span, |budget| deep::partial_cmp(a, b, budget))?;
+        Ok(match (o, partial) {
+            (Some(o), false) => ordering_val(o),
+            (Some(o), true) => HotVal::some(ordering_val(o)),
+            (None, true) => HotVal::none(),
+            (None, false) => {
+                return self.fail(
+                    span,
+                    format!(
+                        "`.cmp()` cannot order {} and {}",
+                        a.type_name(),
+                        b.type_name()
+                    ),
+                )
+            }
+        })
+    }
+
+    /// Method `method` of [`EDIT_METHODS`] on the list or string in boxed local `at`.
+    pub(super) fn edit_method(
+        &mut self,
+        at: usize,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        if matches!(self.stack[at].other(), Some(RtVal::Data(HotVal::Str(_)))) {
+            return self.edit_str(at, method, args, span);
+        }
+        let n = args.len();
+        let edit = match method {
+            "clear" => want(method, n, 0).map(|()| Edit::Clear),
+            "reverse" => want(method, n, 0).map(|()| Edit::Reverse),
+            "truncate" => {
+                want(method, n, 1).and_then(|()| index_arg(method, &args[0]).map(Edit::Truncate))
+            }
+            "remove" => {
+                want(method, n, 1).and_then(|()| index_arg(method, &args[0]).map(Edit::Remove))
+            }
+            "swap" => want(method, n, 2).and_then(|()| {
+                Ok(Edit::Swap(
+                    index_arg(method, &args[0])?,
+                    index_arg(method, &args[1])?,
+                ))
+            }),
+            "drain" => want(method, n, 1).and_then(|()| self.drain_bounds(at, &args[0])),
+            "insert" => {
+                let i = want(method, n, 2).and_then(|()| index_arg(method, &args[0]));
+                return match i {
+                    Ok(i) => {
+                        let item = args.into_iter().nth(1).expect("two arguments");
+                        self.insert_item(at, i, item, span)
+                    }
+                    Err(m) => self.fail(span, m),
+                };
+            }
+            "dedup" | "sort" => {
+                return match want(method, n, 0) {
+                    Ok(()) if method == "dedup" => self.dedup(at, span),
+                    Ok(()) => self.sort_list(at, None, span),
+                    Err(m) => self.fail(span, m),
+                }
+            }
+            "sort_by" => {
+                return match want(method, n, 1) {
+                    Ok(()) => {
+                        let cl = args.into_iter().next().expect("one argument");
+                        self.sort_list(at, Some(cl), span)
+                    }
+                    Err(m) => self.fail(span, m),
+                }
+            }
+            _ => Err(format!("`.{method}()` is not a method of a list")),
+        };
+        let edit = match edit {
+            Ok(e) => e,
+            Err(m) => return self.fail(span, m),
+        };
+        let kept = self.nest_receiver(at, &[], span)?;
+        let out = match self.stack[at].rt_mut() {
+            RtVal::Data(HotVal::List(v)) => {
+                edit_vec(nest::list_mut(v), &edit).map(|t| t.into_iter().map(RtVal::Data).collect())
+            }
+            RtVal::List(v) => edit_vec(v, &edit),
+            other => Err(format!(
+                "`.{method}()` expects a list, got {}",
+                other.kind_name()
+            )),
+        };
+        let taken: Vec<RtVal<B>> = match out {
+            Ok(t) => t,
+            Err(m) => return self.fail(span, m),
+        };
+        self.remember_receiver(at, kept);
+        Ok(match edit {
+            Edit::Remove(_) => taken.into_iter().next().expect("one removed"),
+            Edit::Drain(..) => rt::pack_list(taken),
+            _ => RtVal::Data(HotVal::Unit),
+        })
+    }
+
+    fn list_len(&self, at: usize) -> usize {
+        match self.stack[at].other() {
+            Some(RtVal::Data(HotVal::List(v))) => v.len(),
+            Some(RtVal::List(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
+    /// The bounds of `drain(range)` on the list in `at`: `a..b` or `a..=b`; or a start alone,
+    /// which is how the codegen passes `drain(a..)` and `drain(..)`.
+    fn drain_bounds(&self, at: usize, arg: &RtVal<B>) -> Result<Edit, String> {
+        let bad = || "`.drain()` expects a range of indexes (`a..b`, `a..`, `..`)".to_string();
+        let to_usize = |v: &HotVal| {
+            v.int_value()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or_else(bad)
+        };
+        let h = arg.as_hot().ok_or_else(bad)?;
+        if let Some((s, e, inclusive)) = h.as_range() {
+            let e = to_usize(e)?;
+            return Ok(Edit::Drain(to_usize(s)?, e + usize::from(inclusive)));
+        }
+        Ok(Edit::Drain(to_usize(h)?, self.list_len(at)))
+    }
+
+    fn insert_item(
+        &mut self,
+        at: usize,
+        i: usize,
+        item: RtVal<B>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let len = self.list_len(at);
+        if i > len {
+            return self.fail(
+                span,
+                format!("insertion index (is {i}) should be <= len (is {len})"),
+            );
+        }
+        self.vm_check_len(len as u128 + 1, span)?;
+        self.alloc(16, span)?;
+        let kept = self.nest_receiver(at, std::slice::from_ref(&item), span)?;
+        let slot = self.stack[at].rt_mut();
+        match slot {
+            RtVal::Data(HotVal::List(v)) => match item.into_hot() {
+                Ok(h) => nest::list_mut(v).insert(i, h),
+                Err(r) => {
+                    let mut mixed: Vec<RtVal<B>> = nest::list_items(std::mem::take(v))
+                        .into_iter()
+                        .map(RtVal::Data)
+                        .collect();
+                    mixed.insert(i, r);
+                    *slot = RtVal::List(mixed);
+                }
+            },
+            RtVal::List(v) => v.insert(i, item),
+            _ => unreachable!("an editable list"),
+        }
+        self.remember_receiver(at, kept);
+        Ok(RtVal::Data(HotVal::Unit))
+    }
+
+    /// Takes the list in `at` out as data (every element data), or fails naming `method`.
+    fn take_data_list(&mut self, at: usize, method: &str, span: Span) -> EResult<Vec<HotVal>> {
+        let items = match self.stack[at].rt_mut() {
+            RtVal::Data(HotVal::List(v)) => Ok(nest::list_items(std::mem::take(v))),
+            RtVal::List(v) if v.iter().all(RtVal::is_data) => Ok(std::mem::take(v)
+                .into_iter()
+                .filter_map(|x| x.into_hot().ok())
+                .collect()),
+            _ => Err(()),
+        };
+        match items {
+            Ok(items) => Ok(items),
+            Err(()) => self.fail(
+                span,
+                format!("`.{method}()` compares elements, which must be data"),
+            ),
+        }
+    }
+
+    fn dedup(&mut self, at: usize, span: Span) -> EResult<RtVal<B>> {
+        let items = self.take_data_list(at, "dedup", span)?;
+        let mut kept: Vec<HotVal> = Vec::with_capacity(items.len());
+        let mut rest = items.into_iter();
+        let res = self.walk_counted(span, |budget| {
+            for item in rest.by_ref() {
+                if let Some(last) = kept.last() {
+                    if deep::eq(last, &item, budget)? {
+                        continue;
+                    }
+                }
+                kept.push(item);
+            }
+            Ok(())
+        });
+        // Whatever happens, the list goes back (the rest unexamined when the run ran out).
+        kept.extend(rest);
+        *self.stack[at].rt_mut() = RtVal::Data(HotVal::list(kept));
+        res.map(|()| RtVal::Data(HotVal::Unit))
+    }
+
+    /// `sort` (by the elements' order) or `sort_by` with the closure `by` (which returns an
+    /// `Ordering`); stable, as Rust's.
+    fn sort_list(&mut self, at: usize, by: Option<RtVal<B>>, span: Span) -> EResult<RtVal<B>> {
+        let method = if by.is_some() { "sort_by" } else { "sort" };
+        let mut items = self.take_data_list(at, method, span)?;
+        let mut failed: Option<Flow> = None;
+        match by {
+            None => {
+                let mut budget = u64::from(self.fuel);
+                let mut out_of_ops = false;
+                items.sort_by(|a, b| {
+                    if out_of_ops {
+                        return Ordering::Equal;
+                    }
+                    match deep::partial_cmp(a, b, &mut budget) {
+                        Ok(o) => o.unwrap_or(Ordering::Equal),
+                        Err(deep::OutOfOps) => {
+                            out_of_ops = true;
+                            Ordering::Equal
+                        }
+                    }
+                });
+                let res = self.walk_counted(span, |b| {
+                    *b = budget;
+                    if out_of_ops {
+                        Err(deep::OutOfOps)
+                    } else {
+                        Ok(())
+                    }
+                });
+                failed = res.err();
+            }
+            Some(cl) => {
+                items.sort_by(|a, b| {
+                    if failed.is_some() {
+                        return Ordering::Equal;
+                    }
+                    let Some(c) = cl.try_clone() else {
+                        failed = Some(Flow::Err(self.mk_diag(
+                            span,
+                            "`.sort_by()` closure must be callable repeatedly".to_string(),
+                            None,
+                        )));
+                        return Ordering::Equal;
+                    };
+                    let args = vec![RtVal::Data(a.clone()), RtVal::Data(b.clone())];
+                    match self.call_rt_closure(c, args, span) {
+                        Ok(r) => match r.as_hot().and_then(as_ordering) {
+                            Some(o) => o,
+                            None => {
+                                failed = Some(Flow::Err(self.mk_diag(
+                                    span,
+                                    format!(
+                                        "`.sort_by()` closure must return an `Ordering`, got {}",
+                                        r.kind_name()
+                                    ),
+                                    None,
+                                )));
+                                Ordering::Equal
+                            }
+                        },
+                        Err(f) => {
+                            failed = Some(f);
+                            Ordering::Equal
+                        }
+                    }
+                });
+            }
+        }
+        // The list goes back whether or not the sort finished.
+        *self.stack[at].rt_mut() = RtVal::Data(HotVal::list(items));
+        match failed {
+            Some(f) => Err(f),
+            None => Ok(RtVal::Data(HotVal::Unit)),
+        }
+    }
+
+    fn edit_str(
+        &mut self,
+        at: usize,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let cur: Rc<str> = match self.stack[at].other() {
+            Some(RtVal::Data(HotVal::Str(s))) => s.clone(),
+            _ => unreachable!("checked by the caller"),
+        };
+        let boundary = |v: usize| -> Result<usize, String> {
+            if v > cur.len() || !cur.is_char_boundary(v) {
+                return Err(format!(
+                    "byte index {v} is not a char boundary of a string of {} bytes",
+                    cur.len()
+                ));
+            }
+            Ok(v)
+        };
+        let n = args.len();
+        let res: Result<(String, Option<HotVal>), String> = match method {
+            "clear" => want(method, n, 0).map(|()| (String::new(), None)),
+            "truncate" => want(method, n, 1)
+                .and_then(|()| index_arg(method, &args[0]))
+                .and_then(|n| {
+                    if n >= cur.len() {
+                        Ok((cur.to_string(), None))
+                    } else {
+                        boundary(n).map(|n| (cur[..n].to_string(), None))
+                    }
+                }),
+            "insert" | "insert_str" => want(method, n, 2)
+                .and_then(|()| index_arg(method, &args[0]))
+                .and_then(boundary)
+                .and_then(|i| {
+                    let text = match (method, args[1].as_hot()) {
+                        ("insert", Some(HotVal::Char(c))) => c.to_string(),
+                        ("insert_str", Some(HotVal::Str(t))) => t.to_string(),
+                        _ => {
+                            return Err(format!(
+                                "`.{method}()` expects an index and {}",
+                                if method == "insert" {
+                                    "a char"
+                                } else {
+                                    "a `&str`"
+                                }
+                            ))
+                        }
+                    };
+                    let mut next = String::with_capacity(cur.len() + text.len());
+                    next.push_str(&cur[..i]);
+                    next.push_str(&text);
+                    next.push_str(&cur[i..]);
+                    Ok((next, None))
+                }),
+            "remove" => want(method, n, 1)
+                .and_then(|()| index_arg(method, &args[0]))
+                .and_then(boundary)
+                .and_then(|i| match cur[i..].chars().next() {
+                    Some(c) => {
+                        let mut next = cur.to_string();
+                        next.remove(i);
+                        Ok((next, Some(HotVal::Char(c))))
+                    }
+                    None => Err("cannot remove a char at the end of a string".to_string()),
+                }),
+            _ => Err(format!("`.{method}()` is not a method of a string")),
+        };
+        let (next, out) = match res {
+            Ok(r) => r,
+            Err(m) => return self.fail(span, m),
+        };
+        let grown = next.len().saturating_sub(cur.len());
+        if grown > 0 {
+            self.vm_check_str(next.len() as u128, span)?;
+            self.alloc(grown, span)?;
+        }
+        *self.stack[at].rt_mut() = RtVal::Data(HotVal::Str(Rc::from(next)));
+        Ok(RtVal::Data(out.unwrap_or(HotVal::Unit)))
+    }
+}

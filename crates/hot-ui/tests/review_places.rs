@@ -69,7 +69,6 @@ fn field<'a>(v: &'a HotVal, name: &str) -> &'a HotVal {
 }
 
 #[test]
-#[ignore = "review: a `&mut` variable passed bare to a helper inside a non-move closure gets no cell; the change is lost"]
 fn a_mut_state_handed_to_a_helper_inside_a_host_closure_is_written() {
     let e = engine(
         r#"
@@ -86,7 +85,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: a `&mut` variable passed bare to a helper inside a local closure gets no cell; the change is lost"]
 fn a_mut_state_handed_to_a_helper_inside_a_local_closure_is_written() {
     let e = engine(
         r#"
@@ -104,7 +102,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: each host-called closure gets a fresh fuel budget, so a frame runs render_ops x callback_ops"]
 fn callback_fuel_bounds_the_whole_run_not_each_host_closure() {
     let mut e = HotEngine::new(
         EvalLimits::DEFAULT
@@ -132,7 +129,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: a place handed to a host value in a callee frame is dropped when that frame returns"]
 fn a_widget_built_in_a_helper_writes_its_place_when_the_caller_adds_it() {
     let e = engine(
         r#"
@@ -149,7 +145,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> f64 {
 }
 
 #[test]
-#[ignore = "review: a place handed to a host value inside a host closure is dropped when the closure returns"]
 fn a_widget_built_in_a_closure_writes_its_place_when_added_after_it() {
     let e = engine(
         r#"

@@ -123,6 +123,8 @@ pub(crate) struct Proto {
     pub consts: Vec<HotVal>,
     pub strs: Vec<Rc<str>>,
     pub paths: Vec<Rc<[String]>>,
+    /// For each path, where the host answered it last (see [`RouteCache`]).
+    pub path_routes: Vec<RouteCache>,
     pub calls: Vec<CallDesc>,
     pub methods: Vec<MethodDesc>,
     pub fields: Vec<FieldDesc>,
@@ -232,6 +234,37 @@ pub(crate) struct CallDesc {
     pub engine_absent: std::cell::Cell<u64>,
     /// The backend's [`crate::UiBackend::fn_id`] for the path, asked once per backend type.
     pub id: BackendId,
+    /// For a name imported from outside the engine: the path the backend's function is asked
+    /// at, as chosen at a link epoch (plus one) for a backend type.
+    /// Where the host answered the call last, when nothing in the engine did.
+    pub route: RouteCache,
+    #[allow(clippy::type_complexity)]
+    pub backend_path: std::cell::RefCell<Option<(u64, std::any::TypeId, Option<Rc<[String]>>)>>,
+}
+
+/// What a call site or path remembers of the host's answer: valid for one link epoch, host
+/// table stamp, outside filter generation and backend type ([`RouteKey`]), during which the
+/// engine's names, the host table and the filter all answer the same.
+#[derive(Default)]
+pub(crate) struct RouteCache(std::cell::RefCell<Option<(RouteKey, Rc<dyn std::any::Any>)>>);
+
+/// (link epoch plus one, host table stamp, outside filter generation, backend type).
+pub(crate) type RouteKey = (u64, u64, u64, std::any::TypeId);
+
+impl RouteCache {
+    /// The route remembered under `key`.
+    #[inline]
+    pub(crate) fn get(&self, key: RouteKey) -> Option<Rc<dyn std::any::Any>> {
+        match &*self.0.borrow() {
+            Some((k, r)) if *k == key => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    /// Remembers `route` under `key`.
+    pub(crate) fn set(&self, key: RouteKey, route: Rc<dyn std::any::Any>) {
+        *self.0.borrow_mut() = Some((key, route));
+    }
 }
 
 /// A backend's number for a name ([`crate::UiBackend::method_id`],
@@ -292,6 +325,8 @@ impl CallDesc {
             host_absent: Default::default(),
             outside_ok: Default::default(),
             engine_absent: Default::default(),
+            backend_path: Default::default(),
+            route: Default::default(),
             id: BackendId::default(),
         }
     }
@@ -330,6 +365,9 @@ pub(crate) enum MutTo {
     Place(u32),
     /// A temporary (`&mut 5`, `&mut x.clone()`): writes go nowhere.
     Temp,
+    /// A closure parameter passed on as it is (`|v| ui.text(v)`): a place, written back to the
+    /// parameter, only when the closure was given a place for it.
+    IfPlace(u16),
 }
 
 /// One step down a [`PlaceDesc`].
