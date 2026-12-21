@@ -94,3 +94,21 @@ fn an_unknown_window_method_names_the_window_type_and_its_own_methods() {
     let d = run(r#"pub fn f(ui: &mut Ui) { ui.labl("x"); }"#).unwrap_err();
     assert_eq!(d.hint.as_deref(), Some("Did you mean '.label()'?"));
 }
+
+#[test]
+fn opaque_values_print_with_their_own_debug_and_display() {
+    let out = run(r#"
+pub fn f(ui: &mut Ui) -> String {
+    let v = vec2(1.0, 2.5);
+    let s = size(3.0, 4.0);
+    format!("{:?} {} {:?} {:?} {} {:?}", v, v, vec![v, v], s, s, blob())
+}
+"#)
+    .expect("runs");
+    let out = out.as_str().unwrap_or_default().to_string();
+    assert!(
+        out.starts_with("[1.0 2.5] [1.0 2.5] [[1.0 2.5], [1.0 2.5]] Size(3.0, 4.0) 3x4 <"),
+        "{out}"
+    );
+    assert!(out.ends_with("::imm::V2>"), "{out}");
+}

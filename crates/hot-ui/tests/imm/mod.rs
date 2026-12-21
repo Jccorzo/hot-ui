@@ -20,6 +20,9 @@
 //!   `kit::scale(f64)` (twice its argument), which `known_fns` lists; `kit::Knob::new` is
 //!   `Knob::new`.
 //! - The window is named `Ui` in messages, and only its own methods are near misses.
+//! - `vec2(x, y)` (a host table function): an opaque `V2` that prints with its `Debug`
+//!   (`[x y]`); `size(w, h)` an opaque `Size` that prints with `Debug` and `Display` (`wxh`);
+//!   `blob()` an opaque value that does not print.
 //! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
 //!   text, `start end inclusive`.
 
@@ -56,10 +59,41 @@ impl Imm {
             p.set(HotVal::Int(n + 1));
             Ok(RtVal::Data(HotVal::Unit))
         });
+        t.register_fn("vec2", |args, _ctx| {
+            let f = |i: usize| args.get(i).and_then(RtVal::as_f64).unwrap_or(0.0);
+            Ok(RtVal::Data(HotVal::opaque_debug(V2(f(0), f(1)))))
+        });
+        t.register_fn("size", |args, _ctx| {
+            let f = |i: usize| args.get(i).and_then(RtVal::as_f64).unwrap_or(0.0);
+            Ok(RtVal::Data(HotVal::opaque_display(Size(f(0), f(1)))))
+        });
+        t.register_fn("blob", |_args, _ctx| {
+            Ok(RtVal::Data(HotVal::opaque(V2(0.0, 0.0))))
+        });
         t.register_fn("bounds", |args, _ctx| {
             Ok(RtVal::Data(HotVal::str(bounds(args.first())?)))
         });
         Imm(Rc::new(t))
+    }
+}
+
+/// A host value that prints with its `Debug`.
+#[derive(Clone, Copy)]
+pub struct V2(pub f64, pub f64);
+
+impl std::fmt::Debug for V2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{:?} {:?}]", self.0, self.1)
+    }
+}
+
+/// A host value that prints with its `Debug` and its `Display`.
+#[derive(Clone, Copy, Debug)]
+pub struct Size(pub f64, pub f64);
+
+impl std::fmt::Display for Size {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}x{}", self.0, self.1)
     }
 }
 
