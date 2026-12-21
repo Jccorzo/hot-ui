@@ -44,32 +44,40 @@ fn measure(mut view: impl FnMut(&mut egui::Ui)) -> (Duration, Duration) {
     (frame_times[FRAMES / 2], view_times[FRAMES / 2])
 }
 
-#[test]
-#[ignore = "timing; run with --release --ignored --nocapture"]
-fn hundred_widgets() {
+/// Times `function` of `views::bench` compiled (`compiled`) and interpreted, and prints both.
+fn compare(function: &str, mut compiled: impl FnMut(&mut egui::Ui)) {
     let engine = engine();
     let backend = EguiBackend::current();
-    let widgets = ROWS * 3 + ROWS / 4;
-    let (cf, cv) = measure(|ui| {
-        views::bench::bench(ui, ROWS);
-    });
+    let widgets = ROWS * 3 + if function == "bench" { ROWS / 4 } else { 0 };
+    let (cf, cv) = measure(|ui| compiled(ui));
     let (iff, iv) = measure(|ui| {
         backend
             .run_view(
                 &engine,
                 "views::bench",
-                "bench",
+                function,
                 ui,
                 vec![HotVal::Int(ROWS as i64)],
             )
             .unwrap();
     });
-    println!("{widgets} widgets, median of {FRAMES} frames");
-    println!("compiled:    frame {cf:?}, view {cv:?}");
-    println!("interpreted: frame {iff:?}, view {iv:?}");
+    println!("{function}: {widgets} widgets, median of {FRAMES} frames");
+    println!("  compiled:    frame {cf:?}, view {cv:?}");
+    println!("  interpreted: frame {iff:?}, view {iv:?}");
     println!(
-        "view time interpreted / compiled: {:.2}x; frame time: {:.2}x",
+        "  view time interpreted / compiled: {:.2}x; frame time: {:.2}x",
         iv.as_secs_f64() / cv.as_secs_f64(),
         iff.as_secs_f64() / cf.as_secs_f64()
     );
+}
+
+#[test]
+#[ignore = "timing; run with --release --ignored --nocapture"]
+fn hundred_widgets() {
+    compare("bench", |ui| {
+        views::bench::bench(ui, ROWS);
+    });
+    compare("bench_rows", |ui| {
+        views::bench::bench_rows(ui, ROWS);
+    });
 }

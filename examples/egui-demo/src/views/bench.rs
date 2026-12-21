@@ -24,3 +24,19 @@ pub fn bench(ui: &mut egui::Ui, n: usize) -> usize {
     });
     clicks
 }
+
+/// The same widgets with each row in its own `ui.horizontal(|ui| ..)`: one closure run per row.
+pub fn bench_rows(ui: &mut egui::Ui, n: usize) -> usize {
+    let mut clicks = 0;
+    for i in 0..n {
+        let row = ui.horizontal(|ui| {
+            ui.label(format!("item {i}"));
+            ui.label(RichText::new("status").color(Color32::LIGHT_GREEN));
+            ui.add(Button::new("open").small()).clicked()
+        });
+        if row.inner {
+            clicks += 1;
+        }
+    }
+    clicks
+}

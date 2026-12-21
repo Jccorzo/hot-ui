@@ -19,7 +19,7 @@ pub fn hot_container_ctor<S: ArgSource + ?Sized>(
         hot_opaque::<S, ::std::sync::Arc<__egui::Style>>(args, c, 0, "a Style (`ui.style()`)")
     };
     let kind = match f {
-        FnM::FrameNew => {
+        FnM::FrameNew | FnM::FrameDefault => {
             hot_arity(args, c, 0)?;
             NodeKind::Frame(__egui::Frame::new())
         }

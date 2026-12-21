@@ -306,11 +306,7 @@ hot_egui_names! {
         Interact = "interact",
         Union = "union",
         ScrollToMe = "scroll_to_me",
-        Rect = "rect",
-        Id = "id",
-        // `InnerResponse` and friends.
-        Inner = "inner",
-        Response = "response",
+        // `CollapsingResponse`.
         FullyOpen = "fully_open",
         FullyClosed = "fully_closed",
     }
@@ -372,8 +368,6 @@ hot_egui_names! {
         Width = "width",
         Height = "height",
         Center = "center",
-        Min = "min",
-        Max = "max",
         Contains = "contains",
         Expand = "expand",
         Shrink = "shrink",
@@ -432,6 +426,7 @@ hot_egui_names! {
         RadioButtonNew = "RadioButton::new",
         // Containers
         FrameNew = "Frame::new",
+        FrameDefault = "Frame::default",
         FrameGroup = "Frame::group",
         FrameCanvas = "Frame::canvas",
         FrameDarkCanvas = "Frame::dark_canvas",

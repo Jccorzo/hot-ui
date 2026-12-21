@@ -11,6 +11,7 @@ pub mod views {
     pub mod buttons;
     pub mod containers;
     pub mod layout;
+    pub mod misc;
     pub mod responses;
     pub mod text;
     pub mod widgets;
@@ -24,6 +25,7 @@ pub mod sources {
         ("views::buttons", include_str!("views/buttons.rs")),
         ("views::containers", include_str!("views/containers.rs")),
         ("views::layout", include_str!("views/layout.rs")),
+        ("views::misc", include_str!("views/misc.rs")),
         ("views::responses", include_str!("views/responses.rs")),
         ("views::text", include_str!("views/text.rs")),
         ("views::widgets", include_str!("views/widgets.rs")),

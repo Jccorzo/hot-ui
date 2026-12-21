@@ -258,15 +258,7 @@ pub fn hot_response_call(
             r.scroll_to_me(align);
             hot_ok(hot_data(hot_ui::HotVal::Unit))
         }
-        RespM::Rect => {
-            hot_arity(args, c, 0)?;
-            hot_ok(hot_opaque_val(r.rect))
-        }
-        RespM::Id => {
-            hot_arity(args, c, 0)?;
-            hot_ok(hot_opaque_val(r.id))
-        }
-        RespM::Inner | RespM::Response | RespM::FullyOpen | RespM::FullyClosed => {
+        RespM::FullyOpen | RespM::FullyClosed => {
             ::std::result::Result::Ok(::std::option::Option::None)
         }
     }

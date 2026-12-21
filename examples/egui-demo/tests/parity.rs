@@ -102,6 +102,19 @@ fn container_values() {
 }
 
 #[test]
+fn misc() {
+    let names = vec!["ann".to_string(), "bo".to_string()];
+    let hot = HotVal::list(names.iter().map(HotVal::str).collect());
+    parity(
+        &frames(3),
+        |ui| views::misc::misc(ui, names.clone()),
+        "views::misc",
+        "misc",
+        vec![hot],
+    );
+}
+
+#[test]
 fn widgets() {
     parity(
         &frames(2),
@@ -122,6 +135,21 @@ fn responses() {
         vec![],
     );
     assert_eq!(a.iter().map(HotVal::str).collect::<Vec<_>>(), b);
+}
+
+#[test]
+fn bench_rows_view() {
+    let (a, b) = parity(
+        &frames(2),
+        |ui| views::bench::bench_rows(ui, 25),
+        "views::bench",
+        "bench_rows",
+        vec![HotVal::Int(25)],
+    );
+    assert_eq!(
+        a.iter().map(|n| HotVal::Int(*n as i64)).collect::<Vec<_>>(),
+        b
+    );
 }
 
 #[test]
