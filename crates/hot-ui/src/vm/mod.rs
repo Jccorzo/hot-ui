@@ -2833,7 +2833,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(v) = edit::ordering_const(segs) {
             return Ok((PathOut::Value(RtVal::Data(v)), None));
         }
-        if let Some(v) = rt::int_type_const(segs) {
+        if let Some(v) = prim_const(module, segs) {
             return match v {
                 Ok(v) => Ok((PathOut::Value(RtVal::Data(v)), None)),
                 Err(m) => self.fail(span, m),
@@ -4561,7 +4561,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(v) = edit::ordering_const(segs) {
             return Ok(Some(v));
         }
-        if let Some(v) = rt::int_type_const(segs) {
+        if let Some(v) = prim_const(module, segs) {
             return Ok(v.ok());
         }
         let v = match self.linked_const(module, segs, Span::default()) {
@@ -5073,6 +5073,19 @@ fn lit_value(l: &LitIr) -> HotVal {
 }
 
 /// `?`: `Ok(Ok(inner))` continues, `Ok(Err(value))` returns `value`, `Err(kind)` is a type error.
+/// A constant of a primitive type (`u8::MAX`, `f64::NAN`, `std::f64::consts::PI`), written
+/// out or through a `use` of the module (`use std::f64::consts::PI;`, `use std::f64::consts;`).
+fn prim_const(module: &VmModule, segs: &[String]) -> Option<Result<HotVal, String>> {
+    let direct = |segs: &[String]| rt::int_type_const(segs).or_else(|| rt::float_type_const(segs));
+    if let Some(v) = direct(segs) {
+        return Some(v);
+    }
+    let full = module.scope.uses().get(segs.first()?)?;
+    let mut path = full.clone();
+    path.extend(segs[1..].iter().cloned());
+    direct(&path)
+}
+
 fn try_value<B: UiBackend>(v: RtVal<B>) -> Result<Result<RtVal<B>, RtVal<B>>, &'static str> {
     match v {
         RtVal::Opt(Some(v)) => Ok(Ok(*v)),

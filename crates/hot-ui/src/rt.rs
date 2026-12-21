@@ -1708,6 +1708,11 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     if let HotVal::Float(f) = val {
         match method {
             "abs" => return Ok(RtVal::Data(HotVal::Float(f.abs()))),
+            "is_nan" if args.is_empty() => return Ok(RtVal::Data(HotVal::Bool(f.is_nan()))),
+            "is_finite" if args.is_empty() => return Ok(RtVal::Data(HotVal::Bool(f.is_finite()))),
+            "is_infinite" if args.is_empty() => {
+                return Ok(RtVal::Data(HotVal::Bool(f.is_infinite())))
+            }
             "round" => return Ok(RtVal::Data(HotVal::Float(f.round()))),
             "floor" => return Ok(RtVal::Data(HotVal::Float(f.floor()))),
             "ceil" => return Ok(RtVal::Data(HotVal::Float(f.ceil()))),
@@ -2220,8 +2225,104 @@ pub(crate) fn int_type_const(segs: &[String]) -> Option<Result<HotVal, String>> 
             .and_then(HotVal::from_i128)
             .ok_or_else(|| wide_int_error(&what)),
         "BITS" => Ok(HotVal::Int(bits)),
+        n if is_const_name(n) => Err(format!("`{what}` is not a constant the engine knows")),
         _ => return None,
     })
+}
+
+/// Whether `name` is written as a constant is (`MAX`, `FRAC_PI_2`), not a function (`from`).
+fn is_const_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The constants of `f32` and `f64` (`f64::NAN`, `f32::MAX`, `std::f64::consts::PI`) and of
+/// `char`, when `segs` names one of those types: the value, or that there is no such constant
+/// (it is not left to name an enum variant).
+pub(crate) fn float_type_const(segs: &[String]) -> Option<Result<HotVal, String>> {
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    let rest = match segs.as_slice() {
+        ["std" | "core", rest @ ..] => rest,
+        rest => rest,
+    };
+    let (ty, consts, name) = match rest {
+        [ty @ ("f32" | "f64" | "char"), name] => (*ty, false, *name),
+        [ty @ ("f32" | "f64"), "consts", name] => (*ty, true, *name),
+        _ => return None,
+    };
+    if !is_const_name(name) {
+        return None;
+    }
+    let unknown = || {
+        Err(format!(
+            "`{}` is not a constant the engine knows",
+            segs.join("::")
+        ))
+    };
+    if ty == "char" {
+        return Some(match name {
+            "MAX" => Ok(HotVal::Char(char::MAX)),
+            "REPLACEMENT_CHARACTER" => Ok(HotVal::Char(char::REPLACEMENT_CHARACTER)),
+            _ => unknown(),
+        });
+    }
+    macro_rules! table {
+        ($t:ident) => {{
+            use std::$t::consts as c;
+            let f = |x: $t| Some(HotVal::Float(f64::from(x)));
+            let i = |x: i64| Some(HotVal::Int(x));
+            if consts {
+                match name {
+                    "PI" => f(c::PI),
+                    "TAU" => f(c::TAU),
+                    "E" => f(c::E),
+                    "SQRT_2" => f(c::SQRT_2),
+                    "FRAC_1_SQRT_2" => f(c::FRAC_1_SQRT_2),
+                    "FRAC_2_SQRT_PI" => f(c::FRAC_2_SQRT_PI),
+                    "FRAC_1_PI" => f(c::FRAC_1_PI),
+                    "FRAC_2_PI" => f(c::FRAC_2_PI),
+                    "FRAC_PI_2" => f(c::FRAC_PI_2),
+                    "FRAC_PI_3" => f(c::FRAC_PI_3),
+                    "FRAC_PI_4" => f(c::FRAC_PI_4),
+                    "FRAC_PI_6" => f(c::FRAC_PI_6),
+                    "FRAC_PI_8" => f(c::FRAC_PI_8),
+                    "LN_2" => f(c::LN_2),
+                    "LN_10" => f(c::LN_10),
+                    "LOG2_E" => f(c::LOG2_E),
+                    "LOG10_E" => f(c::LOG10_E),
+                    "LOG2_10" => f(c::LOG2_10),
+                    "LOG10_2" => f(c::LOG10_2),
+                    _ => None,
+                }
+            } else {
+                match name {
+                    "NAN" => f($t::NAN),
+                    "INFINITY" => f($t::INFINITY),
+                    "NEG_INFINITY" => f($t::NEG_INFINITY),
+                    "MAX" => f($t::MAX),
+                    "MIN" => f($t::MIN),
+                    "MIN_POSITIVE" => f($t::MIN_POSITIVE),
+                    "EPSILON" => f($t::EPSILON),
+                    "RADIX" => i($t::RADIX.into()),
+                    "DIGITS" => i($t::DIGITS.into()),
+                    "MANTISSA_DIGITS" => i($t::MANTISSA_DIGITS.into()),
+                    "MIN_EXP" => i($t::MIN_EXP.into()),
+                    "MAX_EXP" => i($t::MAX_EXP.into()),
+                    "MIN_10_EXP" => i($t::MIN_10_EXP.into()),
+                    "MAX_10_EXP" => i($t::MAX_10_EXP.into()),
+                    _ => None,
+                }
+            }
+        }};
+    }
+    let v = if ty == "f32" {
+        table!(f32)
+    } else {
+        table!(f64)
+    };
+    Some(v.map_or_else(unknown, Ok))
 }
 
 /// An `as` cast of plain data to type `ty`, as Rust does it: integer to integer truncates to

@@ -322,3 +322,37 @@ pub fn shadow(U) -> i64 { let mut n = 0; 'a: for i in 0..3 { 'a: for j in 0..3 {
         "labeled block",
     );
 }
+
+/// The constants of the float types and `std::f64::consts` are numbers, written out or through
+/// a `use`; a constant the engine does not know is a diagnostic, not an enum value.
+#[test]
+fn float_constants_are_numbers() {
+    let e = engine(&format!(
+        r#"
+use std::f64::consts::PI;
+use std::f32::consts;
+pub fn f({U}) -> String {{
+    let xs = [f32::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN_POSITIVE, f64::EPSILON];
+    format!("{{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}}", xs[0].is_nan(), xs[1] > f64::MAX, xs[2] < 0.0, xs[3] == f64::MAX,
+        PI == std::f64::consts::PI, (consts::PI - 3.14159).abs() < 1e-5, (std::f64::consts::TAU - 2.0 * PI).abs() < 1e-12,
+        f32::MAX as f64 > 3.4e38, f64::RADIX + u8::MAX as u32 as i64, 1.0 + f64::EPSILON > 1.0)
+}}
+"#
+    ));
+    assert_eq!(
+        outcome(&e, "f"),
+        Ok(HotVal::str(
+            "true true true true true true true true 257 true"
+        ))
+    );
+    fails(
+        &format!("pub fn f({U}) -> f64 {{ f64::NOPE }}"),
+        "f",
+        "not a constant",
+    );
+    fails(
+        &format!("pub fn f({U}) -> i64 {{ i64::NOPE }}"),
+        "f",
+        "not a constant",
+    );
+}
