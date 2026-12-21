@@ -303,11 +303,11 @@ impl HotVal {
         }
     }
 
-    /// A range value: `start..end`, or `start..=end` when `inclusive`. Guest code makes one for
-    /// a range with a float bound (`0.0..=1.0`) and for a range written straight as the
-    /// argument of a call that is not one of the built-in methods (`Slider::new(&mut v, 0..=10)`):
-    /// a struct named `Range` or `RangeInclusive` with the fields `start` and `end`.
-    /// [`HotVal::as_range`] reads it.
+    /// A range value: `start..end`, or `start..=end` when `inclusive`: what guest code's
+    /// `a..b` and `a..=b` evaluate to, integer or float, as a struct named `Range` or
+    /// `RangeInclusive` with the fields `start` and `end`. [`HotVal::as_range`] reads it. Guest
+    /// code that iterates or collects an integer range, or hands it to a built-in method, gets
+    /// its numbers there.
     pub fn range(start: HotVal, end: HotVal, inclusive: bool) -> Self {
         let name = if inclusive { "RangeInclusive" } else { "Range" };
         HotVal::Struct(Rc::new(StructVal::new(

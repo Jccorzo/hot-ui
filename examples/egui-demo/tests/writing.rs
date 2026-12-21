@@ -155,7 +155,6 @@ fn a_window_closed_by_its_button() {
 }
 
 #[test]
-#[ignore = "waits on float ranges in the engine (`0.0..=1.0`)"]
 fn a_float_slider() {
     let (v, _) = parity_with_state(
         &[Step::DragFromText(
@@ -171,7 +170,6 @@ fn a_float_slider() {
 }
 
 #[test]
-#[ignore = "waits on the engine handing a bare `&mut` parameter to a host call as a place"]
 fn a_bare_mut_parameter() {
     let (on, _) = parity_with_state(&[Step::ClickText("Bare")], false, "bare", form::bare);
     assert!(on);

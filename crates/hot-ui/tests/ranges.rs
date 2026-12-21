@@ -1,5 +1,5 @@
-//! Ranges as values: a range with float bounds, and a range written as the argument of a call
-//! a host may answer, is a range value the host reads with `HotVal::as_range`.
+//! Ranges as values: a range is its bounds (`HotVal::range`), which a host reads with
+//! `HotVal::as_range`; guest code that iterates or collects it gets its numbers.
 
 #![cfg(feature = "vm")]
 
@@ -63,7 +63,7 @@ fn a_float_range_in_a_let_reaches_the_host() {
             format!("{} {} {} {}", bounds(r.clone()), r.contains(&0.5), r.contains(&0.8), s)
         }"#,
     );
-    assert_eq!(out, "0.25 0.75 true true false 0.25..=0.75 [1, 2, 3]");
+    assert_eq!(out, "0.25 0.75 true true false 0.25..=0.75 1..4");
 }
 
 #[test]
@@ -96,4 +96,22 @@ fn stepping_through_a_float_range_is_an_error() {
     assert!(d.message.contains("float range"), "{d}");
     let d = run(r#"pub fn f(ui: &mut Ui) { let _ = bounds(0..1.0); }"#).unwrap_err();
     assert!(d.message.contains("same type"), "{d}");
+}
+
+#[test]
+fn a_wide_integer_range_reaches_the_host_without_its_numbers() {
+    let out = text(
+        r#"pub fn f(ui: &mut Ui) -> String {
+            let r = 0..=1_000_000;
+            let mut v: Vec<i64> = Vec::new();
+            let small = 2..5;
+            v.extend(small);
+            let w: Vec<i64> = (0..2).collect();
+            format!("{} {} {:?} {:?} {}", ui.bounds(r.clone()), r.len(), v, w, r.contains(&7))
+        }"#,
+    );
+    assert_eq!(out, "0 1000000 true 1000001 [2, 3, 4] [0, 1] true");
+    let d = run(r#"pub fn f(ui: &mut Ui) { let v: Vec<i64> = (0..1_000_000).collect(); }"#)
+        .unwrap_err();
+    assert!(d.message.contains("collection length"), "{d}");
 }

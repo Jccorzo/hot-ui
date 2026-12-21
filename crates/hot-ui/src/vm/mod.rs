@@ -1495,7 +1495,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 Err(m) => return self.fail(span, m),
                             }
                         }
-                        let args = self.pop_n(argc);
+                        let mut args = self.pop_n(argc);
+                        if crate::compiler::codegen::builtin_path(&desc.path) {
+                            args = self.unrange(args, span)?;
+                        }
                         let args = match rt::eval_builtin_call(self, &desc.path, args, span)? {
                             Ok(v) => {
                                 self.nest_rt(&v, 0, false, span)?;
@@ -1789,27 +1792,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.push(v);
                     }
                     Op::MakeRange => {
+                        // A range is its bounds: what guest code iterates or collects is made
+                        // from them there, and a host reads them.
                         let span = proto.span_at(pc - 1);
                         let end = self.pop();
                         let start = if a & 1 != 0 { Some(self.pop()) } else { None };
-                        let start_i = match &start {
-                            Some(v) => v.as_hot().and_then(HotVal::int_value),
-                            None => Some(0),
-                        };
-                        let end_i = end.as_hot().and_then(HotVal::int_value);
-                        let (Some(start_i), Some(end_i), false) = (start_i, end_i, a & 8 != 0)
-                        else {
-                            let v = self.range_value(start, end, a & 4 != 0, span)?;
-                            self.push(RtVal::Data(v));
-                            continue;
-                        };
-                        let end = end_i + i128::from(a & 4 != 0);
-                        let start = start_i;
-                        let count = (end - start).max(0);
-                        self.vm_check_len(count as u128, span)?;
-                        self.alloc(count as usize * 16, span)?;
-                        let out: Vec<HotVal> = (start..end).map(rt::int_val).collect();
-                        self.push(RtVal::Data(HotVal::list(out)));
+                        let v = self.range_value(start, end, a & 4 != 0, span)?;
+                        self.push(RtVal::Data(v));
                     }
                     Op::Cast => {
                         let span = proto.span_at(pc - 1);
@@ -3871,9 +3860,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             RtVal::Window => rt::eval_window_method(self, method, args, span),
             RtVal::Cx => rt::eval_cx_method(self, method, args, span),
             RtVal::State(state) => rt::eval_state_method(self, state, method, args, span),
-            RtVal::Opt(opt) => rt::eval_opt_method(self, opt.map(|b| *b), method, args, span),
-            RtVal::List(items) => rt::eval_list_method(self, items, method, args, turbofish, span),
-            RtVal::Data(val) => rt::eval_data_method(self, val, method, args, turbofish, span),
+            RtVal::Opt(opt) => {
+                let args = self.unrange(args, span)?;
+                rt::eval_opt_method(self, opt.map(|b| *b), method, args, span)
+            }
+            RtVal::List(items) => {
+                let args = self.unrange(args, span)?;
+                rt::eval_list_method(self, items, method, args, turbofish, span)
+            }
+            RtVal::Data(val) => {
+                // A built-in method takes a range as the list of its numbers; a host value's
+                // method reads its bounds.
+                let args = if matches!(val, HotVal::Opaque(_)) {
+                    args
+                } else {
+                    self.unrange(args, span)?
+                };
+                rt::eval_data_method(self, val, method, args, turbofish, span)
+            }
             RtVal::Tuple(items) => match method {
                 "clone" => Ok(RtVal::Tuple(items)),
                 _ => self.fail(span, format!("unknown method `.{method}()` on tuple")),
@@ -3891,6 +3895,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 span,
             ),
         }
+    }
+
+    /// `args` with each integer range made the list of its numbers (for a built-in function or
+    /// method, which takes lists).
+    fn unrange(&mut self, mut args: Vec<RtVal<B>>, span: Span) -> EResult<Vec<RtVal<B>>> {
+        for a in args.iter_mut() {
+            let Some((s, e, inclusive)) = a.as_hot().and_then(HotVal::as_range) else {
+                continue;
+            };
+            let (Some(s), Some(e)) = (s.int_value(), e.int_value()) else {
+                continue;
+            };
+            *a = RtVal::Data(self.range_list(s, e + i128::from(inclusive), span)?);
+        }
+        Ok(args)
+    }
+
+    /// The list of the numbers from `s` up to `e` (not included), within the run's limits.
+    fn range_list(&mut self, s: i128, e: i128, span: Span) -> EResult<HotVal> {
+        let count = (e - s).max(0);
+        self.vm_check_len(count as u128, span)?;
+        self.alloc(count as usize * 16, span)?;
+        Ok(HotVal::list((s..e).map(rt::int_val).collect()))
     }
 
     /// A method of a range value ([`HotVal::range`]): `start`, `end`, `contains`, `is_empty`
@@ -3942,18 +3969,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             );
         };
         let e = e + i128::from(inclusive);
-        let count = (e - s).max(0);
-        self.vm_check_len(count as u128, span)?;
-        self.alloc(count as usize * 16, span)?;
-        let items: Vec<HotVal> = (s..e).map(rt::int_val).collect();
-        self.method_at(
-            RtVal::Data(HotVal::list(items)),
-            method,
-            args,
-            turbofish,
-            outside_ok,
-            span,
-        )
+        if method == "len" && args.is_empty() {
+            return Ok(RtVal::Data(rt::int_val((e - s).max(0))));
+        }
+        let list = self.range_list(s, e, span)?;
+        self.method_at(RtVal::Data(list), method, args, turbofish, outside_ok, span)
     }
 
     /// `cx.spawn(async move |cx| ..)` (`window` false) or `window.spawn(cx, async move |cx| ..)`:
@@ -4088,6 +4108,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         args: Vec<RtVal<B>>,
         span: Span,
     ) -> EResult<RtVal<B>> {
+        let args = self.unrange(args, span)?;
         // The local is changed as an `RtVal` where it stands, then put back in its plain form.
         self.stack[at].rt_mut();
         let out = self.mut_method_rt(at, method, args, span);
