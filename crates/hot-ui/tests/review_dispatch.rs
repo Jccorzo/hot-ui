@@ -57,7 +57,6 @@ fn diagnostics() -> Vec<String> {
 }
 
 #[test]
-#[ignore = "review: `&mut T` copy-out needs from_hot, which arrays lack: views whose state has an array field never run interpreted"]
 fn mut_state_with_an_array_field_is_copied_out() {
     let _g = setup();
     reload(
@@ -79,7 +78,6 @@ fn tint(ui: &mut Ui, t: &mut Tint) -> i64 {
 }
 
 #[test]
-#[ignore = "review: an array return type has no from_hot, so the interpreted version is always refused"]
 fn an_array_return_converts_back() {
     let _g = setup();
     reload(

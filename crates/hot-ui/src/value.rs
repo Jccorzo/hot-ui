@@ -1102,6 +1102,16 @@ impl<T: HotValue, const N: usize> HotValue for [T; N] {
     fn to_hot(&self) -> HotVal {
         HotVal::list(self.iter().map(HotValue::to_hot).collect())
     }
+    /// A list of exactly `N` elements.
+    fn from_hot(v: &HotVal) -> Option<Self> {
+        match v {
+            HotVal::List(items) if items.len() == N => {
+                let items: Vec<T> = items.iter().map(T::from_hot).collect::<Option<_>>()?;
+                items.try_into().ok()
+            }
+            _ => None,
+        }
+    }
 }
 
 macro_rules! tuple_value {
@@ -1112,7 +1122,9 @@ macro_rules! tuple_value {
             }
             fn from_hot(v: &HotVal) -> Option<Self> {
                 match v {
-                    HotVal::Tuple(items) => Some(($($name::from_hot(items.get($idx)?)?,)+)),
+                    HotVal::Tuple(items) if items.len() == [$($idx),+].len() => {
+                        Some(($($name::from_hot(items.get($idx)?)?,)+))
+                    }
                     _ => None,
                 }
             }

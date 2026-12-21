@@ -58,7 +58,6 @@ fn frame(ctx: &Context, i: usize, mut view: impl FnMut(&mut Ui)) -> (Vec<String>
 }
 
 #[test]
-#[ignore = "review: `colors` state has array fields without from_hot, so its interpreted run never copies out"]
 fn the_colors_view_runs_interpreted_after_a_reload() {
     let _g = setup();
     reload("panels", &edited("panels", "\"the color\"", "\"the colour\""));
