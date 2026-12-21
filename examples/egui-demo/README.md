@@ -1,0 +1,59 @@
+# egui demo
+
+egui views written as `#[hot_ui]` functions, compiled as Rust and run on the `hot-ui` engine from the same source files through the bridge `hot_ui::bind_egui!(egui)` generates. It is the reference integration for egui and the workload behind the egui timings in the [README](../../README.md#showcase-and-benchmarks).
+
+It has its own workspace and lockfile, so building it does not touch the `hot-ui` crates' builds. It pins egui and eframe 0.38.1, which need Rust 1.95 or later.
+
+## Layout
+
+- [`src/views/`](src/views): the views, one file per area (text, buttons, layout, containers, widgets, responses, a form over a state struct, a list, panels and windows, a bench). [`src/lib.rs`](src/lib.rs) compiles each file as a module of `views` and embeds its text in `sources::ALL`, so the engine runs the same functions; `engine()` loads them all into a `HotEngine`.
+- [`src/main.rs`](src/main.rs): an `eframe` app that shows the views, behind the `app` feature.
+- [`tests/`](tests): headless egui frames, no display needed.
+
+## Features
+
+| Feature | What it builds |
+|---|---|
+| default (`vm`) | the views compiled, and the engine with the egui backend (`EguiBackend`); no watcher |
+| `hot-ui` | `vm` plus `hot-ui/dev`: the `#[hot_ui]` registry and the watcher |
+| `app` | the `eframe` binary |
+| `--no-default-features` | the views compiled, with `hot_state` / `set_hot_state` over egui's own memory |
+
+## Run it
+
+```sh
+cd examples/egui-demo
+
+# Compiled: #[hot_ui] views are plain Rust functions.
+cargo run --features app
+
+# Live: edit a file under src/views/ and save; the next frame runs the edited view.
+cargo run --features app,hot-ui
+```
+
+The app compiles (`cargo check --features app,hot-ui` runs in CI); it has not been run as part of this repository's checks, which have no display.
+
+## Tests
+
+```sh
+cargo test                          # parity, writing widgets, diagnostics, bridge names, keyed state
+cargo test --features hot-ui        # plus reloads through the #[hot_ui] registry
+cargo test --no-default-features    # keyed state without the engine
+```
+
+- `tests/parity.rs`: each view run compiled and interpreted in the same headless frames; what egui painted, its platform output and the view's value must be equal.
+- `tests/writing.rs`: widgets that write through `&mut`, driven by the same clicks, drags and typing both ways; the frames, the values and the final state must be equal, and the input must have changed the state.
+- `tests/reload.rs` (`hot-ui`): views compiled before any reload and interpreted after one, every return shape, `&mut` state written back, keyed state carried across a reload in both directions, and the three outcomes of a failed frame (discarded and redrawn by the last good version; skipped until the next save; both drawn in one frame when egui has no pass left to discard).
+- `tests/diagnostics.rs`: mistakes in interpreted views are diagnostics with near-miss hints, at the right line, and never panic.
+- `tests/known_names.rs`: every name the bridge reports is one it dispatches.
+- `tests/state.rs`: `hot_state` and `set_hot_state` in every build.
+
+Two tests in `tests/writing.rs` are ignored until the engine supports what they use: a float range (`Slider::new(&mut f, 0.0..=1.0)`) and a bare `&mut` parameter handed to a widget (`ui.checkbox(open, ..)`).
+
+## Timing
+
+```sh
+cargo test --release --test timing -- --ignored --nocapture --test-threads=1
+```
+
+It prints the median frame time, and the time spent in the view, over 400 headless 800×600 frames after a warm-up, compiled and interpreted, for three views: 104 display widgets in a grid, 96 widgets with one `ui.horizontal(|ui| ..)` closure per row, and 100 widgets writing through `&mut` (25 rows of a checkbox, a slider, a text edit and a drag value). The figures in the README were measured this way on 2026-12-21.

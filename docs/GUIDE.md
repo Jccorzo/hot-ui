@@ -1,6 +1,6 @@
 # Writing `#[hot_ui]` views
 
-This guide covers the choices you make once `hot-ui` is wired in (see the [README](../README.md) for setup). [`examples/meridian`](../examples/meridian) uses every pattern here.
+This guide covers the choices you make once `hot-ui` is wired in (see the [README](../README.md) for setup). The sections up to [Async callbacks](#async-callbacks) are about GPUI, and [`examples/meridian`](../examples/meridian) uses every pattern in them; [egui views](#egui-views) is about egui, with [`examples/egui-demo`](../examples/egui-demo) as its example. The rest applies to both.
 
 ## Keep the build modes apart
 
@@ -8,13 +8,13 @@ Put the interpreter behind a feature of your own, so default and release builds 
 
 ```toml
 [dependencies]
-hot-ui = "0.2"
+hot-ui = "0.3"
 
 [features]
 hot-ui = ["hot-ui/dev"]
 ```
 
-Keep all GPUI glue in one module (by convention `hot_bridge.rs`). It always exports `UiCallback<A>` and `UiSlots`, and only under the feature does it call `bind_gpui!`, register host items, and start the watcher. Test your UI in both modes: with the feature off, `#[hot_ui]` functions are the compiled code you ship.
+Keep all GPUI glue in one module (by convention `hot_bridge.rs`). It always exports `UiCallback<A>` and `UiSlots`, and only under the feature does it call `bind_gpui!`, register host items, and start the watcher. With egui, call `bind_egui!(egui)` unconditionally (without `vm` it emits only the keyed-state helpers and an empty `install_hot_ui_backend`) and start the watcher under the feature. Test your UI in both modes: with the feature off, `#[hot_ui]` functions are the compiled code you ship.
 
 ## Props and actions, or keyed state
 
@@ -66,7 +66,8 @@ fn render_orders(props: &OrdersProps, window: &mut Window, cx: &mut App) -> AnyE
 
 - Each save reads the whole file at once: the `#[hot_ui]` functions, the functions without the attribute, the associated functions of inherent `impl` blocks (called as `Type::name(..)`, or `Self::name(..)` inside the `impl`), and `const` items at the top level and in `impl` blocks (`NAME`, `Type::NAME`, `Self::NAME`). They are swapped in together, so a view never calls a helper from an older save.
 - A helper can return any value (an element under construction, a `String`, a number, an `Option`, a tuple, a list) and the caller keeps chaining on it. Only the `#[hot_ui]` function's own result becomes an element.
-- Arguments are passed as Rust would: `&x`, `&mut x` and plain values; parameters typed `&str`, `&T` or `&[T]` take them. A `&mut` parameter writes back to the caller's variable (`bump(&mut total)`), or to a field or list element of it (`bump(&mut order.lines[i].qty)`), in a call of a function or of a method.
+- Arguments are passed as Rust would: `&x`, `&mut x` and plain values; parameters typed `&str`, `&T` or `&[T]` take them. A `&mut` parameter writes back to the caller's variable (`bump(&mut total)`), or to a field or list element of it (`bump(&mut order.lines[i].qty)`), in a call of a function or of a method. A `&mut` argument to something outside the file (a host function, a widget of a bridge) is handed over as the place itself (`RtVal::MutRef`), and what the host writes there lands in the variable, field or list element; before 0.3 the host got a copy of the value.
+- A closure without `move` shares the variables it changes with the function that made it (`let mut n = 0; let mut bump = || n += 1; bump();` leaves `n` at 1), however deep it is nested, whether it is called directly or by a builtin such as `.for_each(..)`; a `move` closure keeps copies. Before 0.3 every closure copied what it captured.
 - `push`, `pop`, `extend`, `push_str`, `retain` and `sort_by_key` change their receiver where it is: a local, a field or a nested field of one (`order.lines[i].tags.push(t)`), `self` and its fields in a `&mut self` or `mut self` method, and a `&mut` parameter. Other mutating methods (`insert`, `remove`, `clear`, `truncate`, `sort`, ..) are not run: each is a diagnostic at the call, never a change that is lost. The call on a temporary (`make().tags.push(t)`) is a diagnostic too. Parameters can be patterns, such as `(w, h): (i64, i64)` or `Theme { accent, .. }: &Theme`.
 - A const whose value is literal arithmetic is folded on save. One const that depends on itself (`A = B + 1`, `B = A`) is a diagnostic where it is used.
 - A helper that uses something the interpreter does not run (an `unsafe` block, a syntax it does not support) does not fail the save. It fails only when a view calls it, with a diagnostic at the call that names the helper and the reason. Methods that take `self` are not interpreted; give the view an associated function instead.
@@ -151,6 +152,165 @@ What is not supported, each reported as a diagnostic with its `file:line:col`:
 
 Your own async functions become awaitable with `HostTable::register_async_fn("api::fetch_order", |args, ctx| Ok(async move { .. }))`, or by returning `hot_ui::host_future(..)` from any host function. The future resolves to a `HotVal`, or to an error message that fails the task at its `.await`. The GPUI bridge provides `cx.background_executor().timer(duration)`; backends other than GPUI run tasks through `UiBackend::spawn`, whose default refuses with a diagnostic at the `.detach()` (see `HotTask::resume` for the executor's side: an executor that has lost a task's window resumes it without one, and the task ends cancelled).
 
+## egui views
+
+`hot_ui::bind_egui!(egui);` generates `EguiBackend`, a backend whose window type is `egui::Ui` and whose context type is `()`. egui is immediate mode: a view draws while it runs, and an interpreted run draws into the same `Ui` the compiled function would. [`examples/egui-demo`](../examples/egui-demo) has views of every kind below, compiled and interpreted from the same files, and tests that compare the two.
+
+### View shapes and parameter roles
+
+```rust
+#[hot_ui::hot_ui]
+pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 { .. }
+
+#[hot_ui::hot_ui]
+pub fn titled_button(ui: &mut egui::Ui, title: &str) -> egui::Response { .. }
+
+#[hot_ui::hot_ui]
+pub fn settings_window(ctx: &egui::Context, open: &mut bool) { .. }
+```
+
+Each parameter has a role, read from its type:
+
+- `&mut Ui` (a type named `Ui`, taken by `&mut`) is the `ui` guest code draws into. An egui view takes no context parameter: the backend's context is `()`.
+- `&mut T` is state: copied into the run as a place, and its final value copied back after a run that succeeds (see below). `T` needs `HotValue` to be copied back, and must be a type the macro can name (no references, lifetimes or `impl Trait` in it); otherwise it is passed in as a value and never written back.
+- `&T` and `T` are copied in as values: `HotValue` types as data, `&str` and `String` as text, anything else that is `Clone + 'static` (such as `&egui::Context`) as a host value.
+- The function returns its declared type: `()`, a `HotValue` type (`bool`, `i64`, `String`, your own structs and enums), a host value such as `egui::Response`, or an `Option` of one. A run whose value does not convert to it fails like any other run: a diagnostic ("`toolbar` returned ..., which does not convert to its return type ..."), then the fallback.
+- The return type must be one the macro can name. A function taking `&mut Ui` that returns `impl Trait` or a type with a lifetime is a compile error, because that shape needs a context parameter.
+
+A view does not need a `ui`: `settings_window` above shows an `egui::Window` on the context it is given (`settings_window(ui.ctx(), &mut open)`), and is dispatched like the others. Functions that take neither a window nor a context run on the backend registered last with a `()` context, which in an egui app is `EguiBackend`. A view calls other `#[hot_ui]` views as plain functions (`counter(ui, 7)` inside `toolbar`); after a reload they run interpreted too.
+
+Before the first reload of its file, and in every build without `dev`, a `#[hot_ui]` function is the compiled function.
+
+### State through `&mut` parameters
+
+The app owns the state and passes it by `&mut`, as compiled egui code does: `form::form(ui, &mut self.form)`.
+
+- **A run that succeeds:** each `&mut` parameter's final value is converted back with `HotValue::from_hot` and assigned to the caller's variable, after the run. A value that does not convert back (a field the edited view set to another type; a struct with an array field, see below) fails the run with a diagnostic naming the parameter ("`form` left `state` as a value of struct `State`, which does not convert back to ..."), and nothing is written.
+- **A run that fails** (an error, a limit, a value that does not convert): nothing it did to the `&mut` parameters is kept, whatever it wrote before failing. The fallback starts from the values the call began with.
+- **The fallback** is the last version of the function that ran cleanly, or the compiled function when none has. What it writes is kept, as if it had been called directly.
+
+`HotValue` has no conversion back for arrays yet: a `&mut` state struct with a `[u8; 3]` or `[f32; 4]` field fails every interpreted run with "does not convert back" and runs compiled. Keep such values in separate fields.
+
+### `&mut` to widgets
+
+A widget that edits a value takes `&mut place`, as in compiled egui code, and the place can be a local, a field, a field of a `&mut` parameter, a list element or a field of one:
+
+```rust
+ui.checkbox(&mut form.enabled, "Enabled");
+ui.radio_value(&mut form.mode, Mode::Safe, "Safe");
+ui.text_edit_multiline(&mut form.notes);
+ui.checkbox(&mut rows[i].on, format!("row {i}"));
+```
+
+The widget receives the place itself, not a copy (`RtVal::MutRef`). Showing it reads the place into a Rust value of the type egui wants, shows the egui widget over that value, and writes the place back when the value changed. The widget's response (`.changed()`, `.clicked()`) is egui's.
+
+Builders that borrow their value keep the place until they are shown: `Slider::new`, `DragValue::new`, `Checkbox::new`, `TextEdit::singleline` and `TextEdit::multiline`, `Window::open(&mut open)` and `Panel::show_collapsible(ui, &mut open, ..)`. The builder calls made in between are recorded and applied when the widget is shown, and a wrong argument fails at the call that passed it:
+
+```rust
+let slider = Slider::new(&mut form.level, 0..=100).show_value(false).text("Level");
+if ui.add(slider).changed() {
+    changed += 1;
+}
+```
+
+What is not written back:
+
+- `&mut` of a temporary (`&mut x.clone()`, `&mut 5`): the widget edits a value nobody reads, as in Rust.
+- A `&mut` parameter passed on bare (`ui.checkbox(open, "Open")`): a diagnostic. Reborrow it: `ui.checkbox(&mut *open, "Open")`.
+- A widget built in a helper over the helper's own `&mut` parameter and shown by the caller (`ui.add(knob(&mut n))` with `fn knob(v: &mut i64) -> Slider`): `n` does not change, and nothing reports it. A place lives as long as the function that took the `&mut`; build and show the widget in the same function.
+- `Some(&mut x)`: the option holds a copy.
+- A place of the wrong kind is a diagnostic: `ui.checkbox(&mut count, ..)` over an integer says "`checkbox` edits `&mut bool`, but the place holds an integer".
+
+A host function you register with `register_host_setup` receives a `&mut` argument the same way: `RtVal::as_place` on the argument (`Args::place(i)` in a backend's `node_call`) gives the `HotPlace`, `get` reads it and `set` writes it. Code that reads the argument as data (`Args::hot`, `RtVal::as_hot`, `RtVal::into_hot`) gets its value and keeps working.
+
+### Closures and captured variables
+
+A closure without `move` shares the variables it changes with the function that made it, as in Rust. That is what makes the usual egui pattern work:
+
+```rust
+let mut changed = 0;
+ui.horizontal(|ui| {
+    ui.group(|ui| {
+        if ui.add(Checkbox::new(&mut form.deep, "Deep")).changed() {
+            changed += 1;
+        }
+    });
+});
+```
+
+`changed` is the function's variable, two closures deep. The same holds for closures called directly, for closures run by `.for_each(..)`, `.retain(..)` and the other builtins, and for nested closures; a closure made in a loop gets that iteration's variables. The closure's value is the container's `.inner` (`ui.horizontal(|ui| ui.button("x").clicked()).inner`).
+
+A `move` closure keeps copies, as in Rust, with two differences: a `move` closure that changes a captured variable starts again from the captured value on each call (`let mut next = move || { c += 1; c };` returns 1 every time), and one that writes through a captured `&mut` parameter does not change the parameter. Neither is reported.
+
+An error inside a `|ui| ..` closure stops the closure; egui finishes the container it is in, and then the run fails with that error.
+
+### Keyed state with `hot_state`
+
+State that belongs to the view alone (a counter, a collapsed flag) is kept by key:
+
+```rust
+#[hot_ui::hot_ui]
+pub fn kept_counter(ui: &mut egui::Ui) -> i64 {
+    let mut count: i64 = crate::hot_egui::hot_state(ui, "count", 0);
+    if ui.button("Add one").clicked() {
+        count += 1;
+        crate::hot_egui::set_hot_state(ui, "count", count);
+    }
+    ui.label(format!("Kept: {count}"));
+    count
+}
+```
+
+- `hot_state(ui, key, init)` returns a copy of the value kept under `key`, or keeps and returns `init`. `set_hot_state(ui, key, value)` replaces it. The key is a string, an integer, a bool, a char, an `egui::Id` or a tuple of those, made into an id with `ui.make_persistent_id(key)`, so the same key under another `push_id` is another value.
+- Compiled and interpreted runs share one store: a count made by the compiled view is there when the reloaded view reads it, and the other way round when the file goes back to compiled. With `vm` the store is a thread-local map of `HotVal`s that the compiled function reads and writes through `HotValue`; a stored value of another type than the one asked for reads as absent, and `init` replaces it. Without `vm`, the same two functions keep the `T` itself in egui's memory.
+- `bind_egui!` emits the two functions in module `hot_egui` and re-exports them where it is called; [`examples/egui-demo`](../examples/egui-demo/src/views/buttons.rs) calls them by path.
+- `ui.data_mut(..)` and `ctx.data_mut(..)` are not available to interpreted views. egui's `IdTypeMap` stores `Send + Sync` values, and an interpreted value is `Rc`-based; and a turbofish such as `get_temp::<i64>` does not reach the backend, so an interpreted call cannot name the Rust type to store either.
+
+### What a failed frame looks like
+
+A reloaded view that fails at run time has already drawn some of its widgets in this frame. The bridge implements `UiBackend::run_failed`: it asks egui to throw the pass away (`Context::request_discard`), and the registry runs the last version that ran cleanly, or the compiled function, in its place. The bridge also answers `false` to `UiBackend::retry_failed_version`, so the version that failed is skipped until its file is saved again. From `examples/egui-demo/tests/reload.rs`:
+
+- **egui grants the discard** (the usual case: `Options::max_passes` is 2 by default and nothing else used the second pass): the frame takes two passes, and what it shows is exactly the frame of the last good version alone. The failed version's widgets never reach the screen.
+- **The frames after it** skip the failed version: one pass each, the last good version, and no further discards. The diagnostic is printed once and stays in `hot_ui::all_diagnostics()` until a save fixes it; the next save that runs renders the new version and clears it.
+- **egui refuses the discard** (the frame has no pass left: something else already requested one, or `max_passes` is 1): that one frame shows both, the failed run's widgets followed by the last good version's. The next frame skips the failed version and is clean.
+
+The `&mut` state is never left half-written by the failed run (see above). A view without a `ui` asks for the discard on the last `Context` a view handed to the bridge (`Window::show(ctx, ..)`).
+
+### Numbers in places
+
+An interpreted integer place is edited as an `i64` and stays an integer; a float place is edited as an `f64` and stays a float. The interpreter does not know the compiled field type, so a widget over a `u8` or `f32` field works at the wider type when interpreted:
+
+- A `DragValue` over a `u8` without a range stops at 0 compiled; interpreted, it goes below 0, and the value then does not convert back to the `u8` field (the run fails and falls back). Give such widgets a range that fits the type.
+- An `f32` slider rounds its value to `f32` compiled, and works on `f64` interpreted until the value is copied back into the `f32` field.
+
+Where compiled and interpreted runs must agree bit for bit, as in the demo's parity tests, keep the state in `i64` and `f64`.
+
+### Embedding the engine with egui
+
+With `vm` and without `dev`, run modules given as source text on the egui backend yourself. `EguiBackend::current()` is this thread's backend with every `register_host_setup` applied (`EguiBackend::with_host(table)` makes one with a table of your own), and `run_view` calls a function with the `ui` as its first argument and returns its value as data:
+
+```rust
+let mut engine = hot_ui::HotEngine::new(hot_ui::EvalLimits::DEFAULT);
+// `crate::hot_egui::hot_state(..)` in the views resolves among the engine's modules.
+engine.upsert_module("hot_egui", hot_egui::HOT_EGUI_ENGINE_MODULE)?;
+engine.upsert_module("views::form", include_str!("views/form.rs"))?;
+
+let backend = EguiBackend::current();
+let place = hot_ui::HotPlace::new(state.to_hot());
+// In a frame:
+backend.run_view_with(&engine, "views::form", "form", ui, vec![hot_ui::RtVal::MutRef(place.clone())])?;
+// After a run that succeeded, the place holds the parameter's final value:
+state = Form::from_hot(&place.get()).expect("a Form");
+```
+
+- `run_view(&engine, module, function, ui, args)` takes the other arguments as `HotVal`s; `run_view_with` takes `RtVal`s, so a `&mut` parameter can be a `HotPlace`. Both are `HotEngine::call` with `RtVal::Window` as the first argument and `Some(ui)` as the window.
+- A standalone engine resolves `crate::hot_egui::..` among its own modules, so upsert `HOT_EGUI_ENGINE_MODULE` under the name `hot_egui`: it forwards `hot_state` and `set_hot_state` to the bridge. The `#[hot_ui]` registry needs no such module.
+- `run_failed` and the last-known-good fallback belong to the `#[hot_ui]` registry: `HotEngine::call` and `run_view` return the error, and whatever the failed run drew stays in the frame unless the caller discards it (`ui.ctx().request_discard(..)`) and draws something else.
+
+### What not to annotate in egui
+
+Custom painting (`ui.painter()`, `Painter`, `Shape`) is not bound: keep it in compiled functions that the app calls beside its views. `ui.columns`, `Tooltip::for_widget` and anything else the [README](../README.md#supported-egui-surface) does not list is a diagnostic at its line.
+
 ## When a save does not parse
 
 If you save half-typed code (`div().gap_2(`) or a misspelled method (`.gap_22()`):
@@ -197,7 +357,7 @@ Every render pass and callback that starts afterwards uses the new values. `Eval
 
 When a render trips a limit, the same thing happens as for any other run-time error:
 
-- The window shows the last version of that view that rendered, or the compiled view if no interpreted version has rendered yet.
+- The window shows the last version of that view that rendered, or the compiled view if no interpreted version has rendered yet. (In egui, see [What a failed frame looks like](#what-a-failed-frame-looks-like) for what that frame shows.)
 - stderr prints one line with `file:line:col`, the limit and its value (`limit exceeded: render fuel (100000 operations) exhausted; an endless loop?`), once per version of the view rather than once per frame.
 - `hot_ui::latest_diagnostic()` and `hot_ui::all_diagnostics()` return it.
 
@@ -217,7 +377,18 @@ The backend can apply element methods where the element stands instead of moving
 
 A run of two or more consecutive builder calls whose arguments are all literals (`.flex().gap_2().opacity(0.5)`, but not `.bg(theme.accent)` or `.w(px(40.))`) is a candidate for style fusion: the first time the run is reached, the backend says which of its calls are pure style methods, and the longest such prefix is applied in one backend call from then on. Anything that is not a literal ends the run, and a backend that declines runs the calls one by one, so fused and unfused views build the same element and report the same errors.
 
+A `#[hot_ui]` function returns its declared type. When that type is the backend's element type (`AnyElement` with the GPUI bridge, `()` with the egui bridge), the run's value becomes an element through `UiBackend::into_element`, as before. Any other type the macro can name is converted from the run's value: with `HotValue::from_hot` for data (`bool`, `String`, your structs), by downcast for a host value (`egui::Response`), and either inside an `Option`. A value that does not convert fails the run with a diagnostic. A function returning `impl Trait`, or a type with a reference or lifetime in it, keeps the element-only dispatch.
+
+Each `&mut T` value parameter (not the window, context, slots or callbacks) is handed to the run as a place holding a copy of its value. When the run succeeds, the place's final value is converted back with `HotValue::from_hot` and assigned to the caller's variable; when it does not convert, the run fails. When a run fails, nothing it left in the places is kept, and the fallback (the last version that ran cleanly, or the compiled function) starts from the values the call began with. This applies to GPUI views with `&mut` props as much as to egui state.
+
 For backend writers: `UiBackend::node_call` and `UiBackend::fn_call` receive the arguments where the VM holds them, as `Args`, and the method or function as an integer id the backend assigned once per call site (`method_id`, `fn_id`); `style_op` and `apply_style_batch` are the two hooks of style fusion. Each has a default that falls back to the `Vec<RtVal>` methods (`node_method_in_place`, `call_fn`), so a backend written against those keeps working, and functions and methods registered in a `HostTable` are still called with a `Vec<RtVal>`, only when they are actually called.
+
+More for backend writers:
+
+- A `&mut place` argument reaches the backend and its host functions as `RtVal::MutRef(HotPlace)` where it used to be `RtVal::Data`. `HotPlace::get` reads the place and `HotPlace::set` writes it; the write lands in the guest's variable when the host call returns, and a handle the host keeps inside a value it returns (a widget built over the place) still writes through when a later host call of the same function writes it, until that function returns. `RtVal::as_hot`, `RtVal::into_hot` and `Args::hot` read a place's value, so a backend that takes the argument as data keeps working; `RtVal::as_place` and `Args::place` give the place. `HotPlace::new(value)` makes a place of its own: pass it for a `&mut` parameter of a function run with `HotEngine::call` (or a closure run through `Ctx::call_closure`), and it holds the parameter's final value when the run ends without an error.
+- `UiBackend::run_failed(diag, ctx)` is called once per failed run of a `#[hot_ui]` function (an error, a limit, or a value that does not convert), after the diagnostic is recorded and before the fallback runs; a fallback that fails too is a second call. The default does nothing. An immediate-mode backend uses it to throw away what the failed run drew (the egui bridge calls `Context::request_discard`).
+- `UiBackend::retry_failed_version()` (default `true`): with `false`, a version that failed at run time is skipped by the next runs, which go straight to the last version that ran cleanly or to the compiled function, until the file is reloaded. The egui bridge answers `false`; the GPUI bridges keep the default and try the newest version on every render.
+- `register_backend_runner(make_backend)` registers the backend for every call shape it can run: `&mut Window` with `&mut Cx`, and `&mut Cx` alone; and when `Cx` is `()`, also `&mut Window` alone and neither (the last backend registered with a `()` context serves the functions that take neither).
 
 ### Values that outlive a reload
 
@@ -383,4 +554,4 @@ engine.with_types(|reg| {
 
 ## What not to annotate
 
-Use `#[hot_ui]` on declarative containers: panels, cards, headers, sidebars, modals, screens. Leave imperative `Element::paint` code, canvas painters and text layout compiled, and pass those surfaces in through slots.
+Use `#[hot_ui]` on declarative containers: panels, cards, headers, sidebars, modals, screens. Leave imperative `Element::paint` code, canvas painters and text layout compiled, and pass those surfaces in through slots. In egui, leave custom painting (`ui.painter()`, `Painter`, `Shape`) in compiled functions (see [What not to annotate in egui](#what-not-to-annotate-in-egui)).

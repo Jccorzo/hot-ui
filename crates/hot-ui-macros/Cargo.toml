@@ -8,7 +8,7 @@ description = "Procedural macros for hot-ui: #[hot_ui], #[derive(HotValue)], #[d
 repository = "https://github.com/Jccorzo/hot-ui"
 documentation = "https://docs.rs/hot-ui-macros"
 readme = "README.md"
-keywords = ["gpui", "ui", "hot-reload", "interpreter"]
+keywords = ["gpui", "egui", "ui", "hot-reload", "interpreter"]
 categories = ["gui", "development-tools"]
 
 [lib]

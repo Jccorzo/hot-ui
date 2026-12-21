@@ -112,3 +112,42 @@ jobs:
             echo "$unexpected"
             exit 1
           fi
+      - name: no feature of hot-ui or hot-ui-macros depends on a UI toolkit
+        shell: bash
+        run: |
+          deps=$(for p in hot-ui hot-ui-macros; do
+            cargo tree -p "$p" --all-features -e normal,build --prefix none --format '{p}'
+          done | awk '{print $1}' | sort -u)
+          echo "$deps"
+          toolkit=$(echo "$deps" \
+            | grep -xE 'gpui.*|egui.*|eframe|epaint.*|emath|ecolor|winit|wgpu.*|glow' || true)
+          if [ -n "$toolkit" ]; then
+            echo "UI toolkit crates among hot-ui's dependencies:"
+            echo "$toolkit"
+            exit 1
+          fi
+
+  egui-demo:
+    # egui 0.38.1 needs Rust 1.95, above the crates' MSRV (1.94): stable only.
+    name: egui example (stable)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/egui-demo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/egui-demo
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets --features hot-ui -- -D warnings
+      # Type-checks the eframe app (`src/main.rs`) too; it is never run here (no display).
+      - run: cargo clippy --all-targets --features app,hot-ui -- -D warnings
+      - run: cargo test
+      - run: cargo test --no-default-features
+      - run: cargo test --features hot-ui
