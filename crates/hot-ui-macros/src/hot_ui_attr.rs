@@ -111,15 +111,13 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                             let out = format_ident!("__hot_out_{}", idx);
                             let name = param_ident.to_string();
                             out_decls.push(quote! {
-                                let mut #out = hot_ui::dispatch::HotOut::<#target>::new(
-                                    #name,
-                                    (&&&&hot_ui::dispatch::HotRetTy::<#target>::new()).__hot_ret(),
-                                );
+                                let mut #out =
+                                    (&&&&hot_ui::dispatch::out_spec::HotOutTy::<#target>::new())
+                                        .__hot_out(#name);
                             });
                             out_writes.push(quote! {
-                                if let ::std::option::Option::Some(__hot_v) = #out.take() {
-                                    *#param_ident = __hot_v;
-                                }
+                                (&&hot_ui::dispatch::out_spec::HotOutTy::<#target>::new())
+                                    .__hot_write(&mut #out, &mut *#param_ident);
                             });
                             hot_arg_exprs.push(quote!(#out.arg(#now)));
                         }
@@ -186,6 +184,11 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
         use hot_ui::dispatch::ret_spec::{
             RetViaHotValue as _, RetViaNothing as _, RetViaOpaque as _,
             RetViaOptionOpaque as _,
+        };
+        #[allow(unused_imports)]
+        use hot_ui::dispatch::out_spec::{
+            OutViaHotValue as _, OutViaNothing as _, OutViaOpaque as _,
+            OutViaOptionOpaque as _, OutWrite as _, OutWriteNothing as _,
         };
     };
 
@@ -300,10 +303,24 @@ fn nameable_return(ty: &syn::Type) -> bool {
 fn mut_target(ty: &syn::Type) -> Option<&syn::Type> {
     match ty {
         syn::Type::Reference(r) if r.mutability.is_some() => {
-            nameable_return(&r.elem).then_some(&*r.elem)
+            (nameable_return(&r.elem) && !unsized_syntax(&r.elem)).then_some(&*r.elem)
         }
         syn::Type::Paren(p) => mut_target(&p.elem),
         syn::Type::Group(g) => mut_target(&g.elem),
         _ => None,
+    }
+}
+
+/// Whether `ty` is written as an unsized type (`[T]`, `str`, `dyn Trait`): copied in only.
+/// Other unsized types (an alias of one, a `?Sized` generic) are found by the copy-out's
+/// autoref specialization, which writes back only to `Sized` types.
+#[cfg(feature = "dev")]
+fn unsized_syntax(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Slice(_) | syn::Type::TraitObject(_) => true,
+        syn::Type::Path(p) => p.qself.is_none() && p.path.is_ident("str"),
+        syn::Type::Paren(p) => unsized_syntax(&p.elem),
+        syn::Type::Group(g) => unsized_syntax(&g.elem),
+        _ => false,
     }
 }

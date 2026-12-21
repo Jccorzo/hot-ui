@@ -28,7 +28,6 @@ fn reload_at(file: &str, src: &str) {
 }
 
 #[test]
-#[ignore = "review: a caller marked failed by its callee stays compiled after the callee's file is fixed"]
 fn fixing_the_callee_file_retries_the_caller() {
     let _g = setup();
     reload_at(
@@ -50,6 +49,9 @@ fn fixing_the_callee_file_retries_the_caller() {
     let out = outer(&mut ui);
     assert_eq!(
         (out, ui.log.clone()),
-        (7, vec!["label:hot outer".to_string(), "label:hot inner".to_string()])
+        (
+            7,
+            vec!["label:hot outer".to_string(), "label:hot inner".to_string()]
+        )
     );
 }

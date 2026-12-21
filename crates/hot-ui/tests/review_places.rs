@@ -64,7 +64,8 @@ fn run(e: &HotEngine, f: &str) -> (HotVal, HotVal, Vec<String>) {
 }
 
 fn field<'a>(v: &'a HotVal, name: &str) -> &'a HotVal {
-    v.field(name).unwrap_or_else(|| panic!("no field {name} in {v:?}"))
+    v.field(name)
+        .unwrap_or_else(|| panic!("no field {name} in {v:?}"))
 }
 
 #[test]

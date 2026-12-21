@@ -95,7 +95,7 @@ pub enum HotArg<'a, E> {
     /// `&mut HotSlots<E>`, which the runner uses when `E` is its backend's element type.
     AnySlots(&'a mut (dyn Any + 'static)),
     /// A `&mut T` value parameter whose final value is copied back: its value now, and where
-    /// the run's final value goes ([`HotOut`]). The run gets it as a place
+    /// the run's final value goes ([`HotOutSlot`]). The run gets it as a place
     /// ([`RtVal::MutRef`]).
     Out(HotVal, &'a mut (dyn HotOutParam + 'a)),
     /// A type-erased [`crate::HotCallback`] (`Box<ErasedCallback<W, C>>`).
@@ -559,11 +559,11 @@ pub mod ret_spec {
         }
     }
 
-    fn opaque<R: Any + Clone>(v: &HotVal) -> Option<R> {
+    pub(super) fn opaque<R: Any + Clone>(v: &HotVal) -> Option<R> {
         v.downcast_opaque::<R>().cloned()
     }
 
-    fn option_opaque<T: Any + Clone>(v: &HotVal) -> Option<Option<T>> {
+    pub(super) fn option_opaque<T: Any + Clone>(v: &HotVal) -> Option<Option<T>> {
         match v {
             HotVal::Opt(None) => Some(None),
             HotVal::Opt(Some(inner)) => opaque::<T>(inner).map(Some),
@@ -580,59 +580,56 @@ pub trait HotOutParam {
     /// Converts the run's final value of the parameter and keeps it; `false` when it does not
     /// convert.
     fn stage(&mut self, value: &HotVal) -> bool;
+    /// Whether `value` converts, without keeping it.
+    fn converts(&self, value: &HotVal) -> bool;
     /// Forgets a value kept by [`HotOutParam::stage`] (the run that made it did not count).
     fn discard(&mut self);
+    /// Takes the kept value, boxed.
+    fn take_any(&mut self) -> Option<Box<dyn Any>>;
     /// The parameter's name, for diagnostics.
     fn param_name(&self) -> &'static str;
     /// Its type's name, for diagnostics.
     fn param_type_name(&self) -> &'static str;
 }
 
-/// The copy-out of one `&mut T` value parameter, made by the `#[hot_ui]` wrapper: it passes
-/// [`HotOut::arg`] to the run and, when the run returned a value, assigns [`HotOut::take`] to
-/// the parameter. A type with no conversion back (see [`ret_spec`]) is passed in as a value
-/// and never written back.
+/// The copy-out of one `&mut T` value parameter: converts the run's final value back with
+/// its conversion and keeps it until the wrapper takes it (see [`HotOutSlot`]).
 #[doc(hidden)]
 pub struct HotOut<T> {
     name: &'static str,
-    conv: RetConv<T>,
+    conv: fn(&HotVal) -> Option<T>,
     pending: Option<T>,
 }
 
-impl<T> HotOut<T> {
+impl<T: 'static> HotOut<T> {
     /// The copy-out of parameter `name`, converting back with `conv`.
-    pub fn new(name: &'static str, conv: RetConv<T>) -> Self {
-        HotOut {
-            name,
-            conv,
-            pending: None,
+    pub fn slot(name: &'static str, conv: fn(&HotVal) -> Option<T>) -> HotOutSlot {
+        HotOutSlot {
+            out: Some(Box::new(HotOut {
+                name,
+                conv,
+                pending: None,
+            })),
         }
-    }
-
-    /// The argument for the run: the parameter's value `now` as a place, or as a plain value
-    /// when the type has no conversion back.
-    pub fn arg<'a, E>(&'a mut self, now: HotVal) -> HotArg<'a, E> {
-        if self.conv.is_some() {
-            HotArg::Out(now, self)
-        } else {
-            HotArg::Value(now)
-        }
-    }
-
-    /// The final value of the run that counted, when there is one.
-    pub fn take(&mut self) -> Option<T> {
-        self.pending.take()
     }
 }
 
-impl<T> HotOutParam for HotOut<T> {
+impl<T: 'static> HotOutParam for HotOut<T> {
     fn stage(&mut self, value: &HotVal) -> bool {
-        self.pending = self.conv.and_then(|conv| conv(value));
+        self.pending = (self.conv)(value);
         self.pending.is_some()
+    }
+
+    fn converts(&self, value: &HotVal) -> bool {
+        (self.conv)(value).is_some()
     }
 
     fn discard(&mut self) {
         self.pending = None;
+    }
+
+    fn take_any(&mut self) -> Option<Box<dyn Any>> {
+        self.pending.take().map(|v| Box::new(v) as Box<dyn Any>)
     }
 
     fn param_name(&self) -> &'static str {
@@ -641,6 +638,131 @@ impl<T> HotOutParam for HotOut<T> {
 
     fn param_type_name(&self) -> &'static str {
         std::any::type_name::<T>()
+    }
+}
+
+/// The copy-out of one `&mut T` value parameter as the `#[hot_ui]` wrapper holds it: made by
+/// [`out_spec`] (empty when `T` has no conversion back, is unsized, or is not `'static`),
+/// passed to the run with [`HotOutSlot::arg`], and written to the parameter by
+/// [`out_spec`]'s `__hot_write` when the run returned a value.
+#[doc(hidden)]
+pub struct HotOutSlot {
+    out: Option<Box<dyn HotOutParam>>,
+}
+
+impl HotOutSlot {
+    /// A copy-out that never writes back: the parameter is passed in as a value only.
+    pub fn none() -> Self {
+        HotOutSlot { out: None }
+    }
+
+    /// The argument for the run: the parameter's value `now` as a place, or as a plain value
+    /// when there is no copy-out.
+    pub fn arg<'a, E>(&'a mut self, now: HotVal) -> HotArg<'a, E> {
+        match &mut self.out {
+            Some(out) => HotArg::Out(now, &mut **out),
+            None => HotArg::Value(now),
+        }
+    }
+
+    /// The final value of the run that counted, when there is one.
+    pub fn take<T: 'static>(&mut self) -> Option<T> {
+        let v = self.out.as_mut()?.take_any()?;
+        v.downcast::<T>().ok().map(|b| *b)
+    }
+}
+
+/// Picks the copy-out of a `&mut T` parameter by autoref specialization, as [`ret_spec`] picks
+/// the conversion of a return value: `(&&&&HotOutTy::<T>::new()).__hot_out("name")` makes the
+/// [`HotOutSlot`], and `(&&HotOutTy::<T>::new()).__hot_write(&mut slot, param)` assigns its
+/// value. `T` need not be `Sized`: a slice, `str` or trait object is copied in only.
+#[doc(hidden)]
+pub mod out_spec {
+    use super::{ret_spec, HotOut, HotOutSlot};
+    use crate::value::HotValue;
+    use std::any::Any;
+    use std::marker::PhantomData;
+
+    /// Names the parameter type `T`.
+    pub struct HotOutTy<T: ?Sized>(PhantomData<*const T>);
+
+    impl<T: ?Sized> HotOutTy<T> {
+        /// The marker for `T`.
+        pub fn new() -> Self {
+            HotOutTy(PhantomData)
+        }
+    }
+
+    impl<T: ?Sized> Default for HotOutTy<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// First choice: the type implements [`HotValue`].
+    pub trait OutViaHotValue {
+        /// The copy-out.
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot;
+    }
+    impl<T: HotValue + 'static> OutViaHotValue for &&&HotOutTy<T> {
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot {
+            HotOut::<T>::slot(name, T::from_hot)
+        }
+    }
+
+    /// Second choice: an `Option` of a host value.
+    pub trait OutViaOptionOpaque {
+        /// The copy-out.
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot;
+    }
+    impl<T: Any + Clone> OutViaOptionOpaque for &&HotOutTy<Option<T>> {
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot {
+            HotOut::<Option<T>>::slot(name, ret_spec::option_opaque::<T>)
+        }
+    }
+
+    /// Third choice: a host value.
+    pub trait OutViaOpaque {
+        /// The copy-out.
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot;
+    }
+    impl<T: Any + Clone> OutViaOpaque for &HotOutTy<T> {
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot {
+            HotOut::<T>::slot(name, ret_spec::opaque::<T>)
+        }
+    }
+
+    /// Last choice: no copy-out (copied in only).
+    pub trait OutViaNothing {
+        /// The copy-out.
+        fn __hot_out(&self, name: &'static str) -> HotOutSlot;
+    }
+    impl<T: ?Sized> OutViaNothing for HotOutTy<T> {
+        fn __hot_out(&self, _name: &'static str) -> HotOutSlot {
+            HotOutSlot::none()
+        }
+    }
+
+    /// Assigns the copied-out value to a sized `'static` parameter.
+    pub trait OutWrite<T> {
+        /// Writes the value of `slot`, when the run left one, to `param`.
+        fn __hot_write(&self, slot: &mut HotOutSlot, param: &mut T);
+    }
+    impl<T: 'static> OutWrite<T> for &HotOutTy<T> {
+        fn __hot_write(&self, slot: &mut HotOutSlot, param: &mut T) {
+            if let Some(v) = slot.take::<T>() {
+                *param = v;
+            }
+        }
+    }
+
+    /// Any other parameter: nothing to write (its slot is empty).
+    pub trait OutWriteNothing<T: ?Sized> {
+        /// Does nothing.
+        fn __hot_write(&self, slot: &mut HotOutSlot, param: &mut T);
+    }
+    impl<T: ?Sized> OutWriteNothing<T> for HotOutTy<T> {
+        fn __hot_write(&self, _slot: &mut HotOutSlot, _param: &mut T) {}
     }
 }
 
@@ -899,15 +1021,27 @@ fn eval_entry<B: UiBackend>(
         hint: None,
     };
     // The `&mut` parameters convert back first: one that does not fails the run.
-    for (out, place, _) in outs.iter_mut() {
+    for (out, place, now) in outs.iter_mut() {
         let value = place.get();
         if !out.stage(&value) {
+            let param = out.param_name();
+            let ty = out.param_type_name();
+            let why = if !out.converts(now) {
+                // Not even the value the call began with converts back: the type itself does
+                // not (its `HotValue::from_hot` is missing or refuses its own values).
+                format!(
+                    "`{ty}` has no conversion back from an interpreted value (not even the \
+                     value passed in converts back), so a `&mut {ty}` parameter cannot be \
+                     written by a reloaded version"
+                )
+            } else if let Some(diff) = first_difference(now, &value, param) {
+                diff
+            } else {
+                format!("it is {}", describe(&value))
+            };
             return Err(diag(format!(
-                "`{}` left `{}` as {}, which does not convert back to `{}`",
-                ir.name,
-                out.param_name(),
-                describe(&value),
-                out.param_type_name()
+                "`{}` left a value in `{param}` that does not convert back to `{ty}`: {why}",
+                ir.name
             )));
         }
     }
@@ -945,5 +1079,70 @@ fn describe(v: &HotVal) -> String {
         HotVal::Opaque(o) => format!("a host value of type `{}`", o.type_name()),
         HotVal::Struct(s) => format!("a value of struct `{}`", s.name),
         other => format!("a value of type `{}`", other.type_name()),
+    }
+}
+
+/// Where `after` (a value a run left in a `&mut` parameter) first differs in shape from
+/// `before` (the value passed in, which converts back): the path to it and the two shapes.
+/// `None` when no difference of shape is found.
+fn first_difference(before: &HotVal, after: &HotVal, path: &str) -> Option<String> {
+    let differs = || {
+        Some(format!(
+            "`{path}` is {} where it was {}",
+            describe(after),
+            describe(before)
+        ))
+    };
+    match (before, after) {
+        (HotVal::Struct(b), HotVal::Struct(a)) => {
+            if b.name != a.name {
+                return differs();
+            }
+            for (name, bv) in &b.fields {
+                let field = format!("{path}.{name}");
+                match a.fields.iter().find(|(n, _)| n == name) {
+                    Some((_, av)) => {
+                        if let Some(d) = first_difference(bv, av, &field) {
+                            return Some(d);
+                        }
+                    }
+                    None => return Some(format!("`{field}` is missing")),
+                }
+            }
+            a.fields
+                .iter()
+                .find(|(n, _)| !b.fields.iter().any(|(bn, _)| bn == n))
+                .map(|(n, _)| format!("`{path}.{n}` is not a field of `{}`", b.name))
+        }
+        (HotVal::List(b), HotVal::List(a)) => {
+            // Each item is compared with the item at its index, or with the first item when
+            // the list grew.
+            let model = b.first()?;
+            a.iter().enumerate().find_map(|(i, av)| {
+                first_difference(b.get(i).unwrap_or(model), av, &format!("{path}[{i}]"))
+            })
+        }
+        (HotVal::Tuple(b), HotVal::Tuple(a)) => {
+            if b.len() != a.len() {
+                return differs();
+            }
+            b.iter()
+                .zip(a.iter())
+                .enumerate()
+                .find_map(|(i, (bv, av))| first_difference(bv, av, &format!("{path}.{i}")))
+        }
+        (HotVal::Opt(Some(b)), HotVal::Opt(Some(a))) => first_difference(b, a, path),
+        (HotVal::Opt(_), HotVal::Opt(_)) => None,
+        (HotVal::Enum { ty: bt, .. }, HotVal::Enum { ty: at, .. }) => (bt != at).then(differs)?,
+        (HotVal::Int(_), HotVal::Int(_))
+        | (HotVal::Float(_), HotVal::Float(_) | HotVal::Int(_))
+        | (HotVal::Bool(_), HotVal::Bool(_))
+        | (HotVal::Char(_), HotVal::Char(_))
+        | (HotVal::Str(_), HotVal::Str(_))
+        | (HotVal::Unit, HotVal::Unit) => None,
+        (HotVal::Opaque(b), HotVal::Opaque(a)) => {
+            (b.value_type_id() != a.value_type_id()).then(differs)?
+        }
+        _ => differs(),
     }
 }
