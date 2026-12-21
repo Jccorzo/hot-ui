@@ -1,0 +1,216 @@
+//! A small immediate-mode backend for tests, shaped like egui: widgets are methods of the `ui`
+//! (the window) that read and write the guest's `&mut` places while they run, a constructor
+//! that takes a `&mut` place returns a widget that a later `ui.add(..)` writes through, and
+//! `ui.group(|ui| ..)` runs its closure at once through `Ctx::call_closure`.
+//!
+//! - `ui.checkbox(&mut bool, &str) -> bool`: flips the bool; returns true.
+//! - `ui.text(&mut String)`: appends `+`.
+//! - `Knob::new(&mut f64)`: a widget with `.step(f64)` (1.0 unless set); `ui.add(knob)` adds the
+//!   step to the place.
+//! - `knob.also(&mut i64)`: sets the place to 42 at once.
+//! - `ui.group(|ui| ..)`: calls the closure with the `ui`, returns what it returns.
+//! - `ui.label(&str)`: logs the text.
+//! - `bump(&mut i64)` (a host table function): adds one.
+//! - `ui.edit(|v| ..)`: calls the closure with a place of its own holding 1 and logs what the
+//!   closure left in it.
+
+#![allow(dead_code)]
+
+use std::rc::Rc;
+
+use hot_ui::{Ctx, HostTable, HotDiagnostic, HotPlace, HotVal, LocalStateHandle, RtVal, UiBackend};
+
+/// The `ui`: what the widgets logged.
+#[derive(Default)]
+pub struct Ui {
+    pub log: Vec<String>,
+}
+
+/// A widget holding a `&mut f64` of guest code.
+pub struct Knob {
+    pub place: HotPlace,
+    pub step: f64,
+}
+
+#[derive(Clone)]
+pub struct Imm(Rc<HostTable<Imm>>);
+
+impl Imm {
+    pub fn new() -> Self {
+        let mut t = HostTable::new();
+        t.register_fn("bump", |args, _ctx| {
+            let p = args
+                .first()
+                .and_then(RtVal::as_place)
+                .ok_or("`bump` expects `&mut i64`")?;
+            let n = p.get().as_int().ok_or("`bump` expects an integer")?;
+            p.set(HotVal::Int(n + 1));
+            Ok(RtVal::Data(HotVal::Unit))
+        });
+        Imm(Rc::new(t))
+    }
+}
+
+fn place(args: &[RtVal<Imm>], i: usize, what: &str) -> Result<HotPlace, String> {
+    args.get(i)
+        .and_then(RtVal::as_place)
+        .cloned()
+        .ok_or_else(|| format!("{what} expects a `&mut` place"))
+}
+
+impl UiBackend for Imm {
+    type Window = Ui;
+    type Cx = ();
+    type Node = Knob;
+    type Element = String;
+    type State = ();
+
+    fn host(&self) -> &HostTable<Self> {
+        &self.0
+    }
+
+    fn call_fn(
+        &self,
+        path: &[String],
+        args: Vec<RtVal<Self>>,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        match path {
+            [k, n] if k == "Knob" && n == "new" => Ok(Some(RtVal::Node(Knob {
+                place: place(&args, 0, "`Knob::new`")?,
+                step: 1.0,
+            }))),
+            _ => Ok(None),
+        }
+    }
+
+    fn node_method(
+        &self,
+        mut node: Knob,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        _ctx: &mut Ctx<'_, Self>,
+    ) -> Result<RtVal<Self>, String> {
+        match method {
+            // Writes 42 to its argument at once.
+            "also" => {
+                place(&args, 0, "`also`")?.set(HotVal::Int(42));
+                Ok(RtVal::Node(node))
+            }
+            "step" => {
+                node.step = args
+                    .first()
+                    .and_then(RtVal::as_f64)
+                    .ok_or("`step` expects f64")?;
+                Ok(RtVal::Node(node))
+            }
+            _ => Err(format!("unknown method `.{method}()` on Knob")),
+        }
+    }
+
+    fn value_method(
+        &self,
+        _: &HotVal,
+        _: &str,
+        _: Vec<RtVal<Self>>,
+        _: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        Ok(None)
+    }
+
+    fn window_method(
+        &self,
+        method: &str,
+        mut args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        let unit = Ok(Some(RtVal::Data(HotVal::Unit)));
+        match method {
+            "checkbox" => {
+                let p = place(&args, 0, "`checkbox`")?;
+                let label = args
+                    .get(1)
+                    .and_then(RtVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let on = p.get().as_bool().ok_or("`checkbox` expects `&mut bool`")?;
+                p.set(HotVal::Bool(!on));
+                if let Some(ui) = ctx.window.as_deref_mut() {
+                    ui.log.push(format!("checkbox {label}"));
+                }
+                Ok(Some(RtVal::Data(HotVal::Bool(true))))
+            }
+            "text" => {
+                let p = place(&args, 0, "`text`")?;
+                let s = p
+                    .get()
+                    .as_str()
+                    .ok_or("`text` expects `&mut String`")?
+                    .to_string();
+                p.set(HotVal::str(format!("{s}+")));
+                unit
+            }
+            "add" => {
+                let Some(RtVal::Node(knob)) = args.pop() else {
+                    return Err("`add` expects a widget".into());
+                };
+                let v = knob.place.get().as_float().ok_or("a knob holds a number")?;
+                knob.place.set(HotVal::Float(v + knob.step));
+                unit
+            }
+            "group" => {
+                let Some(RtVal::Closure(c)) = args.pop() else {
+                    return Err("`group` expects a closure".into());
+                };
+                ctx.call_closure(&c, vec![RtVal::Window]).map(Some)
+            }
+            "label" => {
+                let text = args
+                    .first()
+                    .and_then(RtVal::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(ui) = ctx.window.as_deref_mut() {
+                    ui.log.push(text);
+                }
+                unit
+            }
+            "edit" => {
+                let Some(RtVal::Closure(c)) = args.pop() else {
+                    return Err("`edit` expects a closure".into());
+                };
+                let p = HotPlace::new(HotVal::Int(1));
+                ctx.call_closure(&c, vec![RtVal::MutRef(p.clone())])?;
+                if let Some(ui) = ctx.window.as_deref_mut() {
+                    ui.log.push(format!("edited {:?}", p.get()));
+                }
+                unit
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn into_element(&self, v: RtVal<Self>, _: &mut Ctx<'_, Self>) -> Result<String, String> {
+        Ok(format!("{:?}", v.as_hot()))
+    }
+
+    fn empty_element(&self, _: &mut Ctx<'_, Self>) -> String {
+        String::new()
+    }
+
+    fn use_keyed_state(&self, _: &LocalStateHandle, _: HotVal, _: &mut Ctx<'_, Self>) {}
+
+    fn read_state(&self, _: &(), _: &mut Ctx<'_, Self>) -> HotVal {
+        HotVal::Unit
+    }
+
+    fn write_state(&self, _: &(), _: HotVal, _: bool, _: &mut Ctx<'_, Self>) {}
+
+    fn error_element(&self, d: &HotDiagnostic, _: &mut Ctx<'_, Self>) -> String {
+        d.one_line()
+    }
+
+    fn known_methods(&self) -> Vec<&'static str> {
+        vec!["checkbox", "text", "add", "group", "label", "edit", "step"]
+    }
+}

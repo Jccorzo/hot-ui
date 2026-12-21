@@ -134,6 +134,9 @@ pub(crate) struct Proto {
     pub style_runs: Vec<StyleRun>,
     /// Places changed in place by a method (`o.lines[i].tags.push(t)`).
     pub places: Vec<PlaceDesc>,
+    /// The `&mut` arguments of calls, handed to a host callee as places
+    /// ([`crate::vm::op::Op::MutWrap`]).
+    pub mut_args: Vec<Box<[MutArg]>>,
     /// The name of each slot, for diagnostics.
     pub slot_names: Vec<Rc<str>>,
     pub nslots: u16,
@@ -141,6 +144,9 @@ pub(crate) struct Proto {
     /// Closures: the enclosing frame's slots captured, copied into slots
     /// `nparams..nparams + captures.len()` on every call.
     pub captures: Vec<u16>,
+    /// Closures: for each capture, whether the closure shares the enclosing frame's cell of the
+    /// local (a closure without `move` capturing a local kept in a cell) instead of copying it.
+    pub capture_shared: Vec<bool>,
     /// Functions: which parameters are `&mut` values written back to the caller.
     pub param_mut_ref: Vec<bool>,
     /// Closures: the slot of the first parameter when it is a plain name.
@@ -307,6 +313,23 @@ pub(crate) struct PlaceDesc {
     pub orig: u16,
     /// The place as written, for diagnostics (`o.lines[..].tags`).
     pub text: Rc<str>,
+}
+
+/// A `&mut` argument of a call: which argument, and the place it is.
+pub(crate) struct MutArg {
+    /// The argument's position.
+    pub at: u8,
+    pub to: MutTo,
+}
+
+/// Where a `&mut` argument points.
+pub(crate) enum MutTo {
+    /// A local (`&mut total`, `&mut *p`).
+    Local(u16),
+    /// A place below a local, held for the call ([`PlaceDesc`] by index).
+    Place(u32),
+    /// A temporary (`&mut 5`, `&mut x.clone()`): writes go nowhere.
+    Temp,
 }
 
 /// One step down a [`PlaceDesc`].
