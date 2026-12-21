@@ -143,7 +143,6 @@ fn rust_ints(body: &str, want: &[(&str, i64)]) {
 /// shadowing `let` in an inner block, a `match`/`if let` binding, a closure parameter, a `for`
 /// variable) makes the rewritten place name the new variable: the write lands there, silently.
 #[test]
-#[ignore = "review2: an alias whose root variable is shadowed writes the shadowing variable"]
 fn review2_alias_root_shadowed_writes_the_wrong_variable() {
     rust_ints(
         r#"
@@ -248,5 +247,32 @@ fn nxt(c: &mut i64) -> i64 { *c += 1; *c }
 pub fn f(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new(), String::new()]; v[nxt(&mut c)] += &nxt(&mut c).to_string(); if v[1] == "2" { 1 } else if v[2] == "1" { 2 } else { 3 } }
 "#,
         &[("f", 1)],
+    );
+}
+
+/// More binders that shadow the root of an alias: a struct shorthand pattern, `while let`,
+/// `let .. else`, a nested closure parameter, and a `&mut` loop item shadowed in the body.
+#[test]
+fn shadowing_binders_leave_an_alias_on_the_variable_it_borrowed() {
+    ints(
+        &r#"
+pub fn shorthand(U) -> i64 { let mut n = 1; let r = &mut n; let S { n, .. } = S { n: 5, xs: vec![] }; *r += n; let _ = n; 0 }
+pub fn shorthand_after(U) -> i64 { let mut n = 1; { let r = &mut n; let S { n, .. } = S { n: 5, xs: vec![] }; *r += n; } n }
+pub fn while_let(U) -> i64 { let mut x = 0; let r = &mut x; let mut q = vec![1, 2, 3]; while let Some(x) = q.pop() { *r += x; } x }
+pub fn let_else(U) -> i64 { let mut x = 1; let r = &mut x; let Some(x) = Some(4) else { return 0; }; *r += x; let _ = x; 0 }
+pub fn let_else_after(U) -> i64 { let mut x = 1; { let r = &mut x; let Some(x) = Some(4) else { return 0; }; *r += x; } x }
+pub fn nested(U) -> i64 { let mut x = 1; let r = &mut x; let f = |x: i64| x + 1; *r = f(2); x }
+pub fn item(U) -> i64 { let mut v = vec![1, 2]; for x in v.iter_mut() { let y = &mut *x; let x = 10; *y += x; } v[0] + v[1] }
+"#
+        .replace("U", U),
+        &[
+            ("shorthand", 0),
+            ("shorthand_after", 6),
+            ("while_let", 6),
+            ("let_else", 0),
+            ("let_else_after", 5),
+            ("nested", 3),
+            ("item", 23),
+        ],
     );
 }
