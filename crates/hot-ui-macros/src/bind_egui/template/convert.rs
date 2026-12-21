@@ -1,0 +1,576 @@
+// Reading call arguments: `ArgSource` over both argument interfaces of `UiBackend` (a
+// `Vec<RtVal>` for window and value methods, `Args` for builder methods), and conversions from
+// interpreted values to egui types. Every reader fails with a message that names the call, the
+// argument and what it got.
+
+/// The arguments of one host call, read by position.
+pub trait ArgSource {
+    /// How many arguments there are.
+    fn count(&self) -> usize;
+    /// Argument `i` as plain data.
+    fn data(&self, i: usize) -> ::std::option::Option<&hot_ui::HotVal>;
+    /// Argument `i` when it is an interpreted closure.
+    fn closure_at(
+        &self,
+        i: usize,
+    ) -> ::std::option::Option<::std::rc::Rc<hot_ui::HotClosure<EguiBackend>>>;
+    /// Whether argument `i` is the `ui` (`RtVal::Window`).
+    fn is_ui(&self, i: usize) -> bool;
+    /// What argument `i` is, for messages.
+    fn kind(&self, i: usize) -> &'static str;
+}
+
+impl ArgSource for [hot_ui::RtVal<EguiBackend>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn data(&self, i: usize) -> ::std::option::Option<&hot_ui::HotVal> {
+        self.get(i).and_then(hot_ui::RtVal::as_hot)
+    }
+
+    fn closure_at(
+        &self,
+        i: usize,
+    ) -> ::std::option::Option<::std::rc::Rc<hot_ui::HotClosure<EguiBackend>>> {
+        match self.get(i) {
+            ::std::option::Option::Some(hot_ui::RtVal::Closure(c)) => {
+                ::std::option::Option::Some(c.clone())
+            }
+            _ => ::std::option::Option::None,
+        }
+    }
+
+    fn is_ui(&self, i: usize) -> bool {
+        matches!(
+            self.get(i),
+            ::std::option::Option::Some(hot_ui::RtVal::Window)
+        )
+    }
+
+    fn kind(&self, i: usize) -> &'static str {
+        self.get(i).map_or("nothing", hot_ui::RtVal::kind_name)
+    }
+}
+
+impl ArgSource for hot_ui::Args<'_, EguiBackend> {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn data(&self, i: usize) -> ::std::option::Option<&hot_ui::HotVal> {
+        self.hot(i)
+    }
+
+    fn closure_at(
+        &self,
+        i: usize,
+    ) -> ::std::option::Option<::std::rc::Rc<hot_ui::HotClosure<EguiBackend>>> {
+        self.closure(i)
+    }
+
+    fn is_ui(&self, i: usize) -> bool {
+        matches!(
+            self.rt(i),
+            ::std::option::Option::Some(hot_ui::RtVal::Window)
+        )
+    }
+
+    fn kind(&self, i: usize) -> &'static str {
+        self.kind_name(i).unwrap_or("nothing")
+    }
+}
+
+/// What an argument is, for messages: the type name of an opaque value (`Color32`), else the
+/// interpreter's kind name (`str`, `closure`).
+pub fn hot_arg_kind<S: ArgSource + ?Sized>(args: &S, i: usize) -> ::std::string::String {
+    match args.data(i) {
+        ::std::option::Option::Some(hot_ui::HotVal::Opaque(o)) => o.short_type_name().to_string(),
+        _ => args.kind(i).to_string(),
+    }
+}
+
+/// The message for argument `i` of `call` that is not `what`.
+pub fn hot_arg_error<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+    what: &str,
+) -> ::std::string::String {
+    if i >= args.count() {
+        format!(
+            "`{call}` expects {what} as argument {}, but got {} argument(s)",
+            i + 1,
+            args.count()
+        )
+    } else {
+        format!(
+            "`{call}` expects {what} as argument {}, got {}",
+            i + 1,
+            hot_arg_kind(args, i)
+        )
+    }
+}
+
+/// Fails unless there are exactly `n` arguments.
+pub fn hot_arity<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    n: usize,
+) -> ::std::result::Result<(), ::std::string::String> {
+    if args.count() == n {
+        ::std::result::Result::Ok(())
+    } else {
+        ::std::result::Result::Err(format!(
+            "`{call}` takes {n} argument(s), got {}",
+            args.count()
+        ))
+    }
+}
+
+/// Reads argument `i` with `conv`, or fails naming `what`.
+pub fn hot_arg<S: ArgSource + ?Sized, T>(
+    args: &S,
+    call: &str,
+    i: usize,
+    what: &str,
+    conv: impl FnOnce(&hot_ui::HotVal) -> ::std::option::Option<T>,
+) -> ::std::result::Result<T, ::std::string::String> {
+    args.data(i)
+        .and_then(conv)
+        .ok_or_else(|| hot_arg_error(args, call, i, what))
+}
+
+/// An `f32` argument (an integer or a float).
+pub fn hot_f32<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, "a number", |h| {
+        h.as_float().map(|f| f as f32)
+    })
+}
+
+/// A `bool` argument.
+pub fn hot_bool<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<bool, ::std::string::String> {
+    hot_arg(args, call, i, "a bool", hot_ui::HotVal::as_bool)
+}
+
+/// A `usize` argument.
+pub fn hot_usize<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<usize, ::std::string::String> {
+    hot_arg(args, call, i, "a usize", |h| {
+        h.as_u64().and_then(|n| usize::try_from(n).ok())
+    })
+}
+
+/// A `u8` argument.
+pub fn hot_u8<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<u8, ::std::string::String> {
+    hot_arg(args, call, i, "a u8 (0..=255)", |h| {
+        h.as_int().and_then(|n| u8::try_from(n).ok())
+    })
+}
+
+/// A string argument.
+pub fn hot_string<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<::std::string::String, ::std::string::String> {
+    hot_arg(args, call, i, "a string", |h| {
+        h.as_str().map(str::to_string)
+    })
+}
+
+/// An opaque argument of type `T`.
+pub fn hot_opaque<S: ArgSource + ?Sized, T: ::std::clone::Clone + 'static>(
+    args: &S,
+    call: &str,
+    i: usize,
+    what: &str,
+) -> ::std::result::Result<T, ::std::string::String> {
+    hot_arg(args, call, i, what, |h| h.downcast_opaque::<T>().cloned())
+}
+
+/// A closure argument.
+pub fn hot_closure<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<::std::rc::Rc<hot_ui::HotClosure<EguiBackend>>, ::std::string::String> {
+    args.closure_at(i)
+        .ok_or_else(|| hot_arg_error(args, call, i, "a closure `|ui| ..`"))
+}
+
+/// Fails unless argument `i` is the `ui`.
+pub fn hot_expect_ui<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<(), ::std::string::String> {
+    if args.is_ui(i) {
+        ::std::result::Result::Ok(())
+    } else {
+        ::std::result::Result::Err(hot_arg_error(args, call, i, "the `ui`"))
+    }
+}
+
+/// Text for `impl Into<WidgetText>` (and `impl IntoAtoms`): a string, a `RichText` or a
+/// `WidgetText`.
+pub fn hot_to_widget_text(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::WidgetText> {
+    match h {
+        hot_ui::HotVal::Str(s) => ::std::option::Option::Some(__egui::WidgetText::from(&**s)),
+        hot_ui::HotVal::Opaque(o) => {
+            if let ::std::option::Option::Some(r) = o.downcast_ref::<__egui::RichText>() {
+                ::std::option::Option::Some(__egui::WidgetText::from(r.clone()))
+            } else {
+                o.downcast_ref::<__egui::WidgetText>().cloned()
+            }
+        }
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// Text for `impl Into<RichText>`: a string or a `RichText`.
+pub fn hot_to_rich_text(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::RichText> {
+    match h {
+        hot_ui::HotVal::Str(s) => ::std::option::Option::Some(__egui::RichText::new(&**s)),
+        hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::RichText>().cloned(),
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A `WidgetText` argument.
+pub fn hot_widget_text<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::WidgetText, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "text (a string or RichText)",
+        hot_to_widget_text,
+    )
+}
+
+/// A `RichText` argument.
+pub fn hot_rich_text<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::RichText, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "text (a string or RichText)",
+        hot_to_rich_text,
+    )
+}
+
+/// A float pair (`(1.0, 2.0)`, `[1.0, 2.0]`).
+fn hot_float_pair(h: &hot_ui::HotVal) -> ::std::option::Option<(f32, f32)> {
+    let items: &[hot_ui::HotVal] = match h {
+        hot_ui::HotVal::Tuple(t) => t,
+        hot_ui::HotVal::List(l) => l,
+        _ => return ::std::option::Option::None,
+    };
+    match items {
+        [x, y] => ::std::option::Option::Some((x.as_float()? as f32, y.as_float()? as f32)),
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// `impl Into<Vec2>`: a `Vec2`, or a pair of numbers.
+pub fn hot_to_vec2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2> {
+    if let ::std::option::Option::Some(v) = h.downcast_opaque::<__egui::Vec2>() {
+        return ::std::option::Option::Some(*v);
+    }
+    hot_float_pair(h).map(|(x, y)| __egui::vec2(x, y))
+}
+
+/// A `Vec2` argument.
+pub fn hot_vec2<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
+    hot_arg(args, call, i, "a Vec2", hot_to_vec2)
+}
+
+/// `impl Into<Pos2>`: a `Pos2`, or a pair of numbers.
+pub fn hot_to_pos2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Pos2> {
+    if let ::std::option::Option::Some(p) = h.downcast_opaque::<__egui::Pos2>() {
+        return ::std::option::Option::Some(*p);
+    }
+    hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y))
+}
+
+/// A `Pos2` argument.
+pub fn hot_pos2<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
+    hot_arg(args, call, i, "a Pos2", hot_to_pos2)
+}
+
+/// A `Color32` argument.
+pub fn hot_color<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Color32, ::std::string::String> {
+    hot_arg(args, call, i, "a Color32", |h| {
+        h.downcast_opaque::<__egui::Color32>().copied()
+    })
+}
+
+/// `impl Into<Stroke>`: a `Stroke`, or `(width, color)`.
+pub fn hot_to_stroke(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Stroke> {
+    if let ::std::option::Option::Some(s) = h.downcast_opaque::<__egui::Stroke>() {
+        return ::std::option::Option::Some(*s);
+    }
+    match h {
+        hot_ui::HotVal::Tuple(t) => match &t[..] {
+            [w, c] => ::std::option::Option::Some(__egui::Stroke::new(
+                w.as_float()? as f32,
+                *c.downcast_opaque::<__egui::Color32>()?,
+            )),
+            _ => ::std::option::Option::None,
+        },
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A `Stroke` argument.
+pub fn hot_stroke<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Stroke, ::std::string::String> {
+    hot_arg(args, call, i, "a Stroke or (width, Color32)", hot_to_stroke)
+}
+
+/// `impl Into<Margin>`: a `Margin`, an integer (`i8`), a float or a `Vec2`.
+pub fn hot_to_margin(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Margin> {
+    match h {
+        hot_ui::HotVal::Int(n) => i8::try_from(*n).ok().map(__egui::Margin::from),
+        hot_ui::HotVal::Float(f) => ::std::option::Option::Some(__egui::Margin::from(*f as f32)),
+        hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::Margin>().copied().or_else(|| {
+            o.downcast_ref::<__egui::Vec2>()
+                .map(|v| __egui::Margin::from(*v))
+        }),
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A `Margin` argument.
+pub fn hot_margin<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Margin, ::std::string::String> {
+    hot_arg(args, call, i, "a Margin, an i8 or a f32", hot_to_margin)
+}
+
+/// `impl Into<CornerRadius>`: a `CornerRadius`, an integer (`u8`) or a float.
+pub fn hot_to_corner_radius(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::CornerRadius> {
+    match h {
+        hot_ui::HotVal::Int(n) => u8::try_from(*n).ok().map(__egui::CornerRadius::from),
+        hot_ui::HotVal::Float(f) => {
+            ::std::option::Option::Some(__egui::CornerRadius::from(*f as f32))
+        }
+        hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::CornerRadius>().copied(),
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A `CornerRadius` argument.
+pub fn hot_corner_radius<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::CornerRadius, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "a CornerRadius, a u8 or a f32",
+        hot_to_corner_radius,
+    )
+}
+
+/// `impl Into<Vec2b>`: a bool or a pair of bools.
+pub fn hot_to_vec2b(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2b> {
+    match h {
+        hot_ui::HotVal::Bool(b) => ::std::option::Option::Some(__egui::Vec2b::from(*b)),
+        hot_ui::HotVal::Tuple(_) | hot_ui::HotVal::List(_) => {
+            let items: &[hot_ui::HotVal] = match h {
+                hot_ui::HotVal::Tuple(t) => t,
+                hot_ui::HotVal::List(l) => l,
+                _ => return ::std::option::Option::None,
+            };
+            match items {
+                [x, y] => {
+                    ::std::option::Option::Some(__egui::Vec2b::new(x.as_bool()?, y.as_bool()?))
+                }
+                _ => ::std::option::Option::None,
+            }
+        }
+        hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::Vec2b>().copied(),
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A `Vec2b` argument.
+pub fn hot_vec2b<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Vec2b, ::std::string::String> {
+    hot_arg(args, call, i, "a bool or [bool; 2]", hot_to_vec2b)
+}
+
+/// An enum argument: the egui value as an opaque value, or a unit variant of that enum written
+/// in guest code (`Align::Center` read as a plain variant), resolved through `PathM`.
+pub fn hot_to_enum<T: ::std::clone::Clone + 'static>(
+    h: &hot_ui::HotVal,
+    ty: &str,
+) -> ::std::option::Option<T> {
+    match h {
+        hot_ui::HotVal::Opaque(o) => o.downcast_ref::<T>().cloned(),
+        hot_ui::HotVal::Enum {
+            ty: t,
+            variant,
+            fields: hot_ui::EnumFields::Unit,
+        } if &**t == ty || t.is_empty() => {
+            let path = [ty.to_string(), variant.to_string()];
+            hot_path_data(&path).and_then(|v| v.downcast_opaque::<T>().cloned())
+        }
+        _ => ::std::option::Option::None,
+    }
+}
+
+/// A value of egui enum `T` (named `ty`) as argument `i`.
+pub fn hot_enum<S: ArgSource + ?Sized, T: ::std::clone::Clone + 'static>(
+    args: &S,
+    call: &str,
+    i: usize,
+    ty: &str,
+) -> ::std::result::Result<T, ::std::string::String> {
+    hot_arg(args, call, i, &format!("a {ty}"), |h| {
+        hot_to_enum::<T>(h, ty)
+    })
+}
+
+/// An id salt (`impl Hash`): hashes exactly as the compiled value it stands for would, so an
+/// interpreted `ui.push_id(i, ..)` gets the same `Id` as the compiled one.
+#[derive(Clone, Debug)]
+pub enum HotSalt {
+    /// A string (`&str` and `String` hash alike).
+    Str(::std::rc::Rc<str>),
+    /// An integer (hashes as an `i64`; egui's hasher widens every integer to 64 bits, so this is
+    /// the hash of any non-negative integer type).
+    Int(i64),
+    /// A bool.
+    Bool(bool),
+    /// A char.
+    Char(char),
+    /// An `Id`.
+    Id(__egui::Id),
+    /// A tuple: its fields in order.
+    Tuple(::std::vec::Vec<HotSalt>),
+}
+
+impl ::std::hash::Hash for HotSalt {
+    fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            HotSalt::Str(s) => (**s).hash(state),
+            HotSalt::Int(n) => n.hash(state),
+            HotSalt::Bool(b) => b.hash(state),
+            HotSalt::Char(c) => c.hash(state),
+            HotSalt::Id(id) => id.hash(state),
+            HotSalt::Tuple(items) => {
+                for item in items {
+                    item.hash(state);
+                }
+            }
+        }
+    }
+}
+
+/// An id salt from a value: a string, an integer, a bool, a char, an `Id`, or a tuple of those.
+pub fn hot_to_salt(h: &hot_ui::HotVal) -> ::std::option::Option<HotSalt> {
+    ::std::option::Option::Some(match h {
+        hot_ui::HotVal::Str(s) => HotSalt::Str(s.clone()),
+        hot_ui::HotVal::Int(n) => HotSalt::Int(*n),
+        hot_ui::HotVal::Bool(b) => HotSalt::Bool(*b),
+        hot_ui::HotVal::Char(c) => HotSalt::Char(*c),
+        hot_ui::HotVal::Tuple(items) => HotSalt::Tuple(
+            items
+                .iter()
+                .map(hot_to_salt)
+                .collect::<::std::option::Option<_>>()?,
+        ),
+        hot_ui::HotVal::Opaque(o) => HotSalt::Id(*o.downcast_ref::<__egui::Id>()?),
+        _ => return ::std::option::Option::None,
+    })
+}
+
+/// An id salt argument.
+pub fn hot_salt<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<HotSalt, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "an id salt (a string, an integer, an Id or a tuple of those)",
+        hot_to_salt,
+    )
+}
+
+/// A value as a runtime value.
+pub fn hot_data(v: hot_ui::HotVal) -> hot_ui::RtVal<EguiBackend> {
+    hot_ui::RtVal::Data(v)
+}
+
+/// An egui value as an opaque runtime value.
+pub fn hot_opaque_val<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::RtVal<EguiBackend> {
+    hot_ui::RtVal::Data(hot_ui::HotVal::opaque(v))
+}
+
+/// `Some(Ok(value))`, the answer of a method that ran.
+pub fn hot_ok(
+    v: hot_ui::RtVal<EguiBackend>,
+) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<EguiBackend>>, ::std::string::String>
+{
+    ::std::result::Result::Ok(::std::option::Option::Some(v))
+}
+
+/// An `Option` of an egui value as an interpreted `Option`.
+pub fn hot_opt_opaque<T: ::std::clone::Clone + 'static>(
+    v: ::std::option::Option<T>,
+) -> hot_ui::HotVal {
+    match v {
+        ::std::option::Option::Some(v) => hot_ui::HotVal::some(hot_ui::HotVal::opaque(v)),
+        ::std::option::Option::None => hot_ui::HotVal::none(),
+    }
+}

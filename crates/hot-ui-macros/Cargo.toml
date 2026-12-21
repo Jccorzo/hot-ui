@@ -4,7 +4,7 @@ version = "0.2.5"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-description = "Procedural macros for hot-ui: #[hot_ui], #[derive(HotValue)], #[derive(HotAction)], #[derive(HotWidget)], bind_gpui! and bind_gpui_kit!."
+description = "Procedural macros for hot-ui: #[hot_ui], #[derive(HotValue)], #[derive(HotAction)], #[derive(HotWidget)], bind_gpui!, bind_gpui_kit! and bind_egui!."
 repository = "https://github.com/Jccorzo/hot-ui"
 documentation = "https://docs.rs/hot-ui-macros"
 readme = "README.md"
@@ -16,7 +16,7 @@ proc-macro = true
 
 [features]
 default = []
-# `bind_gpui!`, `bind_gpui_kit!` and `#[derive(HotWidget)]`: a GPUI backend for the embedded
+# `bind_gpui!`, `bind_gpui_kit!`, `bind_egui!` and `#[derive(HotWidget)]`: a GPUI or egui backend for the embedded
 # engine. `#[hot_ui]` stays a pass-through.
 vm = []
 # On top of `vm`: `#[hot_ui]` dispatches through the registry, and the bridge emits the watcher

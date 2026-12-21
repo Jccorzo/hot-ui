@@ -4,12 +4,15 @@
 //! - `#[derive(HotAction)]`: enum action serializer/deserializer for `HotCallback`.
 //! - `#[derive(HotWidget)]`: custom widget builder bridge.
 //! - `bind_gpui!(crate_path)` and `bind_gpui_kit!(crate_path)`: bring-your-own-GPUI backend codegen.
+//! - `bind_egui!(crate_path)`: bring-your-own-egui backend codegen.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use proc_macro::TokenStream;
 
+#[cfg(feature = "vm")]
+mod bind_egui;
 #[cfg(feature = "vm")]
 mod bind_gpui;
 mod derive_action;
@@ -79,4 +82,17 @@ pub fn bind_gpui(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn bind_gpui_kit(input: TokenStream) -> TokenStream {
     bind_gpui::expand_bind_gpui_kit(input)
+}
+
+/// Generates a consumer-local egui `UiBackend` (`EguiBackend`, in a module `hot_egui` with its
+/// helpers) bound to the consumer's `egui` crate path: `hot_ui::bind_egui!(egui);` at module
+/// level.
+///
+/// Guest code's `ui` is the `egui::Ui` the view runs in: run a view with
+/// `EguiBackend::run_view(&engine, module, function, ui, args)`, or
+/// `HotEngine::call` with `RtVal::Window` as the `ui` argument and `Some(ui)` as the window.
+#[cfg(feature = "vm")]
+#[proc_macro]
+pub fn bind_egui(input: TokenStream) -> TokenStream {
+    bind_egui::expand_bind_egui(input)
 }
