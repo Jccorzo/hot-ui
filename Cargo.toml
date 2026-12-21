@@ -1,5 +1,5 @@
 [workspace]
 resolver = "2"
 members = ["crates/hot-ui", "crates/hot-ui-macros"]
-# The showcase pulls in a full GPUI app; it has its own workspace and lockfile.
-exclude = ["examples/meridian"]
+# The examples pull in a full UI toolkit each; they have their own workspaces and lockfiles.
+exclude = ["examples/meridian", "examples/egui-demo"]

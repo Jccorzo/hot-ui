@@ -1,5 +1,6 @@
 /target/
 /examples/meridian/target/
+/examples/egui-demo/target/
 # Frames, stills and storyboards written by `examples/meridian/examples/capture_demo.rs`.
 /examples/meridian/captures/
 .DS_Store

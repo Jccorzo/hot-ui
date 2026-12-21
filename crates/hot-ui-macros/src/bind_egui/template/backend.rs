@@ -1,0 +1,470 @@
+// `EguiBackend`: the `UiBackend` impl, which only routes each call to the file of its area
+// (`ui_methods.rs`, `response.rs`, `values.rs`, `widgets.rs`, `containers.rs`), the
+// thread-local instance, host setups, and the helper that runs an interpreted `|ui| ..` closure
+// against a child `Ui`.
+
+/// The egui backend of hot-ui: `Window` is `egui::Ui`, so guest code's `ui` is the `Ui` the
+/// view was called with (or the child `Ui` of the closure it runs in).
+#[derive(Clone)]
+pub struct EguiBackend {
+    host: ::std::rc::Rc<hot_ui::HostTable<EguiBackend>>,
+    states: ::std::rc::Rc<
+        ::std::cell::RefCell<
+            ::std::collections::HashMap<
+                ::std::string::String,
+                ::std::rc::Rc<::std::cell::RefCell<hot_ui::HotVal>>,
+            >,
+        >,
+    >,
+}
+
+/// Registers host functions, methods, constants or fields into every thread's backend.
+pub type HotHostSetup = ::std::sync::Arc<dyn Fn(&mut hot_ui::HostTable<EguiBackend>) + Send + Sync>;
+
+static HOT_EGUI_SETUPS: ::std::sync::RwLock<::std::vec::Vec<HotHostSetup>> =
+    ::std::sync::RwLock::new(::std::vec::Vec::new());
+
+static HOT_EGUI_SETUP_VER: ::std::sync::atomic::AtomicU64 = ::std::sync::atomic::AtomicU64::new(1);
+
+/// Registers a setup that adds host items (theme getters, helpers) to the backend's
+/// `HostTable`; `EguiBackend::current` rebuilds the table with it.
+pub fn register_host_setup(
+    setup: impl Fn(&mut hot_ui::HostTable<EguiBackend>) + Send + Sync + 'static,
+) {
+    if let ::std::result::Result::Ok(mut g) = HOT_EGUI_SETUPS.write() {
+        g.push(::std::sync::Arc::new(setup));
+        HOT_EGUI_SETUP_VER.fetch_add(1, ::std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl EguiBackend {
+    /// This thread's backend (rebuilt when a host setup is registered).
+    pub fn current() -> Self {
+        ::std::thread_local! {
+            static CELL: ::std::cell::RefCell<(u64, ::std::option::Option<EguiBackend>)> =
+                const { ::std::cell::RefCell::new((0, ::std::option::Option::None)) };
+        }
+        let ver = HOT_EGUI_SETUP_VER.load(::std::sync::atomic::Ordering::Acquire);
+        CELL.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if let (v, ::std::option::Option::Some(b)) = &*guard {
+                if *v == ver {
+                    return b.clone();
+                }
+            }
+            let mut table = hot_ui::HostTable::new();
+            hot_register_paths(&mut table);
+            if let ::std::result::Result::Ok(setups) = HOT_EGUI_SETUPS.read() {
+                for setup in setups.iter() {
+                    setup(&mut table);
+                }
+            }
+            let backend = EguiBackend {
+                host: ::std::rc::Rc::new(table),
+                states: ::std::default::Default::default(),
+            };
+            *guard = (ver, ::std::option::Option::Some(backend.clone()));
+            backend
+        })
+    }
+
+    /// A backend with the given host table (no registered setups).
+    pub fn with_host(mut host: hot_ui::HostTable<EguiBackend>) -> Self {
+        hot_register_paths(&mut host);
+        EguiBackend {
+            host: ::std::rc::Rc::new(host),
+            states: ::std::default::Default::default(),
+        }
+    }
+
+    /// Runs `module::function` of `engine` as an egui view: `ui` is its first argument, `args`
+    /// the rest. Returns the function's value as data (`()` for a view).
+    pub fn run_view(
+        &self,
+        engine: &hot_ui::HotEngine,
+        module: &str,
+        function: &str,
+        ui: &mut __egui::Ui,
+        args: ::std::vec::Vec<hot_ui::HotVal>,
+    ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
+        let mut all = ::std::vec::Vec::with_capacity(args.len() + 1);
+        all.push(hot_ui::RtVal::Window);
+        all.extend(args.into_iter().map(hot_ui::RtVal::Data));
+        let out = engine.call(
+            self,
+            module,
+            function,
+            all,
+            None,
+            ::std::option::Option::Some(ui),
+            &mut (),
+        )?;
+        ::std::result::Result::Ok(out.into_hot().unwrap_or_default())
+    }
+}
+
+/// The `ui`, the backend and the app context of a call, borrowed apart, so a closure run
+/// against a child `Ui` can re-enter the interpreter while egui holds the parent.
+pub fn hot_split_ctx<'c, 'a>(
+    ctx: &'c mut hot_ui::Ctx<'a, EguiBackend>,
+    call: &str,
+) -> ::std::result::Result<(&'c mut __egui::Ui, &'a EguiBackend, &'c mut ()), ::std::string::String>
+{
+    let backend = ctx.backend;
+    match ctx.window.as_deref_mut() {
+        ::std::option::Option::Some(ui) => ::std::result::Result::Ok((ui, backend, &mut *ctx.cx)),
+        ::std::option::Option::None => ::std::result::Result::Err(format!(
+            "`{call}` needs the `ui`: call the view with `RtVal::Window` and `Some(ui)`"
+        )),
+    }
+}
+
+/// Runs the interpreted closure `closure` (`|ui| ..`) against `ui` (the child `Ui` egui hands
+/// the Rust closure), as one callback run. Returns the closure's value as data; a failure is
+/// kept in `err` (the first one) and gives `()`, so egui finishes the container it is in and
+/// the caller reports the error after.
+pub fn hot_run_ui_closure(
+    backend: &EguiBackend,
+    closure: &hot_ui::HotClosure<EguiBackend>,
+    ui: &mut __egui::Ui,
+    cx: &mut (),
+    err: &mut ::std::option::Option<::std::string::String>,
+) -> hot_ui::HotVal {
+    if err.is_some() {
+        return hot_ui::HotVal::Unit;
+    }
+    let _nest = match HotNestGuard::enter() {
+        ::std::result::Result::Ok(g) => g,
+        ::std::result::Result::Err(e) => {
+            *err = ::std::option::Option::Some(e);
+            return hot_ui::HotVal::Unit;
+        }
+    };
+    let args = if closure.arity() == 0 {
+        ::std::vec::Vec::new()
+    } else {
+        vec![hot_ui::RtVal::Window]
+    };
+    match hot_ui::invoke_event_closure(backend, closure, args, ::std::option::Option::Some(ui), cx)
+    {
+        ::std::result::Result::Ok(v) => match v.into_hot() {
+            ::std::result::Result::Ok(h) => h,
+            ::std::result::Result::Err(other) => {
+                *err = ::std::option::Option::Some(format!(
+                    "a `|ui| ..` closure must return data (or nothing), got {}",
+                    other.kind_name()
+                ));
+                hot_ui::HotVal::Unit
+            }
+        },
+        ::std::result::Result::Err(e) => {
+            // A closure nested in this one failed first: its message, with its location, is the
+            // one to report, not the chain of the calls it failed through.
+            let msg = HOT_INNER_ERR.with(|m| m.take()).unwrap_or(e);
+            if _nest.0 > 0 {
+                HOT_INNER_ERR.with(|m| m.replace(::std::option::Option::Some(msg.clone())));
+            }
+            *err = ::std::option::Option::Some(msg);
+            hot_ui::HotVal::Unit
+        }
+    }
+}
+
+/// The native stack nested `|ui| ..` closures may use, from the first one's entry, in bytes.
+///
+/// Each closure runs on a fresh interpreter run, and the engine bounds the stack of each run on
+/// its own, so a view that nests closures deeply (a recursive tree of `ui.collapsing`) would
+/// otherwise overflow the thread's stack. Past this, the closure fails with a diagnostic.
+pub const HOT_CLOSURE_STACK_BYTES: usize = 1024 * 1024;
+
+::std::thread_local! {
+    /// (closures entered and not left, the stack address at the outermost one's entry).
+    static HOT_NEST: ::std::cell::Cell<(usize, usize)> = const { ::std::cell::Cell::new((0, 0)) };
+}
+
+::std::thread_local! {
+    /// The message of the innermost nested closure that failed, while the closures around it
+    /// unwind.
+    static HOT_INNER_ERR: ::std::cell::RefCell<::std::option::Option<::std::string::String>> =
+        const { ::std::cell::RefCell::new(::std::option::Option::None) };
+}
+
+/// The address of a local of the caller's frame: where the stack is now.
+#[inline(never)]
+fn hot_stack_here() -> usize {
+    let marker = 0u8;
+    ::std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// One `|ui| ..` closure entered: counts the nesting, and refuses past
+/// [`HOT_CLOSURE_STACK_BYTES`].
+pub struct HotNestGuard(usize, usize);
+
+impl HotNestGuard {
+    /// Enters one closure, or explains why it cannot.
+    pub fn enter() -> ::std::result::Result<Self, ::std::string::String> {
+        let (depth, base) = HOT_NEST.with(::std::cell::Cell::get);
+        let here = hot_stack_here();
+        let start = if depth == 0 { here } else { base };
+        let used = start.abs_diff(here);
+        if used > HOT_CLOSURE_STACK_BYTES {
+            return ::std::result::Result::Err(format!(
+                "`|ui| ..` closures nest too deep: {depth} levels use {} KiB of stack, past \
+                 the egui bridge's {} KiB (an unbounded recursion through `ui.scope`, \
+                 `ui.collapsing` and the like?)",
+                used / 1024,
+                HOT_CLOSURE_STACK_BYTES / 1024
+            ));
+        }
+        HOT_NEST.with(|n| n.set((depth + 1, start)));
+        ::std::result::Result::Ok(HotNestGuard(depth, base))
+    }
+}
+
+impl ::std::ops::Drop for HotNestGuard {
+    fn drop(&mut self) {
+        HOT_NEST.with(|n| n.set((self.0, self.1)));
+    }
+}
+
+/// `Ok(value)` unless a closure failed (see `hot_run_ui_closure`).
+pub fn hot_after_closure<T>(
+    value: T,
+    err: ::std::option::Option<::std::string::String>,
+) -> ::std::result::Result<T, ::std::string::String> {
+    match err {
+        ::std::option::Option::Some(e) => ::std::result::Result::Err(e),
+        ::std::option::Option::None => ::std::result::Result::Ok(value),
+    }
+}
+
+impl hot_ui::UiBackend for EguiBackend {
+    type Window = __egui::Ui;
+    type Cx = ();
+    type Node = EguiNode;
+    type Element = ();
+    type State = ::std::rc::Rc<::std::cell::RefCell<hot_ui::HotVal>>;
+
+    fn host(&self) -> &hot_ui::HostTable<Self> {
+        &self.host
+    }
+
+    fn call_fn(
+        &self,
+        path: &[::std::string::String],
+        args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String>
+    {
+        match FnM::lookup_path(path) {
+            ::std::option::Option::Some(f) => {
+                hot_call_fn(f, &args[..], ctx).map(::std::option::Option::Some)
+            }
+            ::std::option::Option::None => ::std::result::Result::Ok(::std::option::Option::None),
+        }
+    }
+
+    fn fn_id(&self, path: &[::std::string::String]) -> ::std::option::Option<u32> {
+        FnM::lookup_path(path).map(|f| f as u32)
+    }
+
+    fn fn_call(
+        &self,
+        path: &[::std::string::String],
+        id: ::std::option::Option<u32>,
+        args: &mut hot_ui::Args<'_, Self>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String>
+    {
+        let f = match id.and_then(FnM::from_id).or_else(|| FnM::lookup_path(path)) {
+            ::std::option::Option::Some(f) => f,
+            ::std::option::Option::None => {
+                return ::std::result::Result::Ok(::std::option::Option::None)
+            }
+        };
+        hot_call_fn(f, &*args, ctx).map(::std::option::Option::Some)
+    }
+
+    fn method_id(&self, name: &str) -> ::std::option::Option<u32> {
+        NodeM::lookup(name).map(|m| m as u32)
+    }
+
+    fn node_call(
+        &self,
+        node: &mut Self::Node,
+        method: &str,
+        id: ::std::option::Option<u32>,
+        args: &mut hot_ui::Args<'_, Self>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<hot_ui::NodeCall<Self>, ::std::string::String> {
+        let m = match id
+            .and_then(NodeM::from_id)
+            .or_else(|| NodeM::lookup(method))
+        {
+            ::std::option::Option::Some(m) => m,
+            ::std::option::Option::None => {
+                return ::std::result::Result::Err(format!(
+                    "unknown method `.{method}()` on {}",
+                    node.type_name()
+                ))
+            }
+        };
+        hot_node_call(node, m, method, args, ctx)
+    }
+
+    fn node_method(
+        &self,
+        mut node: Self::Node,
+        method: &str,
+        mut args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<hot_ui::RtVal<Self>, ::std::string::String> {
+        let id = NodeM::lookup(method).map(|m| m as u32);
+        let mut a = hot_ui::Args::from_vals(&mut args);
+        match self.node_call(&mut node, method, id, &mut a, ctx)? {
+            hot_ui::NodeCall::Value(v) => ::std::result::Result::Ok(v),
+            _ => ::std::result::Result::Ok(hot_ui::RtVal::Node(node)),
+        }
+    }
+
+    fn value_method(
+        &self,
+        recv: &hot_ui::HotVal,
+        method: &str,
+        args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String>
+    {
+        let hot_ui::HotVal::Opaque(o) = recv else {
+            return ::std::result::Result::Ok(::std::option::Option::None);
+        };
+        if let ::std::option::Option::Some(r) = hot_response_method(o, method, &args[..], ctx)? {
+            return ::std::result::Result::Ok(::std::option::Option::Some(r));
+        }
+        hot_value_method(o, method, &args[..], ctx)
+    }
+
+    fn window_method(
+        &self,
+        method: &str,
+        args: ::std::vec::Vec<hot_ui::RtVal<Self>>,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<Self>>, ::std::string::String>
+    {
+        match UiM::lookup(method) {
+            ::std::option::Option::Some(m) => {
+                hot_ui_method(m, args, ctx).map(::std::option::Option::Some)
+            }
+            ::std::option::Option::None => ::std::result::Result::Ok(::std::option::Option::None),
+        }
+    }
+
+    fn opaque_field(
+        &self,
+        value: &hot_ui::OpaqueVal,
+        field: &str,
+    ) -> ::std::option::Option<hot_ui::HotVal> {
+        hot_response_field(value, field)
+            .or_else(|| hot_value_field(value, field))
+            .or_else(|| self.host().field(value, field))
+    }
+
+    fn binop(
+        &self,
+        op: hot_ui::BinOp,
+        lhs: &hot_ui::HotVal,
+        rhs: &hot_ui::HotVal,
+    ) -> ::std::result::Result<::std::option::Option<hot_ui::HotVal>, ::std::string::String> {
+        hot_value_binop(op, lhs, rhs)
+    }
+
+    fn path_value(
+        &self,
+        path: &[::std::string::String],
+    ) -> ::std::option::Option<hot_ui::RtVal<Self>> {
+        hot_path_data(path).map(hot_ui::RtVal::Data)
+    }
+
+    fn into_element(
+        &self,
+        _value: hot_ui::RtVal<Self>,
+        _ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> ::std::result::Result<Self::Element, ::std::string::String> {
+        // An egui view draws as it runs; whatever it returns is not an element.
+        ::std::result::Result::Ok(())
+    }
+
+    fn empty_element(&self, _ctx: &mut hot_ui::Ctx<'_, Self>) -> Self::Element {}
+
+    fn use_keyed_state(
+        &self,
+        key: &hot_ui::LocalStateHandle,
+        init: hot_ui::HotVal,
+        _ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Self::State {
+        self.states
+            .borrow_mut()
+            .entry(key.storage_key())
+            .or_insert_with(|| ::std::rc::Rc::new(::std::cell::RefCell::new(init)))
+            .clone()
+    }
+
+    fn read_state(&self, state: &Self::State, _ctx: &mut hot_ui::Ctx<'_, Self>) -> hot_ui::HotVal {
+        state.borrow().clone()
+    }
+
+    fn write_state(
+        &self,
+        state: &Self::State,
+        value: hot_ui::HotVal,
+        notify: bool,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) {
+        *state.borrow_mut() = value;
+        if notify {
+            if let ::std::option::Option::Some(ui) = ctx.window.as_deref() {
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    fn error_element(
+        &self,
+        diag: &hot_ui::HotDiagnostic,
+        ctx: &mut hot_ui::Ctx<'_, Self>,
+    ) -> Self::Element {
+        if let ::std::option::Option::Some(ui) = ctx.window.as_deref_mut() {
+            ui.colored_label(
+                __egui::Color32::RED,
+                format!("hot-ui error — {}", diag.one_line()),
+            );
+        }
+    }
+
+    fn known_methods(&self) -> ::std::vec::Vec<&'static str> {
+        hot_egui_known_methods()
+    }
+
+    fn known_fns(&self) -> ::std::vec::Vec<&'static str> {
+        hot_egui_known_fns()
+    }
+
+    fn node_type_name(&self, node: &Self::Node) -> ::std::option::Option<::std::string::String> {
+        ::std::option::Option::Some(node.type_name().to_string())
+    }
+}
+
+/// Calls function `f` (`Button::new`, `vec2`, ...): node constructors first, then values.
+pub fn hot_call_fn<S: ArgSource + ?Sized>(
+    f: FnM,
+    args: &S,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<hot_ui::RtVal<EguiBackend>, ::std::string::String> {
+    if let ::std::option::Option::Some(node) = hot_widget_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    if let ::std::option::Option::Some(node) = hot_container_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    hot_value_fn(f, args, ctx)
+}
