@@ -437,6 +437,9 @@ pub enum ExprKind {
     },
     /// `dbg!(expr)`.
     Dbg(Box<ExprIr>),
+    /// An expression the engine refuses where it stands, and why (made when a `&mut` form
+    /// would otherwise be a silent copy).
+    Refused(String),
 }
 
 /// A pattern.
@@ -489,6 +492,9 @@ pub enum PatIr {
     Ref(Box<PatIr>),
     /// `[a, b, ..]`.
     Slice(Vec<PatIr>),
+    /// `ref mut name`, or `name: &mut T` (the [`PatIr::Ident`] inside): over a place, the name
+    /// stands for the part it matched; a closure parameter given a place writes it.
+    RefMut(Box<PatIr>),
 }
 
 impl ExprIr {
@@ -580,7 +586,7 @@ impl PatIr {
             }
             PatIr::TupleStruct { elems, .. } => elems.iter().for_each(|p| p.bound_names(out)),
             PatIr::Struct { fields, .. } => fields.iter().for_each(|(_, p)| p.bound_names(out)),
-            PatIr::Ref(p) => p.bound_names(out),
+            PatIr::Ref(p) | PatIr::RefMut(p) => p.bound_names(out),
             PatIr::Wild | PatIr::Rest | PatIr::Lit(_) | PatIr::Path(_) | PatIr::Range { .. } => {}
         }
     }
@@ -613,7 +619,7 @@ fn walk_block(b: &BlockIr, f: &mut dyn FnMut(&ExprIr)) {
 fn walk_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
     f(e);
     match &e.kind {
-        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Continue => {}
+        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Continue | ExprKind::Refused(_) => {}
         ExprKind::Call { func, args } => {
             walk_expr(func, f);
             args.iter().for_each(|a| walk_expr(a, f));

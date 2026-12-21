@@ -530,6 +530,8 @@ impl HotVal {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get(i)),
+            // The value in a `Some`, as the field `0` of the variant.
+            HotVal::Opt(Some(v)) if name == "0" => Some(v),
             _ => None,
         }
     }
@@ -563,6 +565,7 @@ impl HotVal {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            HotVal::Opt(Some(v)) if name == "0" => Some(v),
             _ => None,
         }
     }

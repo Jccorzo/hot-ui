@@ -1065,13 +1065,20 @@ impl Lower<'_> {
         Ok(match p {
             syn::Pat::Wild(_) => PatIr::Wild,
             syn::Pat::Rest(_) => PatIr::Rest,
-            syn::Pat::Ident(i) => PatIr::Ident {
-                name: i.ident.to_string(),
-                sub: match &i.subpat {
-                    Some((_, s)) => Some(Box::new(self.pat(s)?)),
-                    None => None,
-                },
-            },
+            syn::Pat::Ident(i) => {
+                let ident = PatIr::Ident {
+                    name: i.ident.to_string(),
+                    sub: match &i.subpat {
+                        Some((_, s)) => Some(Box::new(self.pat(s)?)),
+                        None => None,
+                    },
+                };
+                if i.by_ref.is_some() && i.mutability.is_some() {
+                    PatIr::RefMut(Box::new(ident))
+                } else {
+                    ident
+                }
+            }
             syn::Pat::Lit(l) => PatIr::Lit(self.lit(&l.lit)?),
             syn::Pat::Tuple(t) => PatIr::Tuple(
                 t.elems
@@ -1144,7 +1151,17 @@ impl Lower<'_> {
                     .map(|x| self.pat(x))
                     .collect::<LResult<_>>()?,
             ),
-            syn::Pat::Type(t) => return self.pat(&t.pat),
+            syn::Pat::Type(t) => {
+                // `x: &mut T` (a closure parameter, a `let`): `x` stands for the place given.
+                let inner = self.pat(&t.pat)?;
+                let (ty_name, is_ref_mut) = type_shape(&t.ty);
+                let data = ParamKind::classify(&ty_name, is_ref_mut) == ParamKind::Value;
+                if is_ref_mut && data && matches!(inner, PatIr::Ident { sub: None, .. }) {
+                    PatIr::RefMut(Box::new(inner))
+                } else {
+                    return Ok(inner);
+                }
+            }
             syn::Pat::Paren(pp) => return self.pat(&pp.pat),
             _ => return self.err(p.span(), "this pattern is not supported in a hot view"),
         })
@@ -1366,6 +1383,23 @@ fn lower_fn_mode(
             })),
         };
     }
+    if let syn::ReturnType::Type(_, ty) = &sig.output {
+        if has_mut_ref(ty) {
+            let span = span_of(ty.span());
+            body = BlockIr {
+                stmts: Vec::new(),
+                tail: Some(Box::new(ExprIr {
+                    kind: ExprKind::Refused(format!(
+                        "`{}` returns a `&mut` reference, which a hot view cannot hand back: \
+                         return the value, or change it in the function through a `&mut` \
+                         parameter",
+                        sig.ident
+                    )),
+                    span,
+                })),
+            };
+        }
+    }
     Ok(HotFnIr {
         name: sig.ident.to_string(),
         params,
@@ -1373,6 +1407,26 @@ fn lower_fn_mode(
         file: path.to_path_buf(),
         span: span_of(sig.ident.span()),
     })
+}
+
+/// Whether `ty` has a `&mut` reference in it (`&mut T`, `Option<&mut T>`).
+fn has_mut_ref(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => r.mutability.is_some() || has_mut_ref(&r.elem),
+        syn::Type::Paren(p) => has_mut_ref(&p.elem),
+        syn::Type::Group(g) => has_mut_ref(&g.elem),
+        syn::Type::Slice(s) => has_mut_ref(&s.elem),
+        syn::Type::Array(a) => has_mut_ref(&a.elem),
+        syn::Type::Tuple(t) => t.elems.iter().any(has_mut_ref),
+        syn::Type::Path(p) => p.path.segments.iter().any(|s| match &s.arguments {
+            syn::PathArguments::AngleBracketed(a) => a.args.iter().any(|g| match g {
+                syn::GenericArgument::Type(t) => has_mut_ref(t),
+                _ => false,
+            }),
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 /// The last path segment of a type (through references) and whether it is `&mut`.

@@ -33,8 +33,9 @@ pub(crate) struct ModuleCtx<'a> {
 /// Compiles a function of the module.
 pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(ir.name.as_str()), ir.span);
+    let rewritten = super::alias::rewrite_fn(&ir.params, &ir.body);
     let body = ExprIr {
-        kind: ExprKind::Block(ir.body.clone()),
+        kind: ExprKind::Block(rewritten.clone()),
         span: ir.span,
     };
     let mut_names: Vec<&str> = ir
@@ -63,7 +64,7 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
     }
     g.nparams = ir.params.len() as u16;
     g.make_cells(ir.span)?;
-    g.block(&ir.body)?;
+    g.block(&rewritten)?;
     g.emit(Op::Return, 0, 0, ir.span)?;
     g.finish()
 }
@@ -649,7 +650,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 Pat::Bind(slot, sub)
             }
             PatIr::Lit(l) => Pat::Lit(lit_value(l)),
-            PatIr::Ref(inner) => self.pat(inner)?,
+            PatIr::Ref(inner) | PatIr::RefMut(inner) => self.pat(inner)?,
             PatIr::Or(cases) => Pat::Or(cases.iter().map(|c| self.pat(c)).collect::<R<_>>()?),
             PatIr::Range { lo, hi, inclusive } => Pat::Range(
                 lo.as_ref().map(lit_value),
@@ -1076,6 +1077,11 @@ impl<'c, 'a> Gen<'c, 'a> {
                 Ok(())
             }
             ExprKind::Format { mac, fmt } => self.format(mac, fmt, span),
+            ExprKind::Refused(msg) => {
+                self.fail(msg, span)?;
+                self.depth += 1;
+                Ok(())
+            }
             ExprKind::Dbg(inner) => {
                 self.expr(inner)?;
                 self.emit(Op::Dbg, 0, 0, span)?;
@@ -1993,6 +1999,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             .iter()
             .filter_map(|p| match p {
                 PatIr::Ident { name, sub: None } => Some(name.as_str()),
+                PatIr::RefMut(i) => match &**i {
+                    PatIr::Ident { name, sub: None } => Some(name.as_str()),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();
@@ -2000,6 +2010,12 @@ impl<'c, 'a> Gen<'c, 'a> {
         g.scopes.push(Vec::new());
         let mut destructure = Vec::new();
         for (i, p) in params.iter().enumerate() {
+            let by_mut = matches!(p, PatIr::RefMut(_));
+            let p = match p {
+                PatIr::RefMut(inner) => &**inner,
+                other => other,
+            };
+            g.param_mut_ref.push(by_mut);
             match p {
                 PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
                     let slot = g.new_slot(name)?;

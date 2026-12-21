@@ -1,0 +1,1343 @@
+//! `&mut` bindings, rewritten into the places they name before code generation.
+//!
+//! A `&mut` reference is not a value the engine holds: a name bound to one stands for the place
+//! it borrows. Rust's borrow rules keep that place from being used any other way while the name
+//! lives, so every use of the name can be the place itself:
+//!
+//! - `let r = &mut place;` (and `let r = s;` of a `&mut` parameter or another such name): `*r`,
+//!   `r.f`, `r.push(..)`, `*r = ..` reach `place`; `r` handed to a call is `&mut place`. The
+//!   indexes in `place` are evaluated once, where the reference is taken.
+//! - A pattern over `&mut place`, over a name that is a `&mut` itself (a parameter, an alias, a
+//!   loop variable over `iter_mut()`), or over `v.get_mut(i)` / `first_mut()` / `last_mut()` /
+//!   `o.as_mut()`, binds each name to the part of the place it matched; so does `ref mut x` over
+//!   any place.
+//! - `v.get_mut(i).unwrap()` (or `.expect(..)`, and the other accessors) is the element.
+//! - `std::mem::swap`, `replace` and `take` of places are assignments.
+//!
+//! What would only be a copy (a `&mut` stored in a tuple, a struct or an `Option`, a reference
+//! assigned anew, an accessor's `Option` bound as it is) becomes [`ExprKind::Refused`], a
+//! diagnostic where it stands.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use crate::diag::{BinOp, Span};
+use crate::fmtspec::{FmtPiece, FmtRef};
+use crate::ir::*;
+
+/// A name that is a `&mut`: the place it stands for, and whether handing the name to a call
+/// hands over the place (`&mut place`); a `&mut` parameter is passed as it is already.
+#[derive(Clone)]
+struct Alias {
+    place: ExprIr,
+    wrap: bool,
+}
+
+type Env = HashMap<String, Alias>;
+
+const ACCESSORS: &[&str] = &["get_mut", "first_mut", "last_mut", "as_mut"];
+
+/// The body of a function whose parameters are `params`, its `&mut` bindings rewritten.
+pub(crate) fn rewrite_fn(params: &[ParamIr], body: &BlockIr) -> BlockIr {
+    let mut env = Env::new();
+    for p in params.iter().filter(|p| p.by_mut_ref && p.name != "_") {
+        env.insert(
+            p.name.clone(),
+            Alias {
+                place: var(&p.name, Span::default()),
+                wrap: false,
+            },
+        );
+    }
+    Rw { next: 0 }.block(body, &env)
+}
+
+/// Where the parts a pattern binds are.
+enum Base {
+    /// In this place.
+    Place(ExprIr),
+    /// The value matched is an `Option` whose `Some` holds this place (`v.get_mut(i)`).
+    Some(ExprIr),
+}
+
+/// The value a pattern is matched against.
+enum Scrut {
+    /// A value as any other: its bindings are copies.
+    Plain(ExprIr),
+    /// A place: the hoisted indexes, the value matched (the place read), where the bound parts
+    /// are, and whether every binding is a `&mut` (else only `ref mut` ones).
+    Place {
+        hoists: Vec<StmtIr>,
+        value: ExprIr,
+        base: Base,
+        all: bool,
+    },
+}
+
+struct Rw {
+    next: usize,
+}
+
+fn mk(kind: ExprKind, span: Span) -> ExprIr {
+    ExprIr { kind, span }
+}
+
+fn var(name: &str, span: Span) -> ExprIr {
+    mk(ExprKind::Path(vec![name.to_string()]), span)
+}
+
+fn refused(msg: impl Into<String>, span: Span) -> ExprIr {
+    mk(ExprKind::Refused(msg.into()), span)
+}
+
+fn field(base: ExprIr, member: impl Into<String>) -> ExprIr {
+    let span = base.span;
+    mk(
+        ExprKind::Field {
+            base: Box::new(base),
+            member: member.into(),
+        },
+        span,
+    )
+}
+
+fn index(base: ExprIr, ix: ExprIr) -> ExprIr {
+    let span = base.span;
+    mk(
+        ExprKind::Index {
+            base: Box::new(base),
+            index: Box::new(ix),
+        },
+        span,
+    )
+}
+
+fn int(n: i64, span: Span) -> ExprIr {
+    mk(ExprKind::Lit(LitIr::Int(n)), span)
+}
+
+fn call_method(recv: ExprIr, method: &str, args: Vec<ExprIr>) -> ExprIr {
+    let span = recv.span;
+    mk(
+        ExprKind::MethodCall {
+            recv: Box::new(recv),
+            method: method.to_string(),
+            args,
+            turbofish: None,
+        },
+        span,
+    )
+}
+
+fn let_stmt(name: &str, init: ExprIr) -> StmtIr {
+    StmtIr::Let {
+        pat: PatIr::Ident {
+            name: name.to_string(),
+            sub: None,
+        },
+        init: Some(init),
+        diverge: None,
+    }
+}
+
+fn at(mut e: ExprIr, span: Span) -> ExprIr {
+    e.span = span;
+    e
+}
+
+fn strip_deref(mut e: &ExprIr) -> &ExprIr {
+    while let ExprKind::Unary {
+        op: UnOp::Deref,
+        expr,
+    } = &e.kind
+    {
+        e = expr;
+    }
+    e
+}
+
+/// Whether `e` names a place: a variable, or a field or element below one.
+fn is_place(e: &ExprIr) -> bool {
+    match &strip_deref(e).kind {
+        ExprKind::Path(p) => p.len() == 1,
+        ExprKind::Field { base, .. } => is_place(base),
+        ExprKind::Index { base, index } => match &index.kind {
+            ExprKind::Range { from, to, .. } => from.is_none() && to.is_none() && is_place(base),
+            _ => is_place(base),
+        },
+        _ => false,
+    }
+}
+
+/// A part of a slice (`&mut v[1..]`), which no place can stand for.
+fn is_partial_slice(e: &ExprIr) -> bool {
+    matches!(&strip_deref(e).kind, ExprKind::Index { index, .. }
+        if matches!(&index.kind, ExprKind::Range { from, to, .. } if from.is_some() || to.is_some()))
+}
+
+/// The text of a place, to compare where two patterns put one name.
+fn key(e: &ExprIr) -> String {
+    match &e.kind {
+        ExprKind::Path(p) => p.join("::"),
+        ExprKind::Field { base, member } => format!("{}.{member}", key(base)),
+        ExprKind::Index { base, index } => format!("{}[{}]", key(base), key(index)),
+        ExprKind::Lit(LitIr::Int(n)) => n.to_string(),
+        ExprKind::MethodCall { recv, method, .. } => format!("{}.{method}()", key(recv)),
+        ExprKind::Binary { lhs, rhs, .. } => format!("({}-{})", key(lhs), key(rhs)),
+        _ => "?".to_string(),
+    }
+}
+
+fn whole_option(name: &str) -> String {
+    format!(
+        "`{name}` binds the whole `Option` a `&mut` accessor returns, which would be a copy: \
+         match `Some({name})` instead"
+    )
+}
+
+/// `p` with `ref mut x` as a plain `x`.
+fn strip_ref_mut(p: &PatIr) -> PatIr {
+    match p {
+        PatIr::RefMut(inner) => strip_ref_mut(inner),
+        PatIr::Ident { name, sub } => PatIr::Ident {
+            name: name.clone(),
+            sub: sub.as_ref().map(|s| Box::new(strip_ref_mut(s))),
+        },
+        PatIr::Tuple(ps) => PatIr::Tuple(ps.iter().map(strip_ref_mut).collect()),
+        PatIr::Or(ps) => PatIr::Or(ps.iter().map(strip_ref_mut).collect()),
+        PatIr::Slice(ps) => PatIr::Slice(ps.iter().map(strip_ref_mut).collect()),
+        PatIr::TupleStruct { path, elems } => PatIr::TupleStruct {
+            path: path.clone(),
+            elems: elems.iter().map(strip_ref_mut).collect(),
+        },
+        PatIr::Struct { path, fields } => PatIr::Struct {
+            path: path.clone(),
+            fields: fields
+                .iter()
+                .map(|(n, p)| (n.clone(), strip_ref_mut(p)))
+                .collect(),
+        },
+        PatIr::Ref(inner) => PatIr::Ref(Box::new(strip_ref_mut(inner))),
+        other => other.clone(),
+    }
+}
+
+fn has_ref_mut(p: &PatIr) -> bool {
+    match p {
+        PatIr::RefMut(_) => true,
+        PatIr::Ident { sub, .. } => sub.as_deref().is_some_and(has_ref_mut),
+        PatIr::Tuple(ps) | PatIr::Or(ps) | PatIr::Slice(ps) => ps.iter().any(has_ref_mut),
+        PatIr::TupleStruct { elems, .. } => elems.iter().any(has_ref_mut),
+        PatIr::Struct { fields, .. } => fields.iter().any(|(_, p)| has_ref_mut(p)),
+        PatIr::Ref(inner) => has_ref_mut(inner),
+        _ => false,
+    }
+}
+
+/// A name a pattern binds (not a constant or unit variant, which Rust writes capitalized).
+fn is_binding(name: &str) -> bool {
+    name != "_" && !name.starts_with(|c: char| c.is_uppercase())
+}
+
+type Binds = Vec<(String, ExprIr)>;
+
+/// Binds the names of `pat` to the parts of `base` they match: every name when `all` (the
+/// scrutinee is a `&mut`), else only `ref mut` ones. Returns `pat` with those bindings left out.
+fn split(pat: &PatIr, base: &ExprIr, all: bool, binds: &mut Binds) -> Result<PatIr, String> {
+    Ok(match pat {
+        PatIr::Ident { name, sub } if all && is_binding(name) => {
+            binds.push((name.clone(), base.clone()));
+            match sub {
+                Some(s) => split(s, base, all, binds)?,
+                None => PatIr::Wild,
+            }
+        }
+        PatIr::RefMut(inner) => match &**inner {
+            PatIr::Ident { name, sub } => {
+                binds.push((name.clone(), base.clone()));
+                match sub {
+                    Some(s) => split(s, base, all, binds)?,
+                    None => PatIr::Wild,
+                }
+            }
+            other => split(other, base, all, binds)?,
+        },
+        PatIr::Tuple(ps) => PatIr::Tuple(split_seq(ps, base, all, binds, field_step)?),
+        PatIr::TupleStruct { path, elems } => PatIr::TupleStruct {
+            path: path.clone(),
+            elems: split_seq(elems, base, all, binds, field_step)?,
+        },
+        PatIr::Struct { path, fields } => PatIr::Struct {
+            path: path.clone(),
+            fields: fields
+                .iter()
+                .map(|(n, p)| Ok((n.clone(), split(p, &field(base.clone(), n), all, binds)?)))
+                .collect::<Result<_, String>>()?,
+        },
+        PatIr::Slice(ps) => {
+            let rest = ps.iter().position(|p| matches!(p, PatIr::Rest));
+            let mut out = Vec::with_capacity(ps.len());
+            for (i, p) in ps.iter().enumerate() {
+                if matches!(p, PatIr::Rest) {
+                    out.push(PatIr::Rest);
+                    continue;
+                }
+                if matches!(p, PatIr::Ident { sub: Some(s), .. } if matches!(**s, PatIr::Rest)) {
+                    if all {
+                        return Err("a `&mut` binding of the rest of a slice (`rest @ ..`) is \
+                                    not supported in a hot view"
+                            .to_string());
+                    }
+                    out.push(p.clone());
+                    continue;
+                }
+                let ix = match rest {
+                    Some(r) if i > r => {
+                        let from_end = (ps.len() - i) as i64;
+                        mk(
+                            ExprKind::Binary {
+                                op: BinOp::Sub,
+                                lhs: Box::new(call_method(base.clone(), "len", Vec::new())),
+                                rhs: Box::new(int(from_end, base.span)),
+                            },
+                            base.span,
+                        )
+                    }
+                    _ => int(i as i64, base.span),
+                };
+                out.push(split(p, &index(base.clone(), ix), all, binds)?);
+            }
+            PatIr::Slice(out)
+        }
+        PatIr::Or(alts) => {
+            let mut first: Option<Binds> = None;
+            let mut out = Vec::with_capacity(alts.len());
+            for a in alts {
+                let mut b = Binds::new();
+                out.push(split(a, base, all, &mut b)?);
+                b.sort_by(|x, y| x.0.cmp(&y.0));
+                match &first {
+                    None => first = Some(b),
+                    Some(f) => {
+                        let same = f.len() == b.len()
+                            && f.iter()
+                                .zip(&b)
+                                .all(|(x, y)| x.0 == y.0 && key(&x.1) == key(&y.1));
+                        if !same {
+                            return Err("the alternatives of this pattern bind a name to \
+                                        different parts of a `&mut` value, which is not \
+                                        supported in a hot view: match them in separate arms"
+                                .to_string());
+                        }
+                    }
+                }
+            }
+            binds.extend(first.unwrap_or_default());
+            PatIr::Or(out)
+        }
+        // `&pat` and `&mut pat` read through the reference: what they bind is a copy.
+        PatIr::Ref(inner) => PatIr::Ref(Box::new(split(inner, base, false, binds)?)),
+        other => other.clone(),
+    })
+}
+
+fn field_step(base: &ExprIr, i: usize) -> ExprIr {
+    field(base.clone(), i.to_string())
+}
+
+/// The elements of a tuple or tuple-variant pattern, each at its position.
+fn split_seq(
+    ps: &[PatIr],
+    base: &ExprIr,
+    all: bool,
+    binds: &mut Binds,
+    step: fn(&ExprIr, usize) -> ExprIr,
+) -> Result<Vec<PatIr>, String> {
+    let rest = ps.iter().position(|p| matches!(p, PatIr::Rest));
+    let mut out = Vec::with_capacity(ps.len());
+    for (i, p) in ps.iter().enumerate() {
+        match rest {
+            Some(r) if i > r => {
+                let mut b = Binds::new();
+                split(p, base, all, &mut b)?;
+                if !b.is_empty() {
+                    return Err("a `&mut` binding after `..` in a tuple pattern is not \
+                                supported in a hot view: name the elements before it"
+                        .to_string());
+                }
+                out.push(strip_ref_mut(p));
+            }
+            _ if matches!(p, PatIr::Rest) => out.push(PatIr::Rest),
+            _ => out.push(split(p, &step(base, i), all, binds)?),
+        }
+    }
+    Ok(out)
+}
+
+/// Binds `pat` matched against an `Option` whose `Some` holds `payload`.
+fn split_some(pat: &PatIr, payload: &ExprIr, binds: &mut Binds) -> Result<PatIr, String> {
+    Ok(match pat {
+        PatIr::TupleStruct { path, elems }
+            if path.last().is_some_and(|l| l == "Some") && elems.len() == 1 =>
+        {
+            PatIr::TupleStruct {
+                path: path.clone(),
+                elems: vec![split(&elems[0], payload, true, binds)?],
+            }
+        }
+        PatIr::Or(alts) => {
+            let mut out = Vec::with_capacity(alts.len());
+            for a in alts {
+                out.push(split_some(a, payload, binds)?);
+            }
+            binds.sort_by(|x, y| x.0.cmp(&y.0));
+            binds.dedup_by(|x, y| x.0 == y.0 && key(&x.1) == key(&y.1));
+            PatIr::Or(out)
+        }
+        PatIr::Ident { name, .. } if is_binding(name) => return Err(whole_option(name)),
+        PatIr::RefMut(inner) => match &**inner {
+            PatIr::Ident { name, .. } => return Err(whole_option(name)),
+            other => split_some(other, payload, binds)?,
+        },
+        other => strip_ref_mut(other),
+    })
+}
+
+impl Rw {
+    fn temp(&mut self, what: &str) -> String {
+        self.next += 1;
+        format!("__hot_{what}{}", self.next)
+    }
+
+    fn block(&mut self, b: &BlockIr, env: &Env) -> BlockIr {
+        let mut env = env.clone();
+        let mut stmts = Vec::with_capacity(b.stmts.len());
+        for s in &b.stmts {
+            match s {
+                StmtIr::Expr(e) => stmts.push(StmtIr::Expr(self.expr(e, &env))),
+                StmtIr::Let { pat, init, diverge } => {
+                    self.let_stmt(pat, init.as_ref(), diverge.as_deref(), &mut env, &mut stmts)
+                }
+            }
+        }
+        BlockIr {
+            stmts,
+            tail: b
+                .tail
+                .as_ref()
+                .map(|t| Box::new(self.value(t, &env, "the value of a block"))),
+        }
+    }
+
+    fn let_stmt(
+        &mut self,
+        pat: &PatIr,
+        init: Option<&ExprIr>,
+        diverge: Option<&ExprIr>,
+        env: &mut Env,
+        out: &mut Vec<StmtIr>,
+    ) {
+        let diverge = diverge.map(|d| Box::new(self.expr(d, env)));
+        let mut names = BTreeSet::new();
+        pat.bound_names(&mut names);
+        let Some(init) = init else {
+            names.iter().for_each(|n| drop(env.remove(n)));
+            out.push(StmtIr::Let {
+                pat: strip_ref_mut(pat),
+                init: None,
+                diverge,
+            });
+            return;
+        };
+        // `let r = &mut place;`, `let r = s;` of a `&mut`, `let r = v.get_mut(i).unwrap();`.
+        let simple = match pat {
+            PatIr::Ident { name, sub: None } if is_binding(name) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = simple {
+            if let Some((place, check)) = self.alias_init(init, env, out) {
+                if let Some(c) = check {
+                    out.push(StmtIr::Expr(c));
+                }
+                env.insert(name.clone(), Alias { place, wrap: true });
+                return;
+            }
+        }
+        let refused_init = match &strip_deref(init).kind {
+            ExprKind::RefMut(inner) if is_partial_slice(inner) => Some(
+                "a `&mut` reference to part of a list (`&mut v[a..b]`) is not supported in a \
+                 hot view: index the list itself",
+            ),
+            _ => None,
+        };
+        if let Some(msg) = refused_init {
+            names.iter().for_each(|n| drop(env.remove(n)));
+            out.push(StmtIr::Let {
+                pat: strip_ref_mut(pat),
+                init: Some(refused(msg, init.span)),
+                diverge,
+            });
+            return;
+        }
+        if simple.is_none() {
+            let scrut = self.scrut(init, has_ref_mut(pat), env);
+            if let Scrut::Place {
+                hoists,
+                value,
+                base,
+                all,
+            } = scrut
+            {
+                out.extend(hoists);
+                let mut binds = Binds::new();
+                match bind(pat, &base, all, &mut binds) {
+                    Ok(p) => out.push(StmtIr::Let {
+                        pat: p,
+                        init: Some(value),
+                        diverge,
+                    }),
+                    Err(msg) => out.push(StmtIr::Expr(refused(msg, init.span))),
+                }
+                names.iter().for_each(|n| drop(env.remove(n)));
+                for (n, place) in binds {
+                    env.insert(n, Alias { place, wrap: true });
+                }
+                return;
+            }
+            let Scrut::Plain(value) = scrut else {
+                unreachable!("handled above")
+            };
+            names.iter().for_each(|n| drop(env.remove(n)));
+            out.push(StmtIr::Let {
+                pat: strip_ref_mut(pat),
+                init: Some(value),
+                diverge,
+            });
+            return;
+        }
+        let value = self.value(init, env, "a variable");
+        names.iter().for_each(|n| drop(env.remove(n)));
+        out.push(StmtIr::Let {
+            pat: pat.clone(),
+            init: Some(value),
+            diverge,
+        });
+    }
+
+    /// What `let r = init` makes `r` stand for, when `init` is a `&mut` of a place: the place,
+    /// and a check to run where the `let` is (an accessor's `.unwrap()`). Indexes are evaluated
+    /// into `out` now.
+    fn alias_init(
+        &mut self,
+        init: &ExprIr,
+        env: &Env,
+        out: &mut Vec<StmtIr>,
+    ) -> Option<(ExprIr, Option<ExprIr>)> {
+        match &init.kind {
+            ExprKind::RefMut(inner) if !is_partial_slice(inner) => {
+                let p = self.expr(inner, env);
+                is_place(&p).then(|| (self.hoist(&p, out), None))
+            }
+            ExprKind::Path(p) if p.len() == 1 => env.get(&p[0]).map(|a| (a.place.clone(), None)),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if matches!(method.as_str(), "unwrap" | "expect") => {
+                let (hoists, value, base) = self.accessor(recv, env)?;
+                out.extend(hoists);
+                let check = call_method(
+                    value,
+                    method,
+                    args.iter().map(|a| self.expr(a, env)).collect(),
+                );
+                Some((base, Some(at(check, init.span))))
+            }
+            _ => None,
+        }
+    }
+
+    /// `recv.get_mut(i)` (`first_mut`, `last_mut`, `as_mut`) on a place: the hoisted index, the
+    /// `Option` to match (`v.get(i)`, ..), and the place its `Some` holds.
+    fn accessor(&mut self, e: &ExprIr, env: &Env) -> Option<(Vec<StmtIr>, ExprIr, ExprIr)> {
+        let ExprKind::MethodCall {
+            recv, method, args, ..
+        } = &e.kind
+        else {
+            return None;
+        };
+        if !ACCESSORS.contains(&method.as_str()) {
+            return None;
+        }
+        let r = self.expr(recv, env);
+        if !is_place(&r) {
+            return None;
+        }
+        let mut hoists = Vec::new();
+        let r = self.hoist(&r, &mut hoists);
+        let span = e.span;
+        let (value, payload) = match (method.as_str(), args.as_slice()) {
+            ("get_mut", [i]) => {
+                let ix = self.temp("ix");
+                hoists.push(let_stmt(&ix, self.expr(i, env)));
+                (
+                    call_method(r.clone(), "get", vec![var(&ix, span)]),
+                    index(r, var(&ix, span)),
+                )
+            }
+            ("first_mut", []) => (
+                call_method(r.clone(), "first", Vec::new()),
+                index(r, int(0, span)),
+            ),
+            ("last_mut", []) => {
+                let last = mk(
+                    ExprKind::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(call_method(r.clone(), "len", Vec::new())),
+                        rhs: Box::new(int(1, span)),
+                    },
+                    span,
+                );
+                (call_method(r.clone(), "last", Vec::new()), index(r, last))
+            }
+            ("as_mut", []) => (r.clone(), field(r, "0")),
+            _ => return None,
+        };
+        Some((hoists, at(value, span), payload))
+    }
+
+    /// Evaluates the indexes of place `p` into fresh locals (pushed to `out`): the place with
+    /// them in their stead, as Rust takes the reference once.
+    fn hoist(&mut self, p: &ExprIr, out: &mut Vec<StmtIr>) -> ExprIr {
+        let p = strip_deref(p);
+        match &p.kind {
+            ExprKind::Field { base, member } => at(field(self.hoist(base, out), member), p.span),
+            ExprKind::Index { base, index: ix } => {
+                if matches!(ix.kind, ExprKind::Range { .. }) {
+                    return self.hoist(base, out);
+                }
+                let b = self.hoist(base, out);
+                let i = match &ix.kind {
+                    ExprKind::Lit(_) => (**ix).clone(),
+                    ExprKind::Path(n) if n.len() == 1 && n[0].starts_with("__hot_") => {
+                        (**ix).clone()
+                    }
+                    _ => {
+                        let t = self.temp("ix");
+                        out.push(let_stmt(&t, (**ix).clone()));
+                        var(&t, ix.span)
+                    }
+                };
+                at(index(b, i), p.span)
+            }
+            _ => p.clone(),
+        }
+    }
+
+    /// The value a pattern is matched against, `has_ref_mut` when the pattern has `ref mut`
+    /// bindings.
+    fn scrut(&mut self, e: &ExprIr, has_ref_mut: bool, env: &Env) -> Scrut {
+        match &e.kind {
+            ExprKind::RefMut(inner) if !is_partial_slice(inner) => {
+                let p = self.expr(inner, env);
+                if is_place(&p) {
+                    let mut hoists = Vec::new();
+                    let p = self.hoist(&p, &mut hoists);
+                    return Scrut::Place {
+                        hoists,
+                        value: at(p.clone(), e.span),
+                        base: Base::Place(p),
+                        all: true,
+                    };
+                }
+                return Scrut::Plain(mk(ExprKind::RefMut(Box::new(p)), e.span));
+            }
+            ExprKind::Path(p) if p.len() == 1 => {
+                if let Some(a) = env.get(&p[0]) {
+                    return Scrut::Place {
+                        hoists: Vec::new(),
+                        value: at(a.place.clone(), e.span),
+                        base: Base::Place(a.place.clone()),
+                        all: true,
+                    };
+                }
+            }
+            ExprKind::MethodCall { method, .. } if ACCESSORS.contains(&method.as_str()) => {
+                if let Some((hoists, value, payload)) = self.accessor(e, env) {
+                    return Scrut::Place {
+                        hoists,
+                        value,
+                        base: Base::Some(payload),
+                        all: true,
+                    };
+                }
+            }
+            _ => {}
+        }
+        let v = self.expr(e, env);
+        if has_ref_mut && is_place(&v) {
+            let mut hoists = Vec::new();
+            let p = self.hoist(&v, &mut hoists);
+            return Scrut::Place {
+                hoists,
+                value: at(p.clone(), e.span),
+                base: Base::Place(p),
+                all: false,
+            };
+        }
+        Scrut::Plain(v)
+    }
+
+    /// `env` for the scope of `pat`: its names, as `binds` makes them.
+    fn scope(env: &Env, pat: &PatIr, binds: Binds) -> Env {
+        let mut env = env.clone();
+        let mut names = BTreeSet::new();
+        pat.bound_names(&mut names);
+        names.iter().for_each(|n| drop(env.remove(n)));
+        for (n, place) in binds {
+            env.insert(n, Alias { place, wrap: true });
+        }
+        env
+    }
+
+    /// `e` where it is a value kept or stored (`what`): a `&mut` there would be a copy.
+    fn value(&mut self, e: &ExprIr, env: &Env, what: &str) -> ExprIr {
+        if let ExprKind::RefMut(inner) = &e.kind {
+            if !is_place(&self.expr(inner, env)) {
+                return self.expr(e, env);
+            }
+            return refused(
+                format!(
+                    "a `&mut` reference cannot be kept as {what} in a hot view: bind it with \
+                     `let r = &mut ..`, or pass it to the call that changes it"
+                ),
+                e.span,
+            );
+        }
+        self.expr(e, env)
+    }
+
+    /// `e` as the argument of a call: a `&mut` name is handed over as its place.
+    fn arg(&mut self, e: &ExprIr, env: &Env) -> ExprIr {
+        if let ExprKind::Path(p) = &e.kind {
+            if let Some(a) = p.first().filter(|_| p.len() == 1).and_then(|n| env.get(n)) {
+                if a.wrap {
+                    return mk(
+                        ExprKind::RefMut(Box::new(at(a.place.clone(), e.span))),
+                        e.span,
+                    );
+                }
+            }
+        }
+        self.expr(e, env)
+    }
+
+    fn arm_block(&mut self, b: &BlockIr, env: &Env) -> BlockIr {
+        self.block(b, env)
+    }
+
+    fn expr(&mut self, e: &ExprIr, env: &Env) -> ExprIr {
+        let span = e.span;
+        let kind = match &e.kind {
+            ExprKind::Path(p) if p.len() == 1 => match env.get(&p[0]) {
+                Some(a) => return at(a.place.clone(), span),
+                None => e.kind.clone(),
+            },
+            ExprKind::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => {
+                let inner = strip_deref(expr);
+                if let ExprKind::Path(p) = &inner.kind {
+                    if p.len() == 1 {
+                        if let Some(a) = env.get(&p[0]) {
+                            return at(a.place.clone(), span);
+                        }
+                    }
+                }
+                ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr: Box::new(self.expr(expr, env)),
+                }
+            }
+            ExprKind::Unary { op, expr } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.expr(expr, env)),
+            },
+            ExprKind::Call { func, args } => {
+                if let ExprKind::Path(p) = &func.kind {
+                    if let Some(which) = mem_fn(p) {
+                        return self.mem_call(which, args, env, span);
+                    }
+                    if matches!(p.last().map(String::as_str), Some("Some" | "Ok" | "Err"))
+                        && p.len() <= 2
+                    {
+                        return mk(
+                            ExprKind::Call {
+                                func: func.clone(),
+                                args: args
+                                    .iter()
+                                    .map(|a| self.value(a, env, "the value of an enum"))
+                                    .collect(),
+                            },
+                            span,
+                        );
+                    }
+                }
+                ExprKind::Call {
+                    func: Box::new(self.expr(func, env)),
+                    args: args.iter().map(|a| self.arg(a, env)).collect(),
+                }
+            }
+            ExprKind::MethodCall {
+                recv,
+                method,
+                args,
+                turbofish,
+            } => {
+                if ACCESSORS.contains(&method.as_str()) {
+                    return refused(
+                        format!(
+                            "`.{method}()` reaches into a value only when its result is matched \
+                             (`if let Some(x) = v.{method}(..)`) or unwrapped \
+                             (`v.{method}(..).unwrap()`) in a hot view; kept as an `Option` it \
+                             would be a copy"
+                        ),
+                        span,
+                    );
+                }
+                if matches!(method.as_str(), "unwrap" | "expect") {
+                    if let Some((hoists, _, place)) = self.accessor(recv, env) {
+                        if hoists.is_empty() {
+                            return at(place, span);
+                        }
+                        return mk(
+                            ExprKind::Block(BlockIr {
+                                stmts: hoists,
+                                tail: Some(Box::new(at(place, span))),
+                            }),
+                            span,
+                        );
+                    }
+                }
+                ExprKind::MethodCall {
+                    recv: Box::new(self.expr(recv, env)),
+                    method: method.clone(),
+                    args: args.iter().map(|a| self.arg(a, env)).collect(),
+                    turbofish: turbofish.clone(),
+                }
+            }
+            ExprKind::Field { base, member } => ExprKind::Field {
+                base: Box::new(self.expr(base, env)),
+                member: member.clone(),
+            },
+            ExprKind::Index { base, index } => ExprKind::Index {
+                base: Box::new(self.expr(base, env)),
+                index: Box::new(self.expr(index, env)),
+            },
+            ExprKind::Ref(inner) => ExprKind::Ref(Box::new(self.expr(inner, env))),
+            ExprKind::RefMut(inner) => ExprKind::RefMut(Box::new(self.expr(inner, env))),
+            ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(self.expr(lhs, env)),
+                rhs: Box::new(self.expr(rhs, env)),
+            },
+            ExprKind::Assign { target, value } | ExprKind::AssignOp { target, value, .. } => {
+                if let Some(n) = target.as_var().filter(|n| env.contains_key(*n)) {
+                    return refused(
+                        format!(
+                            "`{n}` is a `&mut` reference: assign through it (`*{n} = ..`); \
+                             to reassign a reference to another place is not supported in a \
+                             hot view"
+                        ),
+                        span,
+                    );
+                }
+                let target = Box::new(self.expr(target, env));
+                let value = Box::new(self.value(value, env, "an assigned value"));
+                match &e.kind {
+                    ExprKind::AssignOp { op, .. } => ExprKind::AssignOp {
+                        op: *op,
+                        target,
+                        value,
+                    },
+                    _ => ExprKind::Assign { target, value },
+                }
+            }
+            ExprKind::If { cond, then, els } => ExprKind::If {
+                cond: Box::new(self.expr(cond, env)),
+                then: self.block(then, env),
+                els: els.as_ref().map(|x| Box::new(self.expr(x, env))),
+            },
+            ExprKind::IfLet {
+                pat,
+                expr,
+                then,
+                els,
+            } => {
+                let els = els.as_ref().map(|x| Box::new(self.expr(x, env)));
+                let (hoists, value, pat2, inner) = match self.scrut(expr, has_ref_mut(pat), env) {
+                    Scrut::Plain(v) => (
+                        Vec::new(),
+                        v,
+                        strip_ref_mut(pat),
+                        Self::scope(env, pat, Vec::new()),
+                    ),
+                    Scrut::Place {
+                        hoists,
+                        value,
+                        base,
+                        all,
+                    } => {
+                        let mut binds = Binds::new();
+                        match bind(pat, &base, all, &mut binds) {
+                            Ok(p) => (hoists, value, p, Self::scope(env, pat, binds)),
+                            Err(msg) => {
+                                return wrap_hoists(hoists, refused(msg, span), span);
+                            }
+                        }
+                    }
+                };
+                let out = mk(
+                    ExprKind::IfLet {
+                        pat: pat2,
+                        expr: Box::new(value),
+                        then: self.arm_block(then, &inner),
+                        els,
+                    },
+                    span,
+                );
+                return wrap_hoists(hoists, out, span);
+            }
+            ExprKind::IfChain { conds, then, els } => {
+                let els = els.as_ref().map(|x| Box::new(self.expr(x, env)));
+                let mut cur = env.clone();
+                let mut hoists = Vec::new();
+                let mut out = Vec::with_capacity(conds.len());
+                for c in conds {
+                    match c {
+                        CondIr::Bool(b) => out.push(CondIr::Bool(self.expr(b, &cur))),
+                        CondIr::Let { pat, expr } => {
+                            match self.scrut(expr, has_ref_mut(pat), &cur) {
+                                Scrut::Plain(v) => {
+                                    out.push(CondIr::Let {
+                                        pat: strip_ref_mut(pat),
+                                        expr: Box::new(v),
+                                    });
+                                    cur = Self::scope(&cur, pat, Vec::new());
+                                }
+                                Scrut::Place {
+                                    hoists: h,
+                                    value,
+                                    base,
+                                    all,
+                                } => {
+                                    hoists.extend(h);
+                                    let mut binds = Binds::new();
+                                    match bind(pat, &base, all, &mut binds) {
+                                        Ok(p) => out.push(CondIr::Let {
+                                            pat: p,
+                                            expr: Box::new(value),
+                                        }),
+                                        Err(msg) => {
+                                            return wrap_hoists(hoists, refused(msg, span), span)
+                                        }
+                                    }
+                                    cur = Self::scope(&cur, pat, binds);
+                                }
+                            }
+                        }
+                    }
+                }
+                let out = mk(
+                    ExprKind::IfChain {
+                        conds: out,
+                        then: self.block(then, &cur),
+                        els,
+                    },
+                    span,
+                );
+                return wrap_hoists(hoists, out, span);
+            }
+            ExprKind::Match { expr, arms } => {
+                let any_ref_mut = arms.iter().any(|a| has_ref_mut(&a.pat));
+                let scrut = self.scrut(expr, any_ref_mut, env);
+                let (hoists, value, place) = match scrut {
+                    Scrut::Plain(v) => (Vec::new(), v, None),
+                    Scrut::Place {
+                        hoists,
+                        value,
+                        base,
+                        all,
+                    } => (hoists, value, Some((base, all))),
+                };
+                let arms = arms
+                    .iter()
+                    .map(|a| {
+                        let (pat, inner) = match &place {
+                            None => (strip_ref_mut(&a.pat), Self::scope(env, &a.pat, Vec::new())),
+                            Some((base, all)) => {
+                                let mut binds = Binds::new();
+                                match bind(&a.pat, base, *all, &mut binds) {
+                                    Ok(p) => (p, Self::scope(env, &a.pat, binds)),
+                                    Err(msg) => {
+                                        return ArmIr {
+                                            pat: strip_ref_mut(&a.pat),
+                                            guard: None,
+                                            body: refused(msg, a.body.span),
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        ArmIr {
+                            pat,
+                            guard: a.guard.as_ref().map(|g| self.expr(g, &inner)),
+                            body: self.value(&a.body, &inner, "the value of a `match`"),
+                        }
+                    })
+                    .collect();
+                let out = mk(
+                    ExprKind::Match {
+                        expr: Box::new(value),
+                        arms,
+                    },
+                    span,
+                );
+                return wrap_hoists(hoists, out, span);
+            }
+            ExprKind::Block(b) => ExprKind::Block(self.block(b, env)),
+            ExprKind::Loop(b) => ExprKind::Loop(self.block(b, env)),
+            ExprKind::Closure {
+                params,
+                body,
+                captures,
+                moves,
+            } => {
+                let mut inner = env.clone();
+                let mut names = BTreeSet::new();
+                for p in params.iter() {
+                    p.bound_names(&mut names);
+                }
+                names.iter().for_each(|n| drop(inner.remove(n)));
+                // A parameter `x: &mut T` stays marked: a caller's place is written back.
+                for p in params.iter() {
+                    if let PatIr::RefMut(i) = p {
+                        if let PatIr::Ident { name, sub: None } = &**i {
+                            inner.insert(
+                                name.clone(),
+                                Alias {
+                                    place: var(name, span),
+                                    wrap: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                let params: Vec<PatIr> = params
+                    .iter()
+                    .map(|p| match p {
+                        PatIr::RefMut(i) if matches!(**i, PatIr::Ident { sub: None, .. }) => {
+                            p.clone()
+                        }
+                        other => strip_ref_mut(other),
+                    })
+                    .collect();
+                let body = self.value(body, &inner, "the value of a closure");
+                // A `move` closure moves a `&mut` it captures, not what it points to: the
+                // place stays shared with the function.
+                let aliases = captures
+                    .iter()
+                    .any(|c| inner.get(c).is_some_and(|a| a.wrap));
+                let captures = free_variables(&params, &body);
+                ExprKind::Closure {
+                    params: Arc::new(params),
+                    body: Arc::new(body),
+                    captures: Arc::new(captures),
+                    moves: *moves && !aliases,
+                }
+            }
+            ExprKind::Async { body, captures } => {
+                if let Some(c) = captures
+                    .iter()
+                    .find(|c| env.get(*c).is_some_and(|a| a.wrap))
+                {
+                    return refused(
+                        format!(
+                            "`{c}` is a `&mut` reference, which an `async` block cannot keep in \
+                             a hot view: copy what it needs into the block"
+                        ),
+                        span,
+                    );
+                }
+                let body = self.expr(body, env);
+                let captures = free_variables(&[], &body);
+                ExprKind::Async {
+                    body: Arc::new(body),
+                    captures: Arc::new(captures),
+                }
+            }
+            ExprKind::Await(x) => ExprKind::Await(Box::new(self.expr(x, env))),
+            ExprKind::Tuple(items) => ExprKind::Tuple(
+                items
+                    .iter()
+                    .map(|x| self.value(x, env, "an element of a tuple"))
+                    .collect(),
+            ),
+            ExprKind::Array(items) => ExprKind::Array(
+                items
+                    .iter()
+                    .map(|x| self.value(x, env, "an element of a list"))
+                    .collect(),
+            ),
+            ExprKind::Repeat { expr, len } => ExprKind::Repeat {
+                expr: Box::new(self.value(expr, env, "an element of a list")),
+                len: Box::new(self.expr(len, env)),
+            },
+            ExprKind::Struct { path, fields, rest } => ExprKind::Struct {
+                path: path.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(n, x)| (n.clone(), self.value(x, env, "a field")))
+                    .collect(),
+                rest: rest.as_ref().map(|x| Box::new(self.expr(x, env))),
+            },
+            ExprKind::Range {
+                from,
+                to,
+                inclusive,
+            } => ExprKind::Range {
+                from: from.as_ref().map(|x| Box::new(self.expr(x, env))),
+                to: to.as_ref().map(|x| Box::new(self.expr(x, env))),
+                inclusive: *inclusive,
+            },
+            ExprKind::Cast { expr, ty } => ExprKind::Cast {
+                expr: Box::new(self.expr(expr, env)),
+                ty: ty.clone(),
+            },
+            ExprKind::For { pat, iter, body } => {
+                let by_mut = is_mut_iter(iter, env);
+                let iter = match &iter.kind {
+                    ExprKind::Path(p) if p.len() == 1 && env.contains_key(&p[0]) => {
+                        self.arg(iter, env)
+                    }
+                    _ => self.expr(iter, env),
+                };
+                let mut inner = Self::scope(env, pat, Vec::new());
+                if by_mut {
+                    let item = match pat {
+                        PatIr::Ident { name, sub: None } => Some(name),
+                        PatIr::Tuple(ps) if ps.len() == 2 => match &ps[1] {
+                            PatIr::Ident { name, sub: None } => Some(name),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(n) = item.filter(|n| is_binding(n)) {
+                        inner.insert(
+                            n.clone(),
+                            Alias {
+                                place: var(n, span),
+                                wrap: true,
+                            },
+                        );
+                    }
+                }
+                ExprKind::For {
+                    pat: strip_ref_mut(pat),
+                    iter: Box::new(iter),
+                    body: self.block(body, &inner),
+                }
+            }
+            ExprKind::While { cond, body } => ExprKind::While {
+                cond: Box::new(self.expr(cond, env)),
+                body: self.block(body, env),
+            },
+            ExprKind::Break(v) => ExprKind::Break(
+                v.as_ref()
+                    .map(|x| Box::new(self.value(x, env, "the value of a `loop`"))),
+            ),
+            ExprKind::Return(v) => ExprKind::Return(
+                v.as_ref()
+                    .map(|x| Box::new(self.value(x, env, "a returned value"))),
+            ),
+            ExprKind::Try(x) => ExprKind::Try(Box::new(self.expr(x, env))),
+            ExprKind::Format { mac, fmt } => {
+                let mut fmt = FormatIr {
+                    pieces: fmt.pieces.clone(),
+                    args: fmt.args.iter().map(|a| self.expr(a, env)).collect(),
+                    named: fmt
+                        .named
+                        .iter()
+                        .map(|(n, a)| (n.clone(), self.expr(a, env)))
+                        .collect(),
+                };
+                for piece in &fmt.pieces {
+                    if let FmtPiece::Arg(FmtArg {
+                        arg: FmtRef::Name(n),
+                        ..
+                    }) = piece
+                    {
+                        if let Some(a) = env.get(n) {
+                            if !fmt.named.iter().any(|(k, _)| k == n) {
+                                fmt.named.push((n.clone(), at(a.place.clone(), span)));
+                            }
+                        }
+                    }
+                }
+                ExprKind::Format {
+                    mac: mac.clone(),
+                    fmt,
+                }
+            }
+            ExprKind::Dbg(x) => ExprKind::Dbg(Box::new(self.expr(x, env))),
+            other => other.clone(),
+        };
+        mk(kind, span)
+    }
+
+    /// The place a `std::mem` function changes: `&mut place`, or a name that is a `&mut`.
+    fn mem_place(&mut self, e: &ExprIr, env: &Env, out: &mut Vec<StmtIr>) -> Option<ExprIr> {
+        let p = match &e.kind {
+            ExprKind::RefMut(inner) if !is_partial_slice(inner) => self.expr(inner, env),
+            ExprKind::Path(p) if p.len() == 1 => env.get(&p[0])?.place.clone(),
+            _ => return None,
+        };
+        is_place(&p).then(|| self.hoist(&p, out))
+    }
+
+    /// `std::mem::swap(a, b)`, `replace(dest, v)` and `take(dest)` on places.
+    fn mem_call(&mut self, which: &str, args: &[ExprIr], env: &Env, span: Span) -> ExprIr {
+        let mut stmts = Vec::new();
+        let want = if which == "take" { 1 } else { 2 };
+        if args.len() != want {
+            return refused(
+                format!("`std::mem::{which}` expects {want} argument(s)"),
+                span,
+            );
+        }
+        let Some(a) = self.mem_place(&args[0], env, &mut stmts) else {
+            return refused(
+                format!(
+                    "`std::mem::{which}` changes a place: pass `&mut` of a variable, field or \
+                     list element"
+                ),
+                args[0].span,
+            );
+        };
+        let assign = |target: ExprIr, value: ExprIr| {
+            StmtIr::Expr(mk(
+                ExprKind::Assign {
+                    target: Box::new(target),
+                    value: Box::new(value),
+                },
+                span,
+            ))
+        };
+        let t = self.temp("old");
+        let tail = match which {
+            "swap" => {
+                let Some(b) = self.mem_place(&args[1], env, &mut stmts) else {
+                    return refused(
+                        "`std::mem::swap` changes two places: pass `&mut` of a variable, \
+                         field or list element",
+                        args[1].span,
+                    );
+                };
+                stmts.push(let_stmt(&t, a.clone()));
+                stmts.push(assign(a, b.clone()));
+                stmts.push(assign(b, var(&t, span)));
+                mk(ExprKind::Tuple(Vec::new()), span)
+            }
+            "replace" => {
+                let v = self.temp("new");
+                stmts.push(let_stmt(&v, self.value(&args[1], env, "a replacing value")));
+                stmts.push(let_stmt(&t, a.clone()));
+                stmts.push(assign(a, var(&v, span)));
+                var(&t, span)
+            }
+            _ => {
+                stmts.push(let_stmt(&t, a.clone()));
+                stmts.push(assign(
+                    a,
+                    call_method(var(&t, span), "__hot_default", Vec::new()),
+                ));
+                var(&t, span)
+            }
+        };
+        mk(
+            ExprKind::Block(BlockIr {
+                stmts,
+                tail: Some(Box::new(tail)),
+            }),
+            span,
+        )
+    }
+}
+
+fn wrap_hoists(hoists: Vec<StmtIr>, e: ExprIr, span: Span) -> ExprIr {
+    if hoists.is_empty() {
+        return e;
+    }
+    mk(
+        ExprKind::Block(BlockIr {
+            stmts: hoists,
+            tail: Some(Box::new(e)),
+        }),
+        span,
+    )
+}
+
+/// Binds `pat` against `base` (see [`split`] and [`split_some`]).
+fn bind(pat: &PatIr, base: &Base, all: bool, binds: &mut Binds) -> Result<PatIr, String> {
+    match base {
+        Base::Place(p) => split(pat, p, all, binds),
+        Base::Some(payload) => split_some(pat, payload, binds),
+    }
+}
+
+/// `std::mem::swap`, `replace`, `take` (also `mem::..` and `core::mem::..`).
+fn mem_fn(p: &[String]) -> Option<&'static str> {
+    let (prefix, last) = p.split_last().map(|(l, r)| (r, l))?;
+    let ok = match prefix {
+        [m] => m == "mem",
+        [s, m] => (s == "std" || s == "core") && m == "mem",
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    match last.as_str() {
+        "swap" => Some("swap"),
+        "replace" => Some("replace"),
+        "take" => Some("take"),
+        _ => None,
+    }
+}
+
+/// Whether a `for` loop over `iter` goes through `&mut` elements.
+fn is_mut_iter(iter: &ExprIr, env: &Env) -> bool {
+    match &iter.kind {
+        ExprKind::RefMut(_) => true,
+        ExprKind::Path(p) => p.len() == 1 && env.contains_key(&p[0]),
+        ExprKind::MethodCall { recv, method, .. } => match method.as_str() {
+            "iter_mut" => true,
+            "enumerate" => {
+                matches!(&recv.kind, ExprKind::MethodCall { method, .. } if method == "iter_mut")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_paths() {
+        let p = |s: &str| s.split("::").map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(mem_fn(&p("std::mem::swap")), Some("swap"));
+        assert_eq!(mem_fn(&p("mem::take")), Some("take"));
+        assert_eq!(mem_fn(&p("take")), None);
+    }
+}
