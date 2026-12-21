@@ -356,3 +356,78 @@ pub fn spins(ui: &mut Ui, state: &mut State) {
         assert_eq!(field(&state, "count"), &HotVal::Int(0), "{f}");
     }
 }
+
+#[test]
+fn a_mut_parameter_passed_on_as_it_is_is_the_same_place() {
+    let e = engine(
+        r#"
+fn flip(ui: &mut Ui, open: &mut bool) {
+    ui.checkbox(open, "open");
+}
+fn edit_name(ui: &mut Ui, name: &mut String) {
+    ui.text(name);
+    ui.label(name);
+}
+fn inner(ui: &mut Ui, s: &mut State) {
+    edit_name(ui, &mut s.name);
+    bump(&mut s.count);
+}
+fn count(n: &mut i64) {
+    bump(n);
+    bump(n);
+}
+pub fn f(ui: &mut Ui, state: &mut State) -> i64 {
+    flip(ui, &mut state.on);
+    inner(ui, state);
+    count(&mut state.count);
+    ui.group(|ui| {
+        edit_name(ui, &mut state.items[1].name);
+        ui.group(|ui| flip(ui, &mut state.items[0].on));
+    });
+    let mut k = 1;
+    count(&mut k);
+    k
+}
+pub fn g(ui: &mut Ui, state: &mut State) {
+    ui.text(&mut state.name);
+    bump(&mut state.count);
+    flip(ui, &mut state.on);
+    count(&mut state.count);
+}
+"#,
+    );
+    let (out, state, log) = run(&e, "f");
+    assert_eq!(out, HotVal::Int(3));
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+    assert_eq!(field(&state, "count"), &HotVal::Int(3));
+    assert_eq!(field(&state, "items.1.name"), &HotVal::str("y+"));
+    assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
+    assert_eq!(log, vec!["checkbox open", "a+", "y+", "checkbox open"]);
+    let (_, state, _) = run(&e, "g");
+    assert_eq!(field(&state, "count"), &HotVal::Int(3));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+}
+
+#[test]
+fn a_closure_parameter_given_a_place_is_passed_on_as_one() {
+    let e = engine(
+        r#"
+pub fn f(ui: &mut Ui, state: &mut State) {
+    ui.edit(|v| {
+        bump(v);
+        bump(v);
+    });
+    ui.edit(|v: &mut i64| bump(v));
+    let add = |n: i64| n + 1;
+    state.count = add(state.count);
+    let xs = vec![1, 2];
+    let ys: Vec<i64> = xs.iter().map(|x| add(*x)).collect();
+    state.count += ys[1];
+}
+"#,
+    );
+    let (_, state, log) = run(&e, "f");
+    assert_eq!(log, vec!["edited 3", "edited 2"]);
+    assert_eq!(field(&state, "count"), &HotVal::Int(4));
+}

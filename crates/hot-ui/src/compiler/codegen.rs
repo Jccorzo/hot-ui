@@ -38,10 +38,19 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
         span: ir.span,
     };
     g.cells = Rc::new(shared_locals(&body));
-    g.flush_calls = hands_out_places(&body);
+    let mut_names: Vec<&str> = ir
+        .params
+        .iter()
+        .filter(|p| p.by_mut_ref)
+        .map(|p| p.name.as_str())
+        .collect();
+    g.flush_calls = hands_out_places(&body) || passes_on(&body, &mut_names);
     g.scopes.push(Vec::new());
     for p in &ir.params {
         let slot = g.new_slot(&p.name)?;
+        if p.by_mut_ref {
+            g.mut_params.push(slot);
+        }
         if p.name != "_" {
             g.scopes
                 .last_mut()
@@ -115,6 +124,11 @@ struct Gen<'c, 'a> {
     new_cells: Vec<u16>,
     /// The code hands `&mut` places to calls: every call is followed by [`Op::Flush`].
     flush_calls: bool,
+    /// Parameters declared `&mut T`: passed on as they are (`bump(n)`), they are places.
+    mut_params: Vec<u16>,
+    /// The closure's plain parameters: passed on as they are, places when the closure was given
+    /// places for them ([`MutTo::IfPlace`]).
+    closure_params: Vec<u16>,
     /// The range being compiled is a call argument a host may read: it is made as a range value
     /// even with integer bounds (see [`HotVal::range`]).
     range_arg: bool,
@@ -174,6 +188,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             new_cells: Vec::new(),
             flush_calls: false,
             range_arg: false,
+            mut_params: Vec::new(),
+            closure_params: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
             capture_shared: Vec::new(),
@@ -1259,6 +1275,19 @@ impl<'c, 'a> Gen<'c, 'a> {
                             None => MutTo::Temp,
                         };
                         muts.push(MutArg { at, to });
+                    } else if let Some(slot) = a.as_var().and_then(|v| self.local(v)) {
+                        // A `&mut` parameter passed on as it is: the same place.
+                        if self.mut_params.contains(&slot) {
+                            muts.push(MutArg {
+                                at,
+                                to: MutTo::Local(slot),
+                            });
+                        } else if self.closure_params.contains(&slot) {
+                            muts.push(MutArg {
+                                at,
+                                to: MutTo::IfPlace(slot),
+                            });
+                        }
                     }
                 }
             }
@@ -1695,13 +1724,21 @@ impl<'c, 'a> Gen<'c, 'a> {
         );
         g.is_async = is_async;
         g.cells = self.cells.clone();
-        g.flush_calls = hands_out_places(body);
+        let names: Vec<&str> = params
+            .iter()
+            .filter_map(|p| match p {
+                PatIr::Ident { name, sub: None } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        g.flush_calls = hands_out_places(body) || passes_on(body, &names);
         g.scopes.push(Vec::new());
         let mut destructure = Vec::new();
         for (i, p) in params.iter().enumerate() {
             match p {
                 PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
                     let slot = g.new_slot(name)?;
+                    g.closure_params.push(slot);
                     g.scopes[0].push((name.clone(), slot, None));
                     g.mark_cell(name, slot);
                     if i == 0 {
@@ -1925,6 +1962,24 @@ fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
 }
 
 /// Whether `body` passes `&mut` anywhere: its calls are then followed by [`Op::Flush`].
+/// Whether `body` passes one of `names` as it is, as the argument of a call.
+fn passes_on(body: &ExprIr, names: &[&str]) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    crate::ir::visit_expr(body, &mut |e| {
+        let args = match &e.kind {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args,
+            _ => return,
+        };
+        found |= args
+            .iter()
+            .any(|a| a.as_var().is_some_and(|v| names.contains(&v)));
+    });
+    found
+}
+
 fn hands_out_places(body: &ExprIr) -> bool {
     let mut found = false;
     crate::ir::visit_expr(body, &mut |e| {

@@ -2454,13 +2454,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 continue;
             };
             // A reference to something that is not data (an element) is passed as it is.
+            let Slot::Data(_) = slot else {
+                continue;
+            };
+            if let MutTo::IfPlace(p) = m.to {
+                let fi = self.frames.len() - 1;
+                let given = self.frames[fi]
+                    .extra
+                    .as_ref()
+                    .is_some_and(|e| e.params.iter().any(|(s, _)| *s == p));
+                if !given {
+                    continue;
+                }
+            }
+            let Some(slot) = self.stack.get_mut(at + m.at as usize) else {
+                continue;
+            };
             let Slot::Data(v) = slot else {
                 continue;
             };
             let place = HotPlace::new(std::mem::replace(v, HotVal::Unit));
             *slot = Slot::Other(Box::new(RtVal::MutRef(place.clone())));
             let (root, steps) = match &m.to {
-                MutTo::Local(s) => (*s, Box::default()),
+                MutTo::Local(s) | MutTo::IfPlace(s) => (*s, Box::default()),
                 MutTo::Place(ix) => {
                     let pd = &proto.places[*ix as usize];
                     let mut steps = Vec::with_capacity(pd.steps.len());

@@ -330,6 +330,9 @@ pub(crate) enum MutTo {
     Place(u32),
     /// A temporary (`&mut 5`, `&mut x.clone()`): writes go nowhere.
     Temp,
+    /// A closure parameter passed on as it is (`|v| ui.text(v)`): a place, written back to the
+    /// parameter, only when the closure was given a place for it.
+    IfPlace(u16),
 }
 
 /// One step down a [`PlaceDesc`].

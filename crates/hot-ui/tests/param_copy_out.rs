@@ -148,7 +148,7 @@ fn panel(_ctx: &Shared, open: &mut bool) {
 }
 #[hot_ui::hot_ui]
 fn counter(n: &mut i64, text: &mut String) -> i64 {
-    bump(&mut *n);
+    bump(n);
     *n += 1;
     text.push_str(" hot");
     *n * 10
