@@ -67,7 +67,6 @@ guest!(alias {
 });
 
 #[test]
-#[ignore = "waits on `let r = &mut place` writing back in the engine"]
 fn a_mut_alias_writes_its_place() {
     let s = parity(
         alias::SRC,
@@ -96,7 +95,6 @@ guest!(if_let {
 });
 
 #[test]
-#[ignore = "waits on `if let` over a `&mut` place writing back in the engine"]
 fn if_let_over_a_mut_option() {
     let s = parity(
         if_let::SRC,
@@ -138,7 +136,6 @@ guest!(match_mut {
 });
 
 #[test]
-#[ignore = "waits on `match` over a `&mut` place writing back in the engine"]
 fn match_over_a_mut_enum() {
     let s = parity(
         match_mut::SRC,
@@ -177,7 +174,6 @@ guest!(get_mut {
 });
 
 #[test]
-#[ignore = "waits on `get_mut` and `as_mut` handing out places in the engine"]
 fn get_mut_and_as_mut_hand_out_places() {
     let s = parity(
         get_mut::SRC,
@@ -193,5 +189,9 @@ fn get_mut_and_as_mut_hand_out_places() {
         get_mut::view,
     );
     assert!(s.rows[1].on);
-    assert_eq!(s.title.as_deref(), Some("title!"));
+    // The click lands inside the text, so where the `!` goes depends on the pointer position;
+    // `parity` already checked that both runs put it in the same place.
+    let title = s.title.expect("a title");
+    assert!(title.contains('!'), "typed into the title: {title:?}");
+    assert_eq!(title.replace('!', ""), "title");
 }
