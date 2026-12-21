@@ -204,6 +204,51 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         })
     }
 
+    /// The default value of the type `h` is of, for `std::mem::take`: an empty list or string,
+    /// `None`, zero, `false`, or a declared type's `Default`.
+    pub(super) fn default_like(&mut self, h: &HotVal, span: Span) -> EResult<HotVal> {
+        Ok(match h {
+            HotVal::Unit => HotVal::Unit,
+            HotVal::Bool(_) => HotVal::Bool(false),
+            HotVal::Int(_) => HotVal::Int(0),
+            HotVal::Float(_) => HotVal::Float(0.0),
+            HotVal::Char(_) => HotVal::Char('\0'),
+            HotVal::Str(_) => HotVal::str(""),
+            HotVal::List(_) => HotVal::list(Vec::new()),
+            HotVal::Opt(_) => HotVal::none(),
+            HotVal::Tuple(items) => {
+                let items: Vec<HotVal> = items.to_vec();
+                let mut out = Vec::with_capacity(items.len());
+                for i in &items {
+                    out.push(self.default_like(i, span)?);
+                }
+                HotVal::tuple(out)
+            }
+            _ => {
+                let name = h.type_name_declared().unwrap_or_default().to_string();
+                let found = self.frames.last().and_then(|f| {
+                    let shared = f.module.engine()?;
+                    let types = shared.types.borrow();
+                    let id = types.lookup_declared(&f.module.name, &name)?;
+                    types.default_value(id)
+                });
+                match found {
+                    Some(v) => v,
+                    None => {
+                        return self.fail(
+                            span,
+                            format!(
+                                "`std::mem::take` of {} needs its `Default`, which the engine \
+                                 does not know: use `std::mem::replace` with the value to leave",
+                                h.type_name()
+                            ),
+                        )
+                    }
+                }
+            }
+        })
+    }
+
     /// Method `method` of [`EDIT_METHODS`] on the list or string in boxed local `at`.
     pub(super) fn edit_method(
         &mut self,

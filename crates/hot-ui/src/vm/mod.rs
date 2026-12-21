@@ -1018,6 +1018,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         argc: usize,
         span: Span,
         boundary: bool,
+        arg_locals: &[Option<u16>],
     ) -> EResult<()> {
         if closure.inner.proto.is_async {
             return self.fail(
@@ -1025,7 +1026,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 "a future cannot be called: `.await` it inside `async` code",
             );
         }
-        self.push_code_frame(closure, argc, span, boundary)
+        self.push_code_frame(closure, argc, span, boundary, arg_locals)
     }
 
     /// Pushes a frame for the body of a future (an `async` block) being awaited.
@@ -1038,7 +1039,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if future.inner.awaited.replace(true) {
             return self.fail(span, "this future was already awaited");
         }
-        self.push_code_frame(future, 0, span, boundary)
+        self.push_code_frame(future, 0, span, boundary, &[])
     }
 
     /// Awaits `v` from a frame whose position is saved: an interpreted future gets a frame
@@ -1085,6 +1086,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         argc: usize,
         span: Span,
         boundary: bool,
+        arg_locals: &[Option<u16>],
     ) -> EResult<()> {
         let c = &closure.inner;
         if c.proto.nparams as usize != argc {
@@ -1111,13 +1113,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         self.stack
             .resize_with(base + c.proto.nslots as usize, || Slot::Data(HotVal::Unit));
+        // A parameter `x: &mut T` given a local of the caller writes it back on return.
+        let writeback = c
+            .proto
+            .param_mut_ref
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m)
+            .filter_map(|(i, _)| arg_locals.get(i).copied().flatten().map(|l| (l, i as u16)))
+            .collect();
         self.frames.push(Frame {
             proto: c.proto.clone(),
             module: c.module.clone(),
             base,
             pc: 0,
             iter_base: self.iters.len(),
-            writeback: Vec::new(),
+            writeback,
             boundary,
             counted: true,
             extra,
@@ -1149,7 +1160,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let argc = args.len();
         let mark = self.stack.len();
         self.push_all(args);
-        if let Err(e) = self.push_closure_frame(closure, argc, span, true) {
+        if let Err(e) = self.push_closure_frame(closure, argc, span, true, &[]) {
             self.stack.truncate(mark);
             return Err(e);
         }
@@ -1406,7 +1417,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             if let Some(slot) = desc.local {
                                 if let Some(c) = closure_in(&self.stack[base + slot as usize]) {
                                     self.frames[fi].pc = pc;
-                                    self.push_closure_frame(&c, argc, span, false)?;
+                                    self.push_closure_frame(
+                                        &c,
+                                        argc,
+                                        span,
+                                        false,
+                                        &desc.arg_locals,
+                                    )?;
                                     continue 'frames;
                                 }
                             }
@@ -1526,7 +1543,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 self.frames[fi].pc = pc;
                                 let n = args.len();
                                 self.push_all(args);
-                                self.push_closure_frame(&c, n, span, false)?;
+                                self.push_closure_frame(&c, n, span, false, &desc.arg_locals)?;
                                 continue 'frames;
                             }
                         }
@@ -1538,7 +1555,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             return self.fail(span, format!("cannot call {}", callee.kind_name()));
                         };
                         self.frames[fi].pc = pc;
-                        self.push_closure_frame(&c, a as usize, span, false)?;
+                        self.push_closure_frame(&c, a as usize, span, false, &[])?;
                         continue 'frames;
                     }
                     Op::CallMethod => {
@@ -3875,6 +3892,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
                 let cl = args.pop().unwrap();
                 return self.call_rt_closure(cl, vec![recv], span);
+            }
+            (RtVal::Data(h), "__hot_default") if args.is_empty() => {
+                return self.default_like(h, span).map(RtVal::Data);
             }
             (RtVal::Data(a), "cmp" | "partial_cmp") if args.len() == 1 => {
                 if let Some(b) = args[0].as_hot() {
