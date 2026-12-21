@@ -95,7 +95,15 @@ struct LoopCtx {
     breaks: Vec<usize>,
     /// A loop over the elements of a place (`for row in &mut rows`): what puts the element
     /// back, and what moves to the next one, run on every way out of an iteration.
-    put_back: Option<Rc<(BlockIr, BlockIr)>>,
+    put_back: Option<Rc<PutBack>>,
+}
+
+/// How a `&mut` loop puts its element back and moves on.
+struct PutBack {
+    put: BlockIr,
+    next: BlockIr,
+    /// The scopes the two are compiled in (the element's): what the body binds is not seen.
+    scopes: usize,
 }
 
 type Binding = (String, u16, Option<Rc<StructShape>>);
@@ -1003,8 +1011,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             ExprKind::Break(v) => {
                 let saved = self.depth;
                 if let Some(pb) = self.loops.last().and_then(|l| l.put_back.clone()) {
-                    self.block(&pb.0)?;
-                    self.discard(span)?;
+                    self.put_back(&pb, false, span)?;
                 }
                 match v {
                     Some(v) => self.expr(v)?,
@@ -1044,10 +1051,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 if let Some(pb) = put_back {
                     let d = self.depth;
                     self.depth = ldepth;
-                    self.block(&pb.0)?;
-                    self.discard(span)?;
-                    self.block(&pb.1)?;
-                    self.discard(span)?;
+                    self.put_back(&pb, true, span)?;
                     self.depth = d;
                 }
                 self.emit(Op::Jump, 0, to as u32, span)?;
@@ -1060,24 +1064,29 @@ impl<'c, 'a> Gen<'c, 'a> {
                     Some(v) => self.expr(v)?,
                     None => self.unit(span)?,
                 }
-                let put_backs: Vec<_> = self
-                    .loops
-                    .iter()
-                    .rev()
-                    .filter_map(|l| l.put_back.clone())
-                    .collect();
-                for pb in put_backs {
-                    self.block(&pb.0)?;
-                    self.discard(span)?;
-                }
+                self.put_back_all(span)?;
                 self.emit(Op::Return, 0, 0, span)?;
                 self.depth = saved + 1;
                 Ok(())
             }
             ExprKind::Try(inner) => {
                 self.expr(inner)?;
-                self.emit(Op::Try, 0, 0, span)?;
-                Ok(())
+                if !self.loops.iter().any(|l| l.put_back.is_some()) {
+                    self.emit(Op::Try, 0, 0, span)?;
+                    return Ok(());
+                }
+                // Out of `&mut` loops: their elements go back before the function returns.
+                self.emit(Op::Try, 1, 0, span)?;
+                self.depth += 1;
+                let ret = self.jump(Op::JumpIfFalse, 0, span);
+                self.depth -= 1;
+                let on = self.jump(Op::Jump, 0, span);
+                let at = self.here();
+                self.patch(ret, at)?;
+                self.put_back_all(span)?;
+                self.emit(Op::Return, 0, 0, span)?;
+                let at = self.here();
+                self.patch(on, at)
             }
             ExprKind::Format { mac, fmt } => self.format(mac, fmt, span),
             ExprKind::Refused(msg) => {
@@ -1091,6 +1100,32 @@ impl<'c, 'a> Gen<'c, 'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Puts the element of the `&mut` loop `pb` back (and moves to the next, `next`), compiled
+    /// in the scope of the element.
+    fn put_back(&mut self, pb: &PutBack, next: bool, span: Span) -> R<()> {
+        let hidden = self.scopes.split_off(pb.scopes.min(self.scopes.len()));
+        let mut out = self.block(&pb.put).and_then(|()| self.discard(span));
+        if next && out.is_ok() {
+            out = self.block(&pb.next).and_then(|()| self.discard(span));
+        }
+        self.scopes.extend(hidden);
+        out
+    }
+
+    /// Puts the elements of every `&mut` loop this code is in back (it returns).
+    fn put_back_all(&mut self, span: Span) -> R<()> {
+        let all: Vec<_> = self
+            .loops
+            .iter()
+            .rev()
+            .filter_map(|l| l.put_back.clone())
+            .collect();
+        for pb in all {
+            self.put_back(&pb, false, span)?;
+        }
+        Ok(())
     }
 
     fn else_part(&mut self, j: usize, els: Option<&ExprIr>, span: Span) -> R<()> {
@@ -1226,7 +1261,12 @@ impl<'c, 'a> Gen<'c, 'a> {
         {
             place = expr;
         }
-        is_place(place).then_some((place, enumerate))
+        // `&mut place[a..b]`: the elements of `place` from `a`.
+        let whole = match &place.kind {
+            ExprKind::Index { base, index } if matches!(index.kind, ExprKind::Range { .. }) => base,
+            _ => place,
+        };
+        is_place(whole).then_some((place, enumerate))
     }
 
     /// `for row in &mut place { body }`: each element is read into `row`, and put back where it
@@ -1266,7 +1306,20 @@ impl<'c, 'a> Gen<'c, 'a> {
         let n = self.places.len() + self.code.len();
         let ix = format!("#i{n}");
         let len = format!("#len{n}");
+        let from = format!("#from{n}");
         let e = |kind: ExprKind| ExprIr { kind, span };
+        // `&mut v[a..b]`: the elements `v[a + i]`, after `v[a..b]` is checked as Rust does.
+        let (place, range) = match &place.kind {
+            ExprKind::Index { base, index } => match &index.kind {
+                ExprKind::Range {
+                    from: lo,
+                    to,
+                    inclusive,
+                } => (&**base, Some((lo.clone(), to.clone(), *inclusive))),
+                _ => (place, None),
+            },
+            _ => (place, None),
+        };
         let var = |name: &str| e(ExprKind::Path(vec![name.to_string()]));
         let ident = |name: &str| PatIr::Ident {
             name: name.to_string(),
@@ -1292,14 +1345,43 @@ impl<'c, 'a> Gen<'c, 'a> {
             tail: None,
         };
         self.scopes.push(Vec::new());
-        let len_call = e(ExprKind::MethodCall {
-            recv: Box::new(place.clone()),
-            method: "len".to_string(),
-            args: Vec::new(),
-            turbofish: None,
-        });
-        self.let_stmt(&ident(&len), Some(&len_call), None)?;
-        self.let_stmt(&ident(&ix), Some(&e(ExprKind::Lit(LitIr::Int(0)))), None)?;
+        let len_of = |recv: ExprIr| {
+            e(ExprKind::MethodCall {
+                recv: Box::new(recv),
+                method: "len".to_string(),
+                args: Vec::new(),
+                turbofish: None,
+            })
+        };
+        let start = match &range {
+            None => {
+                self.let_stmt(&ident(&len), Some(&len_of(place.clone())), None)?;
+                e(ExprKind::Lit(LitIr::Int(0)))
+            }
+            Some((lo, to, inclusive)) => {
+                let lo = lo
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| e(ExprKind::Lit(LitIr::Int(0))));
+                self.let_stmt(&ident(&from), Some(&lo), None)?;
+                let sub = e(ExprKind::Index {
+                    base: Box::new(place.clone()),
+                    index: Box::new(e(ExprKind::Range {
+                        from: Some(Box::new(var(&from))),
+                        to: to.clone(),
+                        inclusive: *inclusive,
+                    })),
+                });
+                let end = e(ExprKind::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(var(&from)),
+                    rhs: Box::new(len_of(sub)),
+                });
+                self.let_stmt(&ident(&len), Some(&end), None)?;
+                var(&from)
+            }
+        };
+        self.let_stmt(&ident(&ix), Some(&start), None)?;
         let top = self.here();
         self.emit(Op::CheckFuel, 0, 0, span)?;
         let depth = self.depth;
@@ -1308,7 +1390,12 @@ impl<'c, 'a> Gen<'c, 'a> {
             depth,
             continue_to: top,
             breaks: Vec::new(),
-            put_back: Some(Rc::new((put.clone(), next.clone()))),
+            put_back: Some(Rc::new(PutBack {
+                put: put.clone(),
+                next: next.clone(),
+                // The block below opens the element's scope.
+                scopes: self.scopes.len() + 1,
+            })),
         });
         let cond = e(ExprKind::Binary {
             op: BinOp::Lt,
@@ -1324,9 +1411,17 @@ impl<'c, 'a> Gen<'c, 'a> {
             diverge: None,
         }];
         if let Some(p) = index_pat {
+            let i = match range {
+                None => var(&ix),
+                Some(_) => e(ExprKind::Binary {
+                    op: BinOp::Sub,
+                    lhs: Box::new(var(&ix)),
+                    rhs: Box::new(var(&from)),
+                }),
+            };
             stmts.push(StmtIr::Let {
                 pat: p,
-                init: Some(var(&ix)),
+                init: Some(i),
                 diverge: None,
             });
         }

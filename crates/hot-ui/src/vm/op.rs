@@ -102,7 +102,9 @@ ops! {
     Format,
     /// `dbg!`.
     Dbg,
-    /// `?`: unwrap `Some`/`Ok`, or return `None`/`Err` from the function.
+    /// `?`: unwrap `Some`/`Ok`, or return `None`/`Err` from the function. With `a == 1` it
+    /// does not return: it pushes the value to go on with or to return, then whether to go
+    /// on (the code after puts the elements of `&mut` loops back before it returns).
     Try,
     /// Make a closure of child prototype `bx`, capturing from the current frame.
     MakeClosure,

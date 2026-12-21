@@ -167,7 +167,6 @@ pub fn param(U) -> i64 { let n = &mut state.count; let state = 5; *n += state; 0
 /// `for x in &mut v[1..]` is accepted as a `&mut` loop, but the element is put back into a
 /// copy of the sub-slice: nothing reaches `v`, and there is no diagnostic.
 #[test]
-#[ignore = "review2: a &mut loop over a sub-slice edits a copy silently"]
 fn review2_mut_loop_over_a_sub_slice_is_a_silent_copy() {
     rust_ints(
         "pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; for x in &mut v[1..] { *x += 10; } v[0] + v[1] + v[2] }",
@@ -178,7 +177,6 @@ fn review2_mut_loop_over_a_sub_slice_is_a_silent_copy() {
 /// `?` leaving a `&mut` loop does not put the current element back (break, continue and return
 /// do): its changes are lost.
 #[test]
-#[ignore = "review2: `?` out of a &mut loop drops the current element's changes"]
 fn review2_question_mark_out_of_a_mut_loop_loses_the_element() {
     rust_ints(
         r#"
@@ -193,7 +191,6 @@ pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; let _ = q_in(&mut v); v[0] + v[1
 /// the body's scope: a binding there that shadows the loop variable, or the root of the list,
 /// is what gets written.
 #[test]
-#[ignore = "review2: break/continue/return in a &mut loop write a shadowing binding back"]
 fn review2_mut_loop_exits_put_back_a_shadowing_binding() {
     rust_ints(
         r#"

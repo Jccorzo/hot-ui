@@ -164,15 +164,16 @@ fn first_off(rows: &mut Vec<Item>) -> bool {
     false
 }
 pub fn view(ui: &mut Ui, state: &mut State) -> bool {
+    let found = first_off(&mut state.items);
     for row in &mut state.items { row.name.push('-'); break; }
-    first_off(&mut state.items)
+    found
 }
 "#,
     );
     let (out, state, _) = run(&e, "view");
     assert_eq!(out, HotVal::Bool(true));
     assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
-    assert_eq!(field(&state, "items.0.name"), &HotVal::str("found"));
+    assert_eq!(field(&state, "items.0.name"), &HotVal::str("found-"));
     assert_eq!(field(&state, "items.1.name"), &HotVal::str("y"));
 }
 
@@ -456,4 +457,48 @@ pub fn view(ui: &mut Ui, state: &mut State) -> String {
         };
         assert!(d.message.contains(want), "{src}: {d}");
     }
+}
+
+/// Each way out of an iteration of a `&mut` loop puts the element back: the end of the body,
+/// `continue`, `break`, `return`, `?`, a `let .. else` that returns; a `return` in a closure
+/// the body makes leaves the closure only. Over a sub-slice the elements are those of the list.
+#[test]
+fn every_way_out_of_an_iteration_puts_the_element_back() {
+    let e = engine(
+        r#"
+fn ret(v: &mut Vec<i64>) -> i64 { for x in v.iter_mut() { *x += 1; if *x == 2 { return 5; } } 0 }
+fn q(v: &mut Vec<i64>) -> Option<i64> { for x in v.iter_mut() { *x += 1; let y: Option<i64> = None; y?; } Some(0) }
+fn q_ok(v: &mut Vec<i64>) -> Option<i64> { for x in v.iter_mut() { *x += 1; let y = Some(1); y?; } Some(0) }
+fn le(v: &mut Vec<i64>) -> i64 { for x in v.iter_mut() { *x += 1; let Some(_) = None::<i64> else { return 3; }; } 0 }
+fn nested(v: &mut Vec<Vec<i64>>) -> i64 { for row in v.iter_mut() { for x in row.iter_mut() { *x += 1; if *x == 2 { return 1; } } } 0 }
+pub fn view(ui: &mut Ui, state: &mut State) -> String {
+    let mut end = vec![1, 2]; for x in end.iter_mut() { *x += 1; }
+    let mut cont = vec![1, 2]; for x in &mut cont { *x += 1; if *x > 0 { continue; } *x = 100; }
+    let mut brk = vec![1, 2]; for x in &mut brk { *x += 1; break; }
+    let mut r = vec![1, 2]; let a = ret(&mut r);
+    let mut qv = vec![1, 2]; let b = q(&mut qv);
+    let mut qo = vec![1, 2]; let c = q_ok(&mut qo);
+    let mut lv = vec![1, 2]; let d = le(&mut lv);
+    let mut nv = vec![vec![1, 5], vec![7]]; let n = nested(&mut nv);
+    let mut cl = vec![1, 2]; for x in cl.iter_mut() { let f = |k: i64| -> i64 { return k * 2; }; *x = f(*x); }
+    let mut sub = vec![1, 2, 3, 4]; for (i, x) in sub[1..=2].iter_mut().enumerate() { *x += 10 * (i as i64 + 1); }
+    let mut tail = vec![1, 2, 3]; for x in &mut tail[..2] { *x = 0; }
+    format!("{end:?} {cont:?} {brk:?} {r:?}{a} {qv:?}{b:?} {qo:?}{c:?} {lv:?}{d} {nv:?}{n} {cl:?} {sub:?} {tail:?}")
+}
+pub fn out_of_range(ui: &mut Ui, state: &mut State) { let mut v = vec![1, 2]; for x in &mut v[1..3] { *x = 0; } }
+"#,
+    );
+    let (out, _, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::str(
+            "[2, 3] [2, 3] [2, 2] [2, 2]5 [2, 2]None [2, 3]Some(0) [2, 2]3 [[2, 5], [7]]1 [2, 4] [1, 12, 23, 4] [0, 0, 3]"
+        )
+    );
+    let (out, _, _) = try_run(&e, "out_of_range");
+    let d = match out {
+        Err(d) => d,
+        Ok(v) => panic!("ok {v:?}"),
+    };
+    assert!(d.message.contains("out of bounds"), "{d}");
 }

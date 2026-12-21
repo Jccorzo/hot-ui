@@ -1862,7 +1862,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
                         match try_value(v) {
-                            Ok(Ok(inner)) => self.push(inner),
+                            Ok(Ok(inner)) => {
+                                self.push(inner);
+                                if a == 1 {
+                                    self.push(RtVal::Data(HotVal::Bool(true)));
+                                }
+                            }
+                            // `a == 1`: the code after puts places back, then returns.
+                            Ok(Err(ret)) if a == 1 => {
+                                self.push(ret);
+                                self.push(RtVal::Data(HotVal::Bool(false)));
+                            }
                             Ok(Err(ret)) => {
                                 self.push(ret);
                                 if let Some(v) = self.do_return()? {
