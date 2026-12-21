@@ -5,8 +5,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use super::{
-    CallDesc, FieldDesc, FormatDesc, MethodDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto,
-    StructDesc, StyleRun, StyleRunCall,
+    CallDesc, FieldDesc, FormatDesc, MethodDesc, MutArg, MutTo, NameRef, Pat, PlaceDesc, PlaceStep,
+    Proto, StructDesc, StyleRun, StyleRunCall,
 };
 use crate::diag::{HotDiagnostic, Span};
 use crate::fmtspec::{FmtPiece, FmtRef};
@@ -33,6 +33,12 @@ pub(crate) struct ModuleCtx<'a> {
 /// Compiles a function of the module.
 pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(ir.name.as_str()), ir.span);
+    let body = ExprIr {
+        kind: ExprKind::Block(ir.body.clone()),
+        span: ir.span,
+    };
+    g.cells = Rc::new(shared_locals(&body));
+    g.flush_calls = hands_out_places(&body);
     g.scopes.push(Vec::new());
     for p in &ir.params {
         let slot = g.new_slot(&p.name)?;
@@ -41,10 +47,12 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
                 .last_mut()
                 .unwrap()
                 .push((p.name.clone(), slot, None));
+            g.mark_cell(&p.name, slot);
         }
         g.param_mut_ref.push(p.by_mut_ref);
     }
     g.nparams = ir.params.len() as u16;
+    g.make_cells(ir.span)?;
     g.block(&ir.body)?;
     g.emit(Op::Return, 0, 0, ir.span)?;
     g.finish()
@@ -53,6 +61,8 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
 /// Compiles a const initializer as a function without parameters.
 pub(crate) fn compile_const(ctx: &ModuleCtx<'_>, key: &str, expr: &ExprIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(key), expr.span);
+    g.cells = Rc::new(shared_locals(expr));
+    g.flush_calls = hands_out_places(expr);
     g.scopes.push(Vec::new());
     g.expr(expr)?;
     g.emit(Op::Return, 0, 0, expr.span)?;
@@ -94,9 +104,20 @@ struct Gen<'c, 'a> {
     protos: Vec<Rc<Proto>>,
     style_runs: Vec<StyleRun>,
     places: Vec<PlaceDesc>,
+    mut_args: Vec<Box<[MutArg]>>,
     slot_names: Vec<Rc<str>>,
+    /// Which slots are locals shared with closures (kept in a cell), by slot.
+    slot_cell: Vec<bool>,
+    /// The names of the locals that closures share with their function (see
+    /// [`shared_locals`]); a binding of one of them is kept in a cell.
+    cells: Rc<std::collections::HashSet<String>>,
+    /// Slots bound since the last [`Gen::make_cells`] that get a cell there.
+    new_cells: Vec<u16>,
+    /// The code hands `&mut` places to calls: every call is followed by [`Op::Flush`].
+    flush_calls: bool,
     nparams: u16,
     captures: Vec<u16>,
+    capture_shared: Vec<bool>,
     param_mut_ref: Vec<bool>,
     first_param_slot: Option<u16>,
     /// Compiling the body of an `async` block: `.await` is allowed.
@@ -143,9 +164,15 @@ impl<'c, 'a> Gen<'c, 'a> {
             protos: Vec::new(),
             style_runs: Vec::new(),
             places: Vec::new(),
+            mut_args: Vec::new(),
             slot_names: Vec::new(),
+            slot_cell: Vec::new(),
+            cells: Rc::default(),
+            new_cells: Vec::new(),
+            flush_calls: false,
             nparams: 0,
             captures: Vec::new(),
+            capture_shared: Vec::new(),
             param_mut_ref: Vec::new(),
             first_param_slot: None,
             is_async: false,
@@ -190,10 +217,12 @@ impl<'c, 'a> Gen<'c, 'a> {
             protos: self.protos,
             style_runs: self.style_runs,
             places: self.places,
+            mut_args: self.mut_args,
             nslots: self.slot_names.len() as u16,
             slot_names: self.slot_names,
             nparams: self.nparams,
             captures: self.captures,
+            capture_shared: self.capture_shared,
             param_mut_ref: self.param_mut_ref,
             first_param_slot: self.first_param_slot,
             is_async: self.is_async,
@@ -341,7 +370,69 @@ impl<'c, 'a> Gen<'c, 'a> {
             ));
         }
         self.slot_names.push(Rc::from(name));
+        self.slot_cell.push(false);
         Ok(n as u16)
+    }
+
+    /// Marks `slot`, just bound to `name`, as kept in a cell when closures share `name`; the
+    /// cell is made at the next [`Gen::make_cells`].
+    fn mark_cell(&mut self, name: &str, slot: u16) {
+        if self.cells.contains(name) && !self.slot_cell[slot as usize] {
+            self.slot_cell[slot as usize] = true;
+            self.new_cells.push(slot);
+        }
+    }
+
+    /// Whether `slot` is a local kept in a cell.
+    fn is_cell(&self, slot: u16) -> bool {
+        self.slot_cell[slot as usize]
+    }
+
+    /// The slots bound since the last call that get a cell, to make them later
+    /// ([`Gen::emit_cells`]).
+    fn take_cells(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.new_cells)
+    }
+
+    /// Gives each of `slots` a new cell holding its value.
+    fn emit_cells(&mut self, slots: &[u16], span: Span) -> R<()> {
+        for &s in slots {
+            self.emit(Op::MakeCell, 0, s as u32, span)?;
+        }
+        Ok(())
+    }
+
+    /// Gives the slots bound since the last call that are shared with closures their cells.
+    fn make_cells(&mut self, span: Span) -> R<()> {
+        let cells = self.take_cells();
+        self.emit_cells(&cells, span)
+    }
+
+    /// Emits `op` (which changes local `slot` where it stands), with the local's value moved
+    /// out of its cell around it when it has one.
+    fn on_local(
+        &mut self,
+        slot: Option<u16>,
+        span: Span,
+        op: impl FnOnce(&mut Self) -> R<()>,
+    ) -> R<()> {
+        let cell = slot.filter(|s| self.is_cell(*s));
+        if let Some(s) = cell {
+            self.emit(Op::CellOut, 0, s as u32, span)?;
+        }
+        op(self)?;
+        if let Some(s) = cell {
+            self.emit(Op::CellIn, 0, s as u32, span)?;
+        }
+        Ok(())
+    }
+
+    /// After a call: what host calls wrote through handed-out places goes to those places.
+    fn after_call(&mut self, span: Span) -> R<()> {
+        if self.flush_calls {
+            self.emit(Op::Flush, 0, 0, span)?;
+        }
+        Ok(())
     }
 
     fn lookup(&self, name: &str) -> Option<&Binding> {
@@ -368,6 +459,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             .last_mut()
             .expect("a scope is open")
             .push((name.to_string(), slot, shape));
+        self.mark_cell(name, slot);
         Ok(slot)
     }
 
@@ -427,7 +519,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         match &e.kind {
             ExprKind::Struct { path, .. } if path.len() == 1 => self.type_shape(&path[0]),
             ExprKind::Path(segs) if segs.len() == 1 => self.lookup(&segs[0])?.2.clone(),
-            ExprKind::Ref(inner) => self.known_shape(inner),
+            ExprKind::Ref(inner) | ExprKind::RefMut(inner) => self.known_shape(inner),
             _ => None,
         }
     }
@@ -451,10 +543,11 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let slot = self.bind(name, shape)?;
                 self.emit(Op::StoreLocal, 0, slot as u32, span)?;
                 self.depth -= 1;
-                return Ok(());
+                return self.make_cells(span);
             }
         }
         let p = self.pattern(pat)?;
+        let cells = self.take_cells();
         self.pats.push(p);
         let pix = (self.pats.len() - 1) as u32;
         self.emit(Op::Match, 0, pix, span)?;
@@ -473,7 +566,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             None => self.fail("pattern did not match in `let` binding", span)?,
         }
         let ok = self.here();
-        self.patch(to_ok, ok)
+        self.patch(to_ok, ok)?;
+        self.emit_cells(&cells, span)
     }
 
     // ---- patterns ----
@@ -622,7 +716,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 }
                 Ok(())
             }
-            ExprKind::Ref(inner) => self.expr(inner),
+            ExprKind::Ref(inner) | ExprKind::RefMut(inner) => self.expr(inner),
             ExprKind::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::And | BinOp::Or) {
                     let a = u8::from(*op == BinOp::Or);
@@ -659,11 +753,13 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.scopes.push(Vec::new());
                 self.expr(expr)?;
                 let p = self.pattern(pat)?;
+                let cells = self.take_cells();
                 self.pats.push(p);
                 let pix = (self.pats.len() - 1) as u32;
                 self.emit(Op::Match, 0, pix, expr.span)?;
                 let j = self.jump(Op::JumpIfFalse, 0, expr.span);
                 self.depth -= 1;
+                self.emit_cells(&cells, expr.span)?;
                 self.block(then)?;
                 self.depth -= 1;
                 self.scopes.pop();
@@ -682,11 +778,13 @@ impl<'c, 'a> Gen<'c, 'a> {
                         CondIr::Let { pat, expr } => {
                             self.expr(expr)?;
                             let p = self.pattern(pat)?;
+                            let cells = self.take_cells();
                             self.pats.push(p);
                             let pix = (self.pats.len() - 1) as u32;
                             self.emit(Op::Match, 0, pix, expr.span)?;
                             to_else.push(self.jump(Op::JumpIfFalse, 0, expr.span));
                             self.depth -= 1;
+                            self.emit_cells(&cells, expr.span)?;
                         }
                     }
                 }
@@ -711,8 +809,11 @@ impl<'c, 'a> Gen<'c, 'a> {
                 params,
                 body,
                 captures,
-            } => self.closure(params, body, captures, false, span),
-            ExprKind::Async { body, captures } => self.closure(&[], body, captures, true, span),
+                moves,
+            } => self.closure(params, body, captures, false, *moves, span),
+            ExprKind::Async { body, captures } => {
+                self.closure(&[], body, captures, true, true, span)
+            }
             ExprKind::Await(inner) => {
                 if !self.is_async {
                     return Err(self.error(
@@ -978,6 +1079,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let slot = self.bind(name, None)?;
                 self.emit(Op::StoreLocal, 0, slot as u32, span)?;
                 self.depth -= 1;
+                self.make_cells(span)?;
             }
             PatIr::Wild => {
                 self.emit(Op::Pop, 0, 0, span)?;
@@ -985,6 +1087,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             _ => {
                 let p = self.pattern(pat)?;
+                let cells = self.take_cells();
                 self.pats.push(p);
                 let pix = (self.pats.len() - 1) as u32;
                 self.emit(Op::Match, 0, pix, span)?;
@@ -994,6 +1097,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let at = self.here();
                 self.patch(ok, at)?;
                 self.emit(Op::Pop, 0, 0, span)?;
+                self.emit_cells(&cells, span)?;
             }
         }
         self.block(body)?;
@@ -1012,10 +1116,12 @@ impl<'c, 'a> Gen<'c, 'a> {
         for arm in arms {
             self.scopes.push(Vec::new());
             let p = self.pattern(&arm.pat)?;
+            let cells = self.take_cells();
             self.pats.push(p);
             let pix = (self.pats.len() - 1) as u32;
             self.emit(Op::MatchProbe, 0, pix, arm.body.span)?;
             let next = self.jump(Op::JumpIfFalse, 0, arm.body.span);
+            self.emit_cells(&cells, arm.body.span)?;
             let mut next_guard = None;
             if let Some(g) = &arm.guard {
                 self.expr(g)?;
@@ -1050,52 +1156,104 @@ impl<'c, 'a> Gen<'c, 'a> {
             self.expr(func)?;
             self.emit(Op::CallValue, argc, 0, span)?;
             self.depth -= i32::from(argc);
-            return Ok(());
+            return self.after_call(span);
         };
-        let (arg_locals, places) = self.args(args, span)?;
+        let (arg_locals, places, muts) = self.args(args, span)?;
         let local = if segs.len() == 1 {
             self.local(&segs[0])
         } else {
             None
         };
+        // `Some(&mut x)` and its kin keep the value, as before.
+        if !matches!(segs.last().map(String::as_str), Some("Some" | "Ok" | "Err")) {
+            self.mut_wrap(argc, muts, span)?;
+        }
         self.calls
             .push(CallDesc::new(Rc::from(segs.as_slice()), local, arg_locals));
         let ix = (self.calls.len() - 1) as u32;
         self.emit(Op::Call, argc, ix, span)?;
         self.depth += 1 - i32::from(argc);
+        self.after_call(span)?;
         for ix in places {
-            self.emit(Op::PutPlace, 0, ix, span)?;
+            self.put_place(ix, span)?;
         }
         Ok(())
+    }
+
+    /// Before a call of `argc` arguments: hands the `&mut` places among them over as places
+    /// ([`Op::MutWrap`]).
+    fn mut_wrap(&mut self, argc: u8, muts: Vec<MutArg>, span: Span) -> R<()> {
+        if muts.is_empty() {
+            return Ok(());
+        }
+        self.mut_args.push(muts.into_boxed_slice());
+        let ix = (self.mut_args.len() - 1) as u32;
+        self.emit(Op::MutWrap, argc, ix, span)?;
+        Ok(())
+    }
+
+    /// Moves the value held for place `ix` back to the place.
+    fn put_place(&mut self, ix: u32, span: Span) -> R<()> {
+        let root = self.places[ix as usize].root;
+        self.on_local(Some(root), span, |g| {
+            g.emit(Op::PutPlace, 0, ix, span).map(drop)
+        })
     }
 
     /// Pushes call arguments. A reference to a local, or to a place below one
     /// (`&mut o.lines[i]`), records the slot a `&mut` parameter writes back to: a place is passed
     /// as a copy held in a slot, put back in the place after the call (returned: the places).
-    fn args(&mut self, args: &[ExprIr], span: Span) -> R<(Vec<Option<u16>>, Vec<u32>)> {
+    ///
+    /// Each `&mut` argument is also listed (returned: the `&mut` arguments), for a host callee
+    /// to receive as a place ([`Op::MutWrap`]).
+    #[allow(clippy::type_complexity)]
+    fn args(
+        &mut self,
+        args: &[ExprIr],
+        span: Span,
+    ) -> R<(Vec<Option<u16>>, Vec<u32>, Vec<MutArg>)> {
         let mut arg_locals = Vec::with_capacity(args.len());
         let mut places = Vec::new();
-        for a in args {
-            let place = match &a.kind {
-                ExprKind::Ref(inner) => self.place_path(inner),
-                _ => None,
+        let mut muts = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let (place, is_mut) = match &a.kind {
+                ExprKind::Ref(inner) => (self.place_path(inner), false),
+                ExprKind::RefMut(inner) => (self.place_path(inner), true),
+                _ => (None, false),
             };
+            let at = u8::try_from(i).unwrap_or(u8::MAX);
             match place {
                 Some((root, steps)) => {
                     let (ix, held) = self.place(root, &steps, span)?;
-                    self.emit(Op::TakePlace, 1, ix, span)?;
+                    self.on_local(Some(root), span, |g| {
+                        g.emit(Op::TakePlace, 1, ix, span).map(drop)
+                    })?;
                     self.emit(Op::LoadLocal, 0, held as u32, span)?;
                     self.depth += 1;
                     arg_locals.push(Some(held));
                     places.push(ix);
+                    if is_mut {
+                        muts.push(MutArg {
+                            at,
+                            to: MutTo::Place(ix),
+                        });
+                    }
                 }
                 None => {
                     self.expr(a)?;
-                    arg_locals.push(mut_ref_target(a).and_then(|v| self.local(v)));
+                    let local = mut_ref_target(a).and_then(|v| self.local(v));
+                    arg_locals.push(local);
+                    if let ExprKind::RefMut(inner) = &a.kind {
+                        let to = match unwrap_deref_var(inner).and_then(|v| self.local(v)) {
+                            Some(slot) => MutTo::Local(slot),
+                            None => MutTo::Temp,
+                        };
+                        muts.push(MutArg { at, to });
+                    }
                 }
             }
         }
-        Ok((arg_locals, places))
+        Ok((arg_locals, places, muts))
     }
 
     fn method_call(
@@ -1142,7 +1300,8 @@ impl<'c, 'a> Gen<'c, 'a> {
         if mut_local.is_none() {
             self.expr(recv)?;
         }
-        let (arg_locals, places) = self.args(args, span)?;
+        let (arg_locals, places, muts) = self.args(args, span)?;
+        self.mut_wrap(argc, muts, span)?;
         self.emit_method(
             method,
             turbofish,
@@ -1153,7 +1312,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             span,
         )?;
         for ix in places {
-            self.emit(Op::PutPlace, 0, ix, span)?;
+            self.put_place(ix, span)?;
         }
         Ok(())
     }
@@ -1208,10 +1367,11 @@ impl<'c, 'a> Gen<'c, 'a> {
         for a in args {
             self.expr(a)?;
         }
-        self.emit(Op::TakePlace, 0, ix, span)?;
+        self.on_local(Some(root), span, |g| {
+            g.emit(Op::TakePlace, 0, ix, span).map(drop)
+        })?;
         self.emit_method(method, turbofish, argc, Some(held), Some(held), &[], span)?;
-        self.emit(Op::PutPlace, 0, ix, span)?;
-        Ok(())
+        self.put_place(ix, span)
     }
 
     /// Records place `steps` below local `root`, evaluating its indexes into slots now; returns
@@ -1287,7 +1447,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             outside_ok: Default::default(),
         });
         let ix = (self.methods.len() - 1) as u32;
-        self.emit(Op::CallMethod, argc, ix, span)?;
+        self.on_local(mut_local, span, |g| {
+            g.emit(Op::CallMethod, argc, ix, span).map(drop)
+        })?;
+        self.after_call(span)?;
         if mut_local.is_some() {
             self.depth += 1 - i32::from(argc);
         } else {
@@ -1445,7 +1608,12 @@ impl<'c, 'a> Gen<'c, 'a> {
                     self.emit(Op::LoadLocal, 0, slot as u32, span)?;
                     self.emit(Op::Binary, binop_ix(op), 1, span)?;
                 }
-                self.emit(Op::StoreLocal, 0, slot as u32, span)?;
+                let store = if self.is_cell(slot) {
+                    Op::StoreCell
+                } else {
+                    Op::StoreLocal
+                };
+                self.emit(store, 0, slot as u32, span)?;
                 self.emit(Op::Unit, 0, 0, span)?;
                 Ok(())
             }
@@ -1478,7 +1646,9 @@ impl<'c, 'a> Gen<'c, 'a> {
                     ic: RefCell::new(None),
                 });
                 let ix = (self.fields.len() - 1) as u32;
-                self.emit(Op::StoreField, 0, ix, span)?;
+                self.on_local(Some(slot), span, |g| {
+                    g.emit(Op::StoreField, 0, ix, span).map(drop)
+                })?;
                 self.emit(Op::Unit, 0, 0, span)?;
                 Ok(())
             }
@@ -1489,12 +1659,17 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
     }
 
+    /// A closure (or the body of an `async` block, `is_async`). Without `moves`, a captured
+    /// local the function keeps in a cell is shared with the closure (the same cell); with it,
+    /// or for an `async` body, the closure gets a copy.
+    #[allow(clippy::too_many_arguments)]
     fn closure(
         &mut self,
         params: &[PatIr],
         body: &ExprIr,
         captures: &[String],
         is_async: bool,
+        moves: bool,
         span: Span,
     ) -> R<()> {
         let caps: Vec<(String, u16)> = captures
@@ -1508,6 +1683,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             span,
         );
         g.is_async = is_async;
+        g.cells = self.cells.clone();
+        g.flush_calls = hands_out_places(body);
         g.scopes.push(Vec::new());
         let mut destructure = Vec::new();
         for (i, p) in params.iter().enumerate() {
@@ -1515,6 +1692,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
                     let slot = g.new_slot(name)?;
                     g.scopes[0].push((name.clone(), slot, None));
+                    g.mark_cell(name, slot);
                     if i == 0 {
                         g.first_param_slot = Some(slot);
                     }
@@ -1534,11 +1712,20 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.lookup(name).and_then(|b| b.2.clone()),
             ));
             g.captures.push(*parent_slot);
+            let shared = !moves && self.is_cell(*parent_slot);
+            g.capture_shared.push(shared);
+            if shared {
+                g.slot_cell[slot as usize] = true;
+            } else {
+                g.mark_cell(name, slot);
+            }
         }
+        g.make_cells(span)?;
         for (slot, pat) in destructure {
             g.emit(Op::LoadLocal, 0, slot as u32, span)?;
             g.depth += 1;
             let p = g.pattern(&pat)?;
+            let cells = g.take_cells();
             g.pats.push(p);
             let pix = (g.pats.len() - 1) as u32;
             g.emit(Op::Match, 0, pix, span)?;
@@ -1548,6 +1735,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             let at = g.here();
             g.patch(ok, at)?;
             g.emit(Op::Pop, 0, 0, span)?;
+            g.emit_cells(&cells, span)?;
         }
         g.expr(body)?;
         g.emit(Op::Return, 0, 0, body.span)?;
@@ -1669,9 +1857,69 @@ fn binop_ix(op: BinOp) -> u8 {
 
 fn mut_ref_target(arg: &ExprIr) -> Option<&str> {
     match &arg.kind {
-        ExprKind::Ref(inner) => unwrap_deref_var(inner),
+        ExprKind::Ref(inner) | ExprKind::RefMut(inner) => unwrap_deref_var(inner),
         _ => unwrap_deref_var(arg),
     }
+}
+
+/// The local a place is below (`state` of `state.items[i].on`, of `*state`, of `state`).
+fn root_var(e: &ExprIr) -> Option<&str> {
+    let mut cur = e;
+    loop {
+        match &cur.kind {
+            ExprKind::Unary {
+                op: UnOp::Deref,
+                expr,
+            } => cur = expr,
+            ExprKind::Field { base, .. } => cur = base,
+            ExprKind::Index { base, index } if !matches!(index.kind, ExprKind::Range { .. }) => {
+                cur = base
+            }
+            _ => return cur.as_var(),
+        }
+    }
+}
+
+/// The names of the locals of `body` that a closure without `move` captures and that something
+/// changes (an assignment, `&mut`, a method that changes its receiver), in the closure or out
+/// of it: those are shared between the function and its closures, in a cell each. By name, over
+/// every function and closure in `body`, so it may name more locals than need a cell (a shadowed
+/// name, a local of another closure), never fewer.
+fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+    let mut captured: HashSet<String> = HashSet::new();
+    let mut changed: HashSet<String> = HashSet::new();
+    crate::ir::visit_expr(body, &mut |e| match &e.kind {
+        ExprKind::Closure {
+            captures,
+            moves: false,
+            ..
+        } => captured.extend(captures.iter().cloned()),
+        ExprKind::Assign { target, .. } | ExprKind::AssignOp { target, .. } => {
+            changed.extend(root_var(target).map(str::to_string));
+        }
+        ExprKind::RefMut(inner) => changed.extend(root_var(inner).map(str::to_string)),
+        ExprKind::MethodCall { recv, method, .. } => {
+            let bare = unwrap_deref_var(recv).is_some();
+            if MUT_METHODS.contains(&method.as_str())
+                || (bare && !crate::rt::BUILTIN_METHODS.contains(&method.as_str()))
+            {
+                changed.extend(root_var(recv).map(str::to_string));
+            }
+        }
+        _ => {}
+    });
+    captured.retain(|n| changed.contains(n));
+    captured
+}
+
+/// Whether `body` passes `&mut` anywhere: its calls are then followed by [`Op::Flush`].
+fn hands_out_places(body: &ExprIr) -> bool {
+    let mut found = false;
+    crate::ir::visit_expr(body, &mut |e| {
+        found |= matches!(e.kind, ExprKind::RefMut(_));
+    });
+    found
 }
 
 /// One step of a place as written: a field, or a list element at an index expression.

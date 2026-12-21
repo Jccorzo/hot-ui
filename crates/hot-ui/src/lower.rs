@@ -596,6 +596,9 @@ impl Lower<'_> {
                     }
                 }
             }
+            syn::Expr::Reference(r) if r.mutability.is_some() => {
+                ExprKind::RefMut(Box::new(self.expr(&r.expr)?))
+            }
             syn::Expr::Reference(r) => ExprKind::Ref(Box::new(self.expr(&r.expr)?)),
             syn::Expr::Binary(b) => {
                 if let Some(op) = assign_op(&b.op) {
@@ -662,6 +665,7 @@ impl Lower<'_> {
                     params: std::sync::Arc::new(params),
                     body: std::sync::Arc::new(body),
                     captures: std::sync::Arc::new(captures),
+                    moves: c.capture.is_some(),
                 }
             }
             syn::Expr::Tuple(t) => ExprKind::Tuple(

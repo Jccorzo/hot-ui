@@ -32,9 +32,9 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::args::{Args, NodeCall};
-use crate::backend::{Ctx, HostLookup, HotClosure, RtVal, UiBackend};
+use crate::backend::{Ctx, HostLookup, HotClosure, HotPlace, RtVal, UiBackend};
 use crate::compiler::codegen::{compile_const, compile_fn, ModuleCtx, BINOPS};
-use crate::compiler::{FormatDesc, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
+use crate::compiler::{FormatDesc, MutTo, NameRef, Pat, PlaceDesc, PlaceStep, Proto};
 use crate::deep;
 use crate::diag::{HotDiagnostic, Span};
 use crate::engine::{ContextKind, OutputStream, OutsideItem};
@@ -372,6 +372,77 @@ struct Frame {
     boundary: bool,
     /// This frame was counted against the call depth.
     counted: bool,
+    /// Places handed to host calls and parameters that are places (`None` for most frames).
+    extra: Option<Box<FrameExtra>>,
+}
+
+/// What few frames have: places they handed to host calls, and parameters that are places.
+#[derive(Default)]
+struct FrameExtra {
+    /// Places this frame handed to host calls that a host may still write: each is written to
+    /// its place in this frame at [`Op::Flush`] (after a call) and when the frame returns.
+    pending: Vec<Pending>,
+    /// Parameters passed as places ([`RtVal::MutRef`]): each place gets its parameter's value
+    /// when the frame returns.
+    params: Vec<(u16, HotPlace)>,
+}
+
+/// A place a frame handed to a host call, and where in the frame it points.
+struct Pending {
+    place: HotPlace,
+    /// The local the place is in (relative to the frame's base).
+    root: u16,
+    /// The way down from the local, as it was when the place was handed over.
+    steps: Box<[Step]>,
+}
+
+/// One step of a [`Pending`] place.
+enum Step {
+    Field(Rc<str>),
+    Index(usize),
+}
+
+/// Writes `v` at `steps` below the value of a local held in `slot` (through its cell when it
+/// has one).
+fn write_local<B: UiBackend>(slot: &mut Slot<B>, steps: &[Step], v: HotVal) -> Result<(), String> {
+    if let Slot::Cell(c) = slot {
+        let c = c.clone();
+        let mut inner = c.borrow_mut();
+        return write_local(&mut inner, steps, v);
+    }
+    if steps.is_empty() {
+        *slot = Slot::Data(v);
+        return Ok(());
+    }
+    let mut cur = match slot {
+        Slot::Data(h) => h,
+        other => {
+            return Err(format!(
+                "a host wrote through a place in {}, which holds no data",
+                other.kind_name()
+            ))
+        }
+    };
+    for step in steps {
+        cur = match step {
+            Step::Field(name) => {
+                let ty = cur.type_name();
+                cur.field_mut(name)
+                    .ok_or_else(|| format!("unknown field `.{name}` on {ty}"))?
+            }
+            Step::Index(i) => match cur {
+                HotVal::List(items) => {
+                    let len = items.len();
+                    nest::list_mut(items)
+                        .get_mut(*i)
+                        .ok_or_else(|| format!("index {i} out of bounds (len {len})"))?
+                }
+                other => return Err(format!("cannot index into {}", other.type_name())),
+            },
+        };
+    }
+    *cur = v;
+    Ok(())
 }
 
 enum Iter<B: UiBackend> {
@@ -451,6 +522,12 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     /// Counts the parts of values this run copies (put back to the enclosing run's count when
     /// the run ends).
     _copies: nest::CopyCount,
+    /// Shared locals moved out of their cells for one instruction ([`Op::CellOut`]): the slot
+    /// and the cell (`None` for a local that has none).
+    cell_stash: Vec<(usize, Option<slot::Cell<B>>)>,
+    /// The arguments on top of the stack may hold places ([`Op::MutWrap`], a host calling a
+    /// closure with one): the next frame pushed takes them as parameters that are places.
+    adopt_places: bool,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -495,10 +572,19 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             _preview: text::PreviewLimit::set(limits.max_string_bytes),
             _host_text: text::HostTextBudget::set(limits.max_heap_bytes as u64),
             _copies: nest::CopyCount::start(),
+            cell_stash: Vec::new(),
+            adopt_places: false,
         }
     }
 
     fn finish(mut self) {
+        // A run that failed between `CellOut` and `CellIn`: the values go back to their cells.
+        while let Some((at, cell)) = self.cell_stash.pop() {
+            if let (Some(c), Some(slot)) = (cell, self.stack.get_mut(at)) {
+                *c.borrow_mut() = std::mem::replace(slot, Slot::Moved);
+                *slot = Slot::Cell(c);
+            }
+        }
         let stack = std::mem::take(&mut self.stack);
         let frames = std::mem::take(&mut self.frames);
         let iters = std::mem::take(&mut self.iters);
@@ -830,6 +916,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         self.enter_call(span)?;
         let base = self.stack.len() - argc;
+        let extra = self.adopt(base, argc);
         self.stack
             .resize_with(base + proto.nslots as usize, || Slot::Data(HotVal::Unit));
         let writeback = proto
@@ -848,8 +935,37 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             writeback,
             boundary,
             counted: true,
+            extra,
         });
         Ok(())
+    }
+
+    /// When the `argc` arguments at `base` may hold places ([`Vm::adopt_places`]): each place
+    /// becomes its value, and a parameter whose place gets the final value when the frame
+    /// returns.
+    #[inline]
+    fn adopt(&mut self, base: usize, argc: usize) -> Option<Box<FrameExtra>> {
+        if !self.adopt_places {
+            return None;
+        }
+        self.adopt_places = false;
+        let mut params = Vec::new();
+        for i in 0..argc {
+            let slot = &mut self.stack[base + i];
+            if let Slot::Other(b) = slot {
+                if let RtVal::MutRef(p) = &**b {
+                    let p = p.clone();
+                    *slot = Slot::Data(p.get());
+                    params.push((i as u16, p));
+                }
+            }
+        }
+        (!params.is_empty()).then(|| {
+            Box::new(FrameExtra {
+                pending: Vec::new(),
+                params,
+            })
+        })
     }
 
     /// Pushes a frame for a closure whose arguments are on top of the stack.
@@ -939,6 +1055,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         self.enter_call(span)?;
         let base = self.stack.len() - argc;
+        let extra = self.adopt(base, argc);
         {
             let mut caps = c.captured.borrow_mut();
             for v in caps.iter_mut() {
@@ -960,6 +1077,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             writeback: Vec::new(),
             boundary,
             counted: true,
+            extra,
         });
         Ok(())
     }
@@ -1073,6 +1191,18 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                                 None => std::mem::replace(slot, Slot::Moved),
                             },
+                            Slot::Cell(c) => {
+                                let v = Slot::read(c);
+                                if matches!(v, Slot::Moved) {
+                                    let name = proto.slot_names[bx].clone();
+                                    return self.fail(
+                                        proto.span_at(pc - 1),
+                                        format!("use of moved value `{name}`"),
+                                    );
+                                }
+                                self.spend(0, proto.span_at(pc - 1))?;
+                                v
+                            }
                             _ => match slot.try_clone() {
                                 Some(v) => v,
                                 None if matches!(slot, Slot::Moved) => {
@@ -1227,10 +1357,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         // where they are and become the callee's first locals.
                         if desc.direct && self.host_lacks(desc, false, &module.outside) {
                             if let Some(slot) = desc.local {
-                                if let Some(RtVal::Closure(c)) =
-                                    self.stack[base + slot as usize].other()
-                                {
-                                    let c = c.clone();
+                                if let Some(c) = closure_in(&self.stack[base + slot as usize]) {
                                     self.frames[fi].pc = pc;
                                     self.push_closure_frame(&c, argc, span, false)?;
                                     continue 'frames;
@@ -1655,11 +1782,18 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let child = proto.protos[bx].clone();
                         let mut caps = Vec::with_capacity(child.captures.len());
-                        for &s in &child.captures {
+                        for (k, &s) in child.captures.iter().enumerate() {
                             let slot = &mut self.stack[base + s as usize];
-                            caps.push(match slot.try_clone() {
-                                Some(v) => v,
-                                None => std::mem::replace(slot, Slot::Moved),
+                            let shared = child.capture_shared.get(k).copied().unwrap_or(false);
+                            caps.push(match slot {
+                                // The closure and this frame share the local.
+                                Slot::Cell(c) if shared => Slot::Cell(c.clone()),
+                                // A copy of it.
+                                Slot::Cell(c) => Slot::read(c),
+                                _ => match slot.try_clone() {
+                                    Some(v) => v,
+                                    None => std::mem::replace(slot, Slot::Moved),
+                                },
                             });
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
@@ -1668,7 +1802,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             let d = match cap {
                                 Slot::Data(h) => self.nest_hot(h, 1, false, span)?,
                                 Slot::Other(v) => self.nest_rt(v, 1, false, span)?,
-                                Slot::Node(_) | Slot::Moved => 0,
+                                // What a shared local holds can change: checked where it is
+                                // stored.
+                                Slot::Node(_) | Slot::Moved | Slot::Cell(_) => 0,
                             };
                             deepest = deepest.max(d);
                         }
@@ -1864,6 +2000,42 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         };
                         self.stack[base + pd.held as usize] = Slot::Data(v);
                     }
+                    Op::StoreCell => {
+                        let v = self.stack.pop().expect("operand on the stack");
+                        self.stack[base + bx].store_value(v);
+                    }
+                    Op::MakeCell => {
+                        let slot = &mut self.stack[base + bx];
+                        let v = slot.take_value();
+                        *slot = Slot::Cell(Rc::new(RefCell::new(v)));
+                    }
+                    Op::CellOut => {
+                        let at = base + bx;
+                        let cell = match &mut self.stack[at] {
+                            Slot::Cell(c) => {
+                                let c = c.clone();
+                                let v = std::mem::replace(&mut *c.borrow_mut(), Slot::Moved);
+                                self.stack[at] = v;
+                                Some(c)
+                            }
+                            _ => None,
+                        };
+                        self.cell_stash.push((at, cell));
+                    }
+                    Op::CellIn => {
+                        if let Some((at, Some(c))) = self.cell_stash.pop() {
+                            let v = std::mem::replace(&mut self.stack[at], Slot::Moved);
+                            *c.borrow_mut() = v;
+                            self.stack[at] = Slot::Cell(c);
+                        }
+                    }
+                    Op::MutWrap => self.mut_wrap(&proto, base, a as usize, bx),
+                    Op::Flush => {
+                        self.adopt_places = false;
+                        if self.frames[fi].extra.is_some() {
+                            self.flush(proto.span_at(pc - 1))?;
+                        }
+                    }
                     Op::PutPlace => {
                         let pd = &proto.places[bx];
                         let held = std::mem::replace(
@@ -1930,7 +2102,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     pd.text
                 ))
             }
-            Slot::Other(_) => {
+            Slot::Other(_) | Slot::Cell(_) => {
                 return Err(format!(
                     "cannot change `{}` in place: `{name}` holds a value that is not data",
                     pd.text
@@ -2040,23 +2212,26 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     /// Returns from the top frame with the value on top of the stack. `Some` when the frame
     /// ended the current run.
     fn do_return(&mut self) -> EResult<Option<RtVal<B>>> {
+        if self.frames.last().is_some_and(|f| f.extra.is_some()) {
+            self.return_places()?;
+        }
         let v = self.pop();
         let frame = self.frames.pop().expect("frame");
         if frame.counted {
             self.depth = self.depth.saturating_sub(1);
         }
         if frame.boundary {
-            self.tracked = frame.proto.first_param_slot.map(|s| {
-                std::mem::replace(&mut self.stack[frame.base + s as usize], Slot::Moved).into_rt()
-            });
+            self.tracked = frame
+                .proto
+                .first_param_slot
+                .map(|s| self.stack[frame.base + s as usize].take_value().into_rt());
         }
         if !frame.writeback.is_empty() {
             if let Some(caller) = self.frames.last() {
                 let cbase = caller.base;
                 for (c, s) in &frame.writeback {
-                    let val =
-                        std::mem::replace(&mut self.stack[frame.base + *s as usize], Slot::Moved);
-                    self.stack[cbase + *c as usize] = val;
+                    let val = self.stack[frame.base + *s as usize].take_value();
+                    self.stack[cbase + *c as usize].store_value(val);
                 }
             }
         }
@@ -2067,6 +2242,114 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         self.push(v);
         Ok(None)
+    }
+
+    /// Before the top frame returns: what host calls wrote through the places it handed over
+    /// goes to those places, and each parameter that is a place gets its final value.
+    fn return_places(&mut self) -> EResult<()> {
+        let fi = self.frames.len() - 1;
+        let span = {
+            let f = &self.frames[fi];
+            f.proto.span_at(f.pc.saturating_sub(1))
+        };
+        self.flush(span)?;
+        let base = self.frames[fi].base;
+        let Some(extra) = self.frames[fi].extra.as_mut() else {
+            return Ok(());
+        };
+        for (slot, place) in std::mem::take(&mut extra.params) {
+            let v = match &self.stack[base + slot as usize] {
+                Slot::Cell(c) => c.borrow().try_clone(),
+                other => other.try_clone(),
+            };
+            if let Some(Ok(h)) = v.map(|v| v.into_rt().into_hot()) {
+                place.set(h);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Op::Flush`]: what host calls wrote through the places the top frame handed over goes to
+    /// those places; a place no host holds any more is forgotten.
+    fn flush(&mut self, span: Span) -> EResult<()> {
+        let fi = self.frames.len() - 1;
+        let base = self.frames[fi].base;
+        let mut pending = match self.frames[fi].extra.as_mut() {
+            Some(e) if !e.pending.is_empty() => std::mem::take(&mut e.pending),
+            _ => return Ok(()),
+        };
+        let mut failed = None;
+        for p in &pending {
+            if let Some(v) = p.place.take_written() {
+                if failed.is_some() {
+                    continue;
+                }
+                if let Err(e) = self.nest_hot(&v, p.steps.len() as u32, false, span) {
+                    failed = Some(e);
+                    continue;
+                }
+                if let Err(msg) = write_local(&mut self.stack[base + p.root as usize], &p.steps, v)
+                {
+                    failed = Some(Flow::Err(self.mk_diag(span, msg, None)));
+                }
+            }
+        }
+        pending.retain(|p| !p.place.is_unique());
+        if let Some(e) = self.frames[fi].extra.as_mut() {
+            e.pending = pending;
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Op::MutWrap`]: the arguments of argument set `set` among the `argc` on top of the
+    /// stack are handed over as places, each remembered by the frame until no host holds it.
+    fn mut_wrap(&mut self, proto: &Proto, base: usize, argc: usize, set: usize) {
+        let at = self.stack.len() - argc;
+        for m in proto.mut_args[set].iter() {
+            let Some(slot) = self.stack.get_mut(at + m.at as usize) else {
+                continue;
+            };
+            // A reference to something that is not data (an element) is passed as it is.
+            let Slot::Data(v) = slot else {
+                continue;
+            };
+            let place = HotPlace::new(std::mem::replace(v, HotVal::Unit));
+            *slot = Slot::Other(Box::new(RtVal::MutRef(place.clone())));
+            let (root, steps) = match &m.to {
+                MutTo::Local(s) => (*s, Box::default()),
+                MutTo::Place(ix) => {
+                    let pd = &proto.places[*ix as usize];
+                    let mut steps = Vec::with_capacity(pd.steps.len());
+                    for step in pd.steps.iter() {
+                        steps.push(match step {
+                            PlaceStep::Field(name, _) => Step::Field(name.clone()),
+                            PlaceStep::Index(s) => {
+                                let ix = match &self.stack[base + *s as usize] {
+                                    Slot::Data(h) => h.int_value(),
+                                    _ => None,
+                                };
+                                Step::Index(
+                                    ix.and_then(|i| usize::try_from(i).ok())
+                                        .unwrap_or(usize::MAX),
+                                )
+                            }
+                        });
+                    }
+                    (pd.root, steps.into_boxed_slice())
+                }
+                MutTo::Temp => continue,
+            };
+            let fi = self.frames.len() - 1;
+            self.frames[fi]
+                .extra
+                .get_or_insert_with(Box::default)
+                .pending
+                .push(Pending { place, root, steps });
+        }
+        self.adopt_places = true;
     }
 
     #[inline]
@@ -2308,8 +2591,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         // and the module tree name; the host answers only a path nothing in the engine names,
         // at a registered path that agrees with its qualifier (see `HostTable::register_fn`).
         if let Some(slot) = desc.local {
-            if let Some(RtVal::Closure(c)) = self.stack[base + slot as usize].other() {
-                return Ok(CallOut::Closure(c.clone(), args));
+            if let Some(c) = closure_in(&self.stack[base + slot as usize]) {
+                return Ok(CallOut::Closure(c, args));
             }
         }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
@@ -3220,6 +3503,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.fail(span, format!("unknown method `.{method}()` on closure"))
             }
             RtVal::Moved => self.fail(span, format!("cannot call `.{method}()` on moved value")),
+            RtVal::MutRef(p) => self.method_at(
+                RtVal::Data(p.get()),
+                method,
+                args,
+                turbofish,
+                outside_ok,
+                span,
+            ),
         }
     }
 
@@ -4156,6 +4447,18 @@ fn pat_matches_ref<B: UiBackend>(pat: &Pat, val: &RtVal<B>) -> bool {
     }
 }
 
+/// The closure a local holds (through its cell when it has one).
+fn closure_in<B: UiBackend>(slot: &Slot<B>) -> Option<Rc<HotClosure<B>>> {
+    match slot {
+        Slot::Other(b) => match &**b {
+            RtVal::Closure(c) => Some(c.clone()),
+            _ => None,
+        },
+        Slot::Cell(c) => closure_in(&c.borrow()),
+        _ => None,
+    }
+}
+
 /// Runs function `ir` of `module` as one render pass and returns its value.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_fn<B: UiBackend>(
@@ -4190,8 +4493,10 @@ pub(crate) fn run_fn<B: UiBackend>(
         vm.finish();
         return Err(d);
     }
+    vm.adopt_places = args.iter().any(|a| matches!(a, RtVal::MutRef(_)));
     vm.push_all(args);
     let base = 0;
+    let extra = vm.adopt(base, argc);
     vm.stack
         .resize_with(base + proto.nslots as usize, || Slot::Data(HotVal::Unit));
     vm.frames.push(Frame {
@@ -4203,6 +4508,7 @@ pub(crate) fn run_fn<B: UiBackend>(
         writeback: Vec::new(),
         boundary: true,
         counted: false,
+        extra,
     });
     let res = vm.run();
     let span = vm
@@ -4251,6 +4557,7 @@ pub(crate) fn call_closure<B: UiBackend>(
         window,
         cx,
     );
+    vm.adopt_places = args.iter().any(|a| matches!(a, RtVal::MutRef(_)));
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
     vm.finish();
     let d = match res {

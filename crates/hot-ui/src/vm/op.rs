@@ -135,6 +135,22 @@ ops! {
     TakePlace,
     /// Move the value in place `bx`'s holding slot back to the place.
     PutPlace,
+    /// Pop into local `bx`, a local shared with closures (its cell): an assignment.
+    StoreCell,
+    /// Give local `bx` a new cell holding its value: the local is declared (bound) here and
+    /// closures share it.
+    MakeCell,
+    /// Move the value of shared local `bx` out of its cell into the slot for the next
+    /// instruction, which changes it where it stands.
+    CellOut,
+    /// Move the value of shared local `bx` back into its cell (after [`Op::CellOut`]).
+    CellIn,
+    /// The `a` arguments on top of the stack are about to be passed to a call: those that
+    /// argument set `bx` names (`&mut place`) are handed over as places, which a host callee
+    /// writes through ([`crate::RtVal::MutRef`]).
+    MutWrap,
+    /// Write what host calls wrote through the places this frame handed over into those places.
+    Flush,
 }
 
 impl Op {

@@ -274,8 +274,11 @@ pub enum ExprKind {
         /// The operand.
         expr: Box<ExprIr>,
     },
-    /// `&expr` / `&mut expr`: the value itself here.
+    /// `&expr`: the value itself here.
     Ref(Box<ExprIr>),
+    /// `&mut expr`: the value itself to interpreted code; a host call receives the place
+    /// ([`crate::RtVal::MutRef`]) and its writes land there.
+    RefMut(Box<ExprIr>),
     /// A binary operation.
     Binary {
         /// The operator.
@@ -347,6 +350,9 @@ pub enum ExprKind {
         body: Arc<ExprIr>,
         /// The names of the outer variables the body uses (computed when lowering).
         captures: Arc<Vec<String>>,
+        /// `move |params| body`: the closure keeps copies of what it captures. Without `move`
+        /// it shares the variables it changes with the function that made it, as in Rust.
+        moves: bool,
     },
     /// `async { body }` / `async move { body }`: a future that runs `body` when it is awaited.
     /// (An `async` closure is a closure whose body is one of these; an `async fn` is a function
@@ -623,6 +629,7 @@ fn walk_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Ref(expr)
+        | ExprKind::RefMut(expr)
         | ExprKind::Cast { expr, .. }
         | ExprKind::Try(expr)
         | ExprKind::Dbg(expr) => walk_expr(expr, f),

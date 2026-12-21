@@ -80,6 +80,7 @@ pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "filter",
     "filter_map",
     "map",
+    "for_each",
     "flat_map",
     "flatten",
     "take",
@@ -1084,6 +1085,22 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
                 out.push(rt.call_rt_closure(c, vec![item], span)?);
             }
             Ok(pack_list(out))
+        }
+        "for_each" => {
+            let cl = args
+                .pop()
+                .ok_or_else(|| Flow::Err(rt.diag(span, "`.for_each` expects closure", None)))?;
+            for item in items {
+                let c = cl.try_clone().ok_or_else(|| {
+                    Flow::Err(rt.diag(
+                        span,
+                        "`.for_each` closure must be callable repeatedly",
+                        None,
+                    ))
+                })?;
+                rt.call_rt_closure(c, vec![item], span)?;
+            }
+            Ok(RtVal::Data(HotVal::Unit))
         }
         "filter" => {
             let cl = args

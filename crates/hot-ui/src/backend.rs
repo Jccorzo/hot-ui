@@ -378,6 +378,89 @@ pub enum RtVal<B: UiBackend> {
     Slots,
     /// A value moved out of its variable.
     Moved,
+    /// A `&mut` place of guest code (`&mut state.on` passed to a host call): read it and write
+    /// it through the [`HotPlace`]. Every accessor that reads data ([`RtVal::as_hot`],
+    /// [`RtVal::into_hot`], [`Args::hot`], ..) reads the place's value, so a backend that takes
+    /// such an argument as plain data keeps working.
+    MutRef(HotPlace),
+}
+
+/// A `&mut` place of guest code as a host holds it: what a host callee receives for an argument
+/// written `&mut place` ([`RtVal::MutRef`]).
+///
+/// Read it with [`HotPlace::get`] and write it with [`HotPlace::set`]. A write lands in the
+/// guest's place when the host call returns; a handle the host keeps past the call (inside an
+/// element it returns, `Slider::new(&mut v)`) is still written through when a later host call
+/// of the same function writes it (`ui.add(slider)`), until the function returns. Handles are
+/// cheap to clone, and every clone is the same place.
+///
+/// [`HotPlace::new`] makes a place of its own (no guest variable behind it): pass one as the
+/// argument of a `&mut` parameter of a function run by [`crate::HotEngine::call`] (or to a
+/// closure through [`Ctx::call_closure`]), and the parameter's final value is in it when the
+/// run ends without an error.
+#[derive(Clone)]
+pub struct HotPlace {
+    inner: Rc<PlaceCell>,
+    /// The value when this handle was made: what the accessors that lend plain data
+    /// ([`RtVal::as_hot`], [`Args::hot`]) read.
+    seen: HotVal,
+}
+
+struct PlaceCell {
+    value: std::cell::RefCell<HotVal>,
+    /// Written by [`HotPlace::set`] since the interpreter last took the value.
+    dirty: std::cell::Cell<bool>,
+}
+
+impl HotPlace {
+    /// A place of its own holding `value`.
+    pub fn new(value: HotVal) -> Self {
+        HotPlace {
+            inner: Rc::new(PlaceCell {
+                value: std::cell::RefCell::new(value.clone()),
+                dirty: std::cell::Cell::new(false),
+            }),
+            seen: value,
+        }
+    }
+
+    /// The value in the place now.
+    pub fn get(&self) -> HotVal {
+        self.inner.value.borrow().clone()
+    }
+
+    /// Writes `value` to the place.
+    pub fn set(&self, value: HotVal) {
+        *self.inner.value.borrow_mut() = value;
+        self.inner.dirty.set(true);
+    }
+
+    /// The value when this handle was made (what [`RtVal::as_hot`] lends).
+    pub(crate) fn seen(&self) -> &HotVal {
+        &self.seen
+    }
+
+    /// The value, when it was written since the last call; clears the mark.
+    pub(crate) fn take_written(&self) -> Option<HotVal> {
+        if self.inner.dirty.replace(false) {
+            Some(self.get())
+        } else {
+            None
+        }
+    }
+
+    /// Whether this is the only handle to the place.
+    pub(crate) fn is_unique(&self) -> bool {
+        Rc::strong_count(&self.inner) == 1
+    }
+}
+
+impl std::fmt::Debug for HotPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HotPlace")
+            .field(&*self.inner.value.borrow())
+            .finish()
+    }
 }
 
 impl<B: UiBackend> RtVal<B> {
@@ -401,6 +484,7 @@ impl<B: UiBackend> RtVal<B> {
             RtVal::Window => RtVal::Window,
             RtVal::Cx => RtVal::Cx,
             RtVal::Slots => RtVal::Slots,
+            RtVal::MutRef(p) => RtVal::MutRef(p.clone()),
             RtVal::Node(_) | RtVal::Element(_) | RtVal::Moved => return None,
         })
     }
@@ -438,14 +522,25 @@ impl<B: UiBackend> RtVal<B> {
                 Ok(h) => Ok(HotVal::some(h)),
                 Err(v) => Err(RtVal::Opt(Some(Box::new(v)))),
             },
+            RtVal::MutRef(p) => Ok(p.get()),
             other => Err(other),
         }
     }
 
-    /// The value as plain data, by reference.
+    /// The value as plain data, by reference. For a [`RtVal::MutRef`], the value the place had
+    /// when the handle was made (read the place itself with [`HotPlace::get`]).
     pub fn as_hot(&self) -> Option<&HotVal> {
         match self {
             RtVal::Data(v) => Some(v),
+            RtVal::MutRef(p) => Some(p.seen()),
+            _ => None,
+        }
+    }
+
+    /// The place, when the value is a `&mut` place of guest code.
+    pub fn as_place(&self) -> Option<&HotPlace> {
+        match self {
+            RtVal::MutRef(p) => Some(p),
             _ => None,
         }
     }
@@ -477,6 +572,7 @@ impl<B: UiBackend> RtVal<B> {
             RtVal::Cx => "app context",
             RtVal::Slots => "slots",
             RtVal::Moved => "moved value",
+            RtVal::MutRef(p) => p.seen().type_name(),
         }
     }
 

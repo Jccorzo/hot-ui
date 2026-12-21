@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use crate::backend::{HotClosure, RtVal, UiBackend};
+use crate::backend::{HotClosure, HotPlace, RtVal, UiBackend};
 use crate::value::HotVal;
 use crate::vm::slot::Slot;
 
@@ -63,7 +63,7 @@ impl<'a, B: UiBackend> Args<'a, B> {
             Repr::Slots(s) => match s.get(i)? {
                 Slot::Data(h) => Some(h),
                 Slot::Other(b) => b.as_hot(),
-                Slot::Node(_) | Slot::Moved => None,
+                Slot::Node(_) | Slot::Moved | Slot::Cell(_) => None,
             },
             Repr::Vals(v) => v.get(i)?.as_hot(),
         }
@@ -92,6 +92,12 @@ impl<'a, B: UiBackend> Args<'a, B> {
     /// Argument `i` as a bool.
     pub fn bool(&self, i: usize) -> Option<bool> {
         self.hot(i).and_then(HotVal::as_bool)
+    }
+
+    /// Argument `i` when it is a `&mut` place of guest code (`&mut state.on`): read and write it
+    /// through the [`HotPlace`].
+    pub fn place(&self, i: usize) -> Option<&HotPlace> {
+        self.rt(i).and_then(RtVal::as_place)
     }
 
     /// Argument `i` when it is an interpreted closure (a new handle to it: the argument stays).
