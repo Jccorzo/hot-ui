@@ -38,14 +38,15 @@ pub fn hot_backend_cx<'c, 'a>(
     (ctx.backend, &mut *ctx.cx)
 }
 
-/// The `egui::Context` argument `i` of `call`, remembered for `run_failed`.
+/// The `egui::Context` argument `i` of `call`, made known to `run_failed`
+/// ([`hot_track_context`]).
 pub fn hot_egui_context<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Context, ::std::string::String> {
     let c: __egui::Context = hot_opaque(args, call, i, "the egui Context (`ui.ctx()`)")?;
-    HOT_LAST_CONTEXT.with(|l| *l.borrow_mut() = ::std::option::Option::Some(c.clone()));
+    hot_track_context(&c);
     ::std::result::Result::Ok(c)
 }
 

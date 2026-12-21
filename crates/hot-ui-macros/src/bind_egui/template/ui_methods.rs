@@ -116,7 +116,7 @@ pub fn hot_ui_method(
         }
         UiM::AddSized => {
             n(2)?;
-            let size = hot_vec2(a, c, 0)?;
+            let size = hot_size2(a, c, 0)?;
             let w = hot_take_widget(&mut args, c, 1)?;
             resp(hot_widget_show(w, ui, HotAdd::Sized(size), c)?)
         }
@@ -134,42 +134,42 @@ pub fn hot_ui_method(
         }
         UiM::SetMinWidth => {
             n(1)?;
-            ui.set_min_width(hot_f32(a, c, 0)?);
+            ui.set_min_width(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetMaxWidth => {
             n(1)?;
-            ui.set_max_width(hot_f32(a, c, 0)?);
+            ui.set_max_width(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetWidth => {
             n(1)?;
-            ui.set_width(hot_f32(a, c, 0)?);
+            ui.set_width(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetMinHeight => {
             n(1)?;
-            ui.set_min_height(hot_f32(a, c, 0)?);
+            ui.set_min_height(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetMaxHeight => {
             n(1)?;
-            ui.set_max_height(hot_f32(a, c, 0)?);
+            ui.set_max_height(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetHeight => {
             n(1)?;
-            ui.set_height(hot_f32(a, c, 0)?);
+            ui.set_height(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::SetMinSize => {
             n(1)?;
-            ui.set_min_size(hot_vec2(a, c, 0)?);
+            ui.set_min_size(hot_size2(a, c, 0)?);
             unit()
         }
         UiM::SetMaxSize => {
             n(1)?;
-            ui.set_max_size(hot_vec2(a, c, 0)?);
+            ui.set_max_size(hot_size2(a, c, 0)?);
             unit()
         }
         UiM::TakeAvailableWidth => {
@@ -277,9 +277,9 @@ pub fn hot_ui_method(
             n(0)?;
             ::std::result::Result::Ok(hot_opaque_val(ui.style().clone()))
         }
-        UiM::Id => {
+        UiM::Id | UiM::ScopeId => {
             n(0)?;
-            ::std::result::Result::Ok(hot_opaque_val(ui.id()))
+            ::std::result::Result::Ok(hot_opaque_val(ui.scope_id()))
         }
         UiM::MakePersistentId => {
             n(1)?;
@@ -287,7 +287,7 @@ pub fn hot_ui_method(
         }
         UiM::AllocateSpace => {
             n(1)?;
-            let (id, rect) = ui.allocate_space(hot_vec2(a, c, 0)?);
+            let (id, rect) = ui.allocate_space(hot_size2(a, c, 0)?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_ui::HotVal::opaque(id),
                 hot_ui::HotVal::opaque(rect),
@@ -296,7 +296,7 @@ pub fn hot_ui_method(
         UiM::AllocateExactSize => {
             n(2)?;
             let (rect, r) =
-                ui.allocate_exact_size(hot_vec2(a, c, 0)?, hot_opaque(a, c, 1, "a Sense")?);
+                ui.allocate_exact_size(hot_size2(a, c, 0)?, hot_opaque(a, c, 1, "a Sense")?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_ui::HotVal::opaque(rect),
                 hot_ui::HotVal::opaque(r),
@@ -304,7 +304,7 @@ pub fn hot_ui_method(
         }
         UiM::AllocateResponse => {
             n(2)?;
-            resp(ui.allocate_response(hot_vec2(a, c, 0)?, hot_opaque(a, c, 1, "a Sense")?))
+            resp(ui.allocate_response(hot_size2(a, c, 0)?, hot_opaque(a, c, 1, "a Sense")?))
         }
         UiM::TextStyleHeight => {
             n(1)?;

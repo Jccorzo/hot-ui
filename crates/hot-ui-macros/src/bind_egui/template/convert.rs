@@ -184,6 +184,75 @@ pub fn hot_f64<S: ArgSource + ?Sized>(
     hot_arg(args, call, i, "a number", hot_ui::HotVal::as_float)
 }
 
+/// A width or height (egui asserts on a negative one): a number `>= 0`.
+pub fn hot_extent<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, "a size (a number >= 0)", |h| {
+        h.as_float().map(|f| f as f32).filter(|f| *f >= 0.0)
+    })
+}
+
+/// A size (egui asserts on a negative one): a `Vec2` with both parts `>= 0`.
+pub fn hot_size2<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
+    hot_arg(args, call, i, "a size (a Vec2 with both parts >= 0)", |h| {
+        hot_to_vec2(h).filter(|v| v.x >= 0.0 && v.y >= 0.0)
+    })
+}
+
+/// A number of decimals of a `DragValue` or `Slider` (egui asserts it is below 100).
+pub fn hot_decimals<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<usize, ::std::string::String> {
+    hot_arg(args, call, i, "a number of decimals (0 to 99)", |h| {
+        h.as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n < 100)
+    })
+}
+
+/// The largest grid row or column index the bridge passes to egui: a grid keeps a size per
+/// row, so `Grid::start_row(n)` allocates `n` of them.
+pub const HOT_MAX_GRID_INDEX: usize = 1 << 16;
+
+/// A grid row or column count or index, at most [`HOT_MAX_GRID_INDEX`].
+pub fn hot_grid_index<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<usize, ::std::string::String> {
+    hot_arg(args, call, i, "a row or column number (0 to 65536)", |h| {
+        h.as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n <= HOT_MAX_GRID_INDEX)
+    })
+}
+
+/// The largest text size the bridge passes to egui, in points. egui asserts on a size of 0 or
+/// below, and rasterizes a glyph of the size asked: far past this, one label takes gigabytes.
+pub const HOT_MAX_TEXT_SIZE: f32 = 2048.0;
+
+/// A text size: a number above 0 and at most [`HOT_MAX_TEXT_SIZE`].
+pub fn hot_text_size<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, "a text size (above 0, at most 2048)", |h| {
+        h.as_float()
+            .map(|f| f as f32)
+            .filter(|f| *f > 0.0 && *f <= HOT_MAX_TEXT_SIZE)
+    })
+}
+
 /// A `bool` argument.
 pub fn hot_bool<S: ArgSource + ?Sized>(
     args: &S,
@@ -516,8 +585,11 @@ pub fn hot_enum<S: ArgSource + ?Sized, T: ::std::clone::Clone + 'static>(
 pub enum HotSalt {
     /// A string (`&str` and `String` hash alike).
     Str(::std::rc::Rc<str>),
-    /// An integer (hashes as an `i64`; egui's hasher widens every integer to 64 bits, so this is
-    /// the hash of any non-negative integer type).
+    /// An integer. egui's hasher widens every integer to 64 bits, so a value `>= 0` hashes as
+    /// it does compiled whatever its type; below zero the widths differ, and the interpreted
+    /// value has no type: a value that fits in an `i32` hashes as an `i32` (the type of an
+    /// unsuffixed literal, `ui.push_id(-1, ..)`), a lower one as an `i64`. A negative `i8`,
+    /// `i16`, `i64` or `isize` salt in `i32`'s range gets another id than compiled.
     Int(i64),
     /// A bool.
     Bool(bool),
@@ -533,7 +605,10 @@ impl ::std::hash::Hash for HotSalt {
     fn hash<H: ::std::hash::Hasher>(&self, state: &mut H) {
         match self {
             HotSalt::Str(s) => (**s).hash(state),
-            HotSalt::Int(n) => n.hash(state),
+            HotSalt::Int(n) => match i32::try_from(*n) {
+                ::std::result::Result::Ok(m) if m < 0 => m.hash(state),
+                _ => n.hash(state),
+            },
             HotSalt::Bool(b) => b.hash(state),
             HotSalt::Char(c) => c.hash(state),
             HotSalt::Id(id) => id.hash(state),
@@ -546,11 +621,30 @@ impl ::std::hash::Hash for HotSalt {
     }
 }
 
+/// Says once per process that a negative integer id salt is hashed as an `i32` (see
+/// [`HotSalt::Int`]): the one case where an interpreted id may differ from the compiled one.
+fn hot_warn_negative_salt(n: i64) {
+    static WARNED: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, ::std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "[hot-ui] note: the negative id salt {n} is hashed as an `i32`; if the compiled \
+             code's salt is an `i8`, `i16`, `i64` or `isize`, its id differs from the \
+             interpreted one (egui state such as a collapsed header or a scroll offset is not \
+             shared between them)"
+        );
+    }
+}
+
 /// An id salt from a value: a string, an integer, a bool, a char, an `Id`, or a tuple of those.
 pub fn hot_to_salt(h: &hot_ui::HotVal) -> ::std::option::Option<HotSalt> {
     ::std::option::Option::Some(match h {
         hot_ui::HotVal::Str(s) => HotSalt::Str(s.clone()),
-        hot_ui::HotVal::Int(n) => HotSalt::Int(*n),
+        hot_ui::HotVal::Int(n) => {
+            if *n < 0 {
+                hot_warn_negative_salt(*n);
+            }
+            HotSalt::Int(*n)
+        }
         hot_ui::HotVal::Bool(b) => HotSalt::Bool(*b),
         hot_ui::HotVal::Char(c) => HotSalt::Char(*c),
         hot_ui::HotVal::Tuple(items) => HotSalt::Tuple(

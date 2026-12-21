@@ -191,3 +191,122 @@ fn unbounded_nesting_is_a_diagnostic_not_a_stack_overflow() {
     );
     assert_eq!(d.message.matches("m.rs:").count(), 1, "{}", d.message);
 }
+
+#[test]
+fn painting_says_it_is_not_bound() {
+    for (body, what) in [
+        ("let p = ui.painter();", "`ui.painter()`"),
+        (
+            "ui.painter().circle_filled(egui::pos2(1.0, 1.0), 2.0, Color32::RED);",
+            "`ui.painter()`",
+        ),
+        (
+            "let (r, p) = ui.allocate_painter(egui::vec2(10.0, 10.0), egui::Sense::hover());",
+            "`ui.allocate_painter()`",
+        ),
+        ("let p = ui.ctx().debug_painter();", "`ctx.debug_painter()`"),
+        (
+            "let s = egui::Shape::circle_filled(egui::pos2(1.0, 1.0), 2.0, Color32::RED);",
+            "`egui::Shape::circle_filled`",
+        ),
+    ] {
+        assert_diag(
+            body,
+            &format!("{what} is not available in interpreted views"),
+            None,
+        );
+        let d = diag_of(body);
+        assert!(
+            d.message.contains("does not bind painting"),
+            "{}",
+            d.message
+        );
+        assert!(!d.message.contains("unknown"), "{}", d.message);
+    }
+}
+
+/// Values egui asserts on (in debug builds) or cannot draw: each is a diagnostic in an
+/// interpreted view, not a panic of the app.
+#[test]
+fn values_egui_asserts_on_are_diagnostics() {
+    for (body, message) in [
+        (
+            "ui.set_width(-1.0);",
+            "`set_width` expects a size (a number >= 0)",
+        ),
+        (
+            "ui.set_min_height(-1.0);",
+            "`set_min_height` expects a size",
+        ),
+        (
+            "ui.set_max_height(-1.0);",
+            "`set_max_height` expects a size",
+        ),
+        (
+            "ui.allocate_space(egui::vec2(-10.0, 1.0));",
+            "`allocate_space` expects a size (a Vec2 with both parts >= 0)",
+        ),
+        (
+            "ui.add_sized([-1.0, 1.0], Button::new(\"x\"));",
+            "`add_sized` expects a size",
+        ),
+        (
+            "ui.add(egui::Spinner::new().size(-4.0));",
+            "`size` expects a size",
+        ),
+        (
+            "ui.add(egui::Separator::default().spacing(-5.0));",
+            "`spacing` expects a size",
+        ),
+        (
+            "ui.add(egui::ProgressBar::new(0.5).desired_width(-5.0));",
+            "`desired_width` expects a size",
+        ),
+        (
+            "egui::Grid::new(\"g\").min_col_width(-1.0).show(ui, |ui| { ui.label(\"x\"); });",
+            "`min_col_width` expects a size",
+        ),
+        (
+            "egui::Grid::new(\"g\").start_row(100000000000).show(ui, |ui| { ui.label(\"x\"); });",
+            "`start_row` expects a row or column number (0 to 65536)",
+        ),
+        (
+            "let mut f = 0.0; ui.add(egui::DragValue::new(&mut f).max_decimals(1000));",
+            "`max_decimals` expects a number of decimals (0 to 99)",
+        ),
+        (
+            "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..=3).fixed_decimals(100));",
+            "`fixed_decimals` expects a number of decimals",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").size(-1.0));",
+            "`size` expects a text size (above 0, at most 2048)",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").size(0));",
+            "`size` expects a text size",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").size(100000.0));",
+            "`size` expects a text size",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").font(egui::FontId::proportional(-3.0)));",
+            "`FontId::proportional` expects a text size",
+        ),
+    ] {
+        assert_diag(body, message, None);
+    }
+}
+
+/// A host setup that asks for the backend while the backend is built gets one (without the
+/// setups) instead of a `RefCell` panic or an endless recursion.
+#[test]
+fn a_host_setup_may_ask_for_the_backend() {
+    egui_demo::register_host_setup(|_table| {
+        let _ = EguiBackend::current();
+    });
+    let _ = EguiBackend::current();
+    let d = diag_of("ui.lable(\"x\");");
+    assert!(d.message.contains("unknown method"), "{}", d.message);
+}

@@ -128,19 +128,36 @@ fn every_return_shape() {
     let ctx = Context::default();
     // Compiled values, before any reload.
     let (_, compiled_text, _) = frame(&ctx, 0, vec![], responses::responses);
+    // Each function is edited so that its frame or value tells the interpreted run from the
+    // compiled one: a silent fallback to compiled code fails the test.
     let src = edited(
         "buttons",
         "format!(\"[{title}]\")",
         "format!(\"<{title}>\")",
     )
-    .replace("ui.button(\"maybe\")", "ui.button(\"perhaps\")");
+    .replace("ui.button(\"maybe\")", "ui.button(\"perhaps\")")
+    .replace(
+        "} else { None }",
+        "} else {\n        ui.label(\"none here\");\n        None\n    }",
+    )
+    .replace("let mut clicked = false;", "let mut clicked = true;");
     reload("buttons", &src);
-    reload("responses", &source("responses"));
-    reload("text", &source("text"));
+    reload(
+        "responses",
+        &edited(
+            "responses",
+            "format!(\"{:.1} {:.1} {}\"",
+            "format!(\"edited {:.1} {:.1} {}\"",
+        ),
+    );
+    reload(
+        "text",
+        &edited("text", "\"A plain label\"", "\"An edited label\""),
+    );
 
     // `()`.
     let (texts, (), _) = frame(&ctx, 1, vec![], text::text);
-    assert!(!texts.is_empty());
+    assert!(has(&texts, "An edited label"), "{texts:?}");
     // A host value (`egui::Response`), by downcast.
     let (texts, r, _) = frame(&ctx, 2, vec![], |ui| buttons::titled_button(ui, "x"));
     assert!(has(&texts, "<x>"), "{texts:?}");
@@ -149,13 +166,14 @@ fn every_return_shape() {
     let (texts, r, _) = frame(&ctx, 3, vec![], |ui| buttons::maybe_button(ui, true));
     assert!(has(&texts, "perhaps"), "{texts:?}");
     assert!(r.is_some());
-    let (_, r, _) = frame(&ctx, 4, vec![], |ui| buttons::maybe_button(ui, false));
+    let (texts, r, _) = frame(&ctx, 4, vec![], |ui| buttons::maybe_button(ui, false));
+    assert!(has(&texts, "none here"), "{texts:?}");
     assert!(r.is_none());
     // Data: `bool`, `String`.
     let (_, b, _) = frame(&ctx, 5, vec![], |ui| buttons::buttons(ui, 1));
-    assert!(!b);
+    assert!(b, "the edited `buttons` returns true");
     let (_, s, _) = frame(&ctx, 6, vec![], responses::responses);
-    assert_eq!(s, compiled_text);
+    assert_eq!(s, format!("edited {compiled_text}"));
     assert!(
         hot_ui::all_diagnostics().is_empty(),
         "{:?}",
@@ -368,4 +386,76 @@ fn a_refused_discard_shows_both_in_that_frame() {
     // The next frame skips the failed version.
     let (texts, _, _) = frame_each(&ctx, 2, vec![], view);
     assert!(!has(&texts, "partial"), "{texts:?}");
+}
+
+/// `settings_window` failing before it shows its window: `Window::new` given a number.
+fn failing_settings_window() -> String {
+    edited(
+        "form",
+        "egui::Window::new(\"Window without ui\")",
+        "egui::Window::new(7)",
+    )
+}
+
+#[test]
+fn a_failed_view_without_a_ui_discards_the_pass_of_its_own_context() {
+    let _g = setup();
+    reload(
+        "form",
+        &edited("form", "Shown on the context", "Edited on the context"),
+    );
+    let (a, b) = (Context::default(), Context::default());
+    let mut open = true;
+    let mut view = |ui: &mut Ui| form::settings_window(ui.ctx(), &mut open);
+    // Both contexts showed the window of the reloaded view; `a` ran last.
+    for i in 0..2 {
+        frame(&b, i, vec![], &mut view);
+        frame(&a, i, vec![], &mut view);
+    }
+    reload("form", &failing_settings_window());
+    // The failed run is on `b`: `b` runs a second pass, in which the last good version shows
+    // the window alone; `a`, the last context a window was shown on, is left alone.
+    let (texts, (), passes) = frame(&b, 2, vec![], &mut view);
+    assert_eq!(passes, 2, "{texts:?}");
+    assert!(has(&texts, "Edited on the context"), "{texts:?}");
+    let (texts, (), passes) = frame(&a, 2, vec![], &mut view);
+    assert_eq!(passes, 1, "{texts:?}");
+    assert!(has(&texts, "Edited on the context"), "{texts:?}");
+
+    // A context the bridge has not seen: the failed run drew nothing, and asks no context
+    // (none other than `c` is in a pass) to discard.
+    reload(
+        "form",
+        &edited("form", "Shown on the context", "Edited on the context"),
+    );
+    reload("form", &failing_settings_window());
+    let c = Context::default();
+    let (_, (), passes) = frame(&c, 0, vec![], &mut view);
+    assert_eq!(passes, 1);
+    let (_, (), passes) = frame(&a, 3, vec![], &mut view);
+    assert_eq!(passes, 1);
+}
+
+#[test]
+fn starting_the_watcher_again_adds_no_second_wake_handler() {
+    let _g = setup();
+    let ctx = Context::default();
+    let repaints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = repaints.clone();
+    ctx.set_repaint_observer(move |_| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    for _ in 0..3 {
+        egui_demo::start_hot_ui_watcher(&ctx, hot_ui::WatchConfig::default());
+    }
+    let before = repaints.load(std::sync::atomic::Ordering::SeqCst);
+    HotRegistry::global().notify_wake(hot_ui::HotWakeEvent::SourceReloaded {
+        generation: 1,
+        path: std::path::PathBuf::from("src/views/form.rs"),
+        elapsed_ms: 0.0,
+    });
+    assert_eq!(
+        repaints.load(std::sync::atomic::Ordering::SeqCst) - before,
+        1
+    );
 }

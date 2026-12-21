@@ -181,6 +181,7 @@ hot_egui_names! {
         Visuals = "visuals",
         Style = "style",
         Id = "id",
+        ScopeId = "scope_id",
         MakePersistentId = "make_persistent_id",
         AllocateSpace = "allocate_space",
         AllocateExactSize = "allocate_exact_size",

@@ -61,7 +61,10 @@ fn frame(ctx: &Context, i: usize, mut view: impl FnMut(&mut Ui)) -> (Vec<String>
 #[ignore = "review: `colors` state has array fields without from_hot, so its interpreted run never copies out"]
 fn the_colors_view_runs_interpreted_after_a_reload() {
     let _g = setup();
-    reload("panels", &edited("panels", "\"the color\"", "\"the colour\""));
+    reload(
+        "panels",
+        &edited("panels", "\"the color\"", "\"the colour\""),
+    );
     let ctx = Context::default();
     let mut colors = panels::Colors::default();
     let (texts, _) = frame(&ctx, 0, |ui| panels::colors(ui, &mut colors));
@@ -82,7 +85,9 @@ fn a_helper_called_inside_a_container_closure_writes_the_state() {
     let src = edited(
         "form",
         head,
-        &format!("{head}\n    ui.horizontal(|ui| raise(form));\n    0\n}}\nfn form_before(ui: &mut egui::Ui, form: &mut Form) -> i64 {{"),
+        &format!(
+            "{head}\n    ui.horizontal(|ui| raise(form));\n    0\n}}\nfn form_before(ui: &mut egui::Ui, form: &mut Form) -> i64 {{"
+        ),
     ) + "\nfn raise(form: &mut Form) {\n    form.level = 42;\n}\n";
     reload("form", &src);
     let ctx = Context::default();
@@ -90,6 +95,10 @@ fn a_helper_called_inside_a_container_closure_writes_the_state() {
     frame(&ctx, 0, |ui| {
         egui_demo::views::form::form(ui, &mut state);
     });
-    assert!(hot_ui::all_diagnostics().is_empty(), "{:?}", hot_ui::all_diagnostics());
+    assert!(
+        hot_ui::all_diagnostics().is_empty(),
+        "{:?}",
+        hot_ui::all_diagnostics()
+    );
     assert_eq!(state.level, 42);
 }

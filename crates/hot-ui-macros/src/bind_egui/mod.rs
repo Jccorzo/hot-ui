@@ -121,12 +121,27 @@ fn dev_glue() -> TokenStream2 {
             /// Installs the backend, starts the background file watcher, and repaints `ctx`
             /// whenever a watched file was reloaded (egui's `Context` is `Send + Sync`, so the
             /// watcher thread asks for the repaint itself).
+            ///
+            /// Safe to call again (each frame, or once per context): a context gets one wake
+            /// handler however often it is passed, and there is one watcher per process (the
+            /// directories of a later `config` are added to it).
             pub fn start_hot_ui_watcher(ctx: &__egui::Context, config: hot_ui::WatchConfig) {
+                static WOKEN: ::std::sync::Mutex<::std::vec::Vec<__egui::Context>> =
+                    ::std::sync::Mutex::new(::std::vec::Vec::new());
                 install_hot_ui_backend();
-                let ctx = ctx.clone();
-                hot_ui::HotRegistry::global().add_wake_handler(::std::sync::Arc::new(
-                    move |_event: hot_ui::HotWakeEvent| ctx.request_repaint(),
-                ));
+                // Before its first frame, usually: the plugin marks its passes from then on.
+                if ctx.plugin_opt::<HotPassPlugin>().is_none() {
+                    ctx.add_plugin(HotPassPlugin);
+                }
+                let mut woken = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
+                if !woken.contains(ctx) {
+                    woken.push(ctx.clone());
+                    let ctx = ctx.clone();
+                    hot_ui::HotRegistry::global().add_wake_handler(::std::sync::Arc::new(
+                        move |_event: hot_ui::HotWakeEvent| ctx.request_repaint(),
+                    ));
+                }
+                drop(woken);
                 if let ::std::result::Result::Err(err) = hot_ui::start_watching(config) {
                     eprintln!("[hot-ui] watcher disabled: {err}");
                 }

@@ -43,29 +43,46 @@ impl EguiBackend {
         ::std::thread_local! {
             static CELL: ::std::cell::RefCell<(u64, ::std::option::Option<EguiBackend>)> =
                 const { ::std::cell::RefCell::new((0, ::std::option::Option::None)) };
+            static BUILDING: ::std::cell::Cell<bool> = const { ::std::cell::Cell::new(false) };
         }
         let ver = HOT_EGUI_SETUP_VER.load(::std::sync::atomic::Ordering::Acquire);
-        CELL.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            if let (v, ::std::option::Option::Some(b)) = &*guard {
-                if *v == ver {
-                    return b.clone();
-                }
+        let cached = CELL.with(|cell| match &*cell.borrow() {
+            (v, ::std::option::Option::Some(b)) if *v == ver => {
+                ::std::option::Option::Some(b.clone())
             }
-            let mut table = hot_ui::HostTable::new();
-            hot_register_paths(&mut table);
-            if let ::std::result::Result::Ok(setups) = HOT_EGUI_SETUPS.read() {
-                for setup in setups.iter() {
-                    setup(&mut table);
-                }
+            _ => ::std::option::Option::None,
+        });
+        if let ::std::option::Option::Some(b) = cached {
+            return b;
+        }
+        // A setup that asks for the backend while it is being built gets one without the
+        // setups (no borrow or lock is held while they run, so asking does not panic).
+        if BUILDING.with(|b| b.replace(true)) {
+            return EguiBackend::with_host(hot_ui::HostTable::new());
+        }
+        struct Built;
+        impl ::std::ops::Drop for Built {
+            fn drop(&mut self) {
+                BUILDING.with(|b| b.set(false));
             }
-            let backend = EguiBackend {
-                host: ::std::rc::Rc::new(table),
-                states: ::std::default::Default::default(),
-            };
-            *guard = (ver, ::std::option::Option::Some(backend.clone()));
-            backend
-        })
+        }
+        let built = Built;
+        let setups = HOT_EGUI_SETUPS
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut table = hot_ui::HostTable::new();
+        hot_register_paths(&mut table);
+        for setup in setups.iter() {
+            setup(&mut table);
+        }
+        drop(built);
+        let backend = EguiBackend {
+            host: ::std::rc::Rc::new(table),
+            states: ::std::default::Default::default(),
+        };
+        CELL.with(|cell| *cell.borrow_mut() = (ver, ::std::option::Option::Some(backend.clone())));
+        backend
     }
 
     /// A backend with the given host table (no registered setups).
@@ -102,6 +119,7 @@ impl EguiBackend {
         ui: &mut __egui::Ui,
         args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
     ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
+        hot_track_context(ui.ctx());
         let mut all = ::std::vec::Vec::with_capacity(args.len() + 1);
         all.push(hot_ui::RtVal::Window);
         all.extend(args);
@@ -275,7 +293,7 @@ impl hot_ui::UiBackend for EguiBackend {
             ::std::option::Option::Some(f) => {
                 hot_call_fn(f, &args[..], ctx).map(::std::option::Option::Some)
             }
-            ::std::option::Option::None => ::std::result::Result::Ok(::std::option::Option::None),
+            ::std::option::Option::None => hot_painting_path(self, path),
         }
     }
 
@@ -293,9 +311,7 @@ impl hot_ui::UiBackend for EguiBackend {
     {
         let f = match id.and_then(FnM::from_id).or_else(|| FnM::lookup_path(path)) {
             ::std::option::Option::Some(f) => f,
-            ::std::option::Option::None => {
-                return ::std::result::Result::Ok(::std::option::Option::None)
-            }
+            ::std::option::Option::None => return hot_painting_path(self, path),
         };
         hot_call_fn(f, &*args, ctx).map(::std::option::Option::Some)
     }
@@ -356,7 +372,14 @@ impl hot_ui::UiBackend for EguiBackend {
         if let ::std::option::Option::Some(r) = hot_response_method(o, method, &args[..], ctx)? {
             return ::std::result::Result::Ok(::std::option::Option::Some(r));
         }
-        hot_value_method(o, method, &args[..], ctx)
+        let out = hot_value_method(o, method, &args[..], ctx)?;
+        if out.is_none()
+            && HOT_PAINTER_METHODS.contains(&method)
+            && o.downcast_ref::<__egui::Context>().is_some()
+        {
+            return ::std::result::Result::Err(hot_no_painting(&format!("`ctx.{method}()`")));
+        }
+        ::std::result::Result::Ok(out)
     }
 
     fn window_method(
@@ -369,6 +392,9 @@ impl hot_ui::UiBackend for EguiBackend {
         match UiM::lookup(method) {
             ::std::option::Option::Some(m) => {
                 hot_ui_method(m, args, ctx).map(::std::option::Option::Some)
+            }
+            ::std::option::Option::None if HOT_PAINTER_METHODS.contains(&method) => {
+                ::std::result::Result::Err(hot_no_painting(&format!("`ui.{method}()`")))
             }
             ::std::option::Option::None => ::std::result::Result::Ok(::std::option::Option::None),
         }
@@ -461,11 +487,19 @@ impl hot_ui::UiBackend for EguiBackend {
     /// version that ran cleanly (or the compiled function) instead, since a failed version is
     /// not tried again (`retry_failed_version`). egui grants the pass only while the frame has
     /// passes left (`Options::max_passes`, 2 by default); otherwise this frame shows both.
+    ///
+    /// The context asked is the run's: its `ui`'s, or, for a view without a `ui`, the context
+    /// in a pass on this thread (see [`hot_track_context`]). A view without a `ui` that failed
+    /// before it showed anything, on a context the bridge has not seen yet, asks no context:
+    /// it drew nothing to throw away.
     fn run_failed(&self, diag: &hot_ui::HotDiagnostic, ctx: &mut hot_ui::Ctx<'_, Self>) {
         let _ = diag;
         let ectx = match ctx.window.as_deref() {
-            ::std::option::Option::Some(ui) => ::std::option::Option::Some(ui.ctx().clone()),
-            ::std::option::Option::None => HOT_LAST_CONTEXT.with(|c| c.borrow().clone()),
+            ::std::option::Option::Some(ui) => {
+                hot_track_context(ui.ctx());
+                ::std::option::Option::Some(ui.ctx().clone())
+            }
+            ::std::option::Option::None => hot_context_in_pass(),
         };
         if let ::std::option::Option::Some(ectx) = ectx {
             ectx.request_discard("hot-ui: a reloaded view failed; showing the last good version");
@@ -493,10 +527,108 @@ impl hot_ui::UiBackend for EguiBackend {
 }
 
 ::std::thread_local! {
-    /// The last `egui::Context` a view without a `ui` handed to the bridge (`Window::show(ctx,
-    /// ..)`): where `run_failed` asks for a discard when the failed run had no `ui`.
-    pub static HOT_LAST_CONTEXT: ::std::cell::RefCell<::std::option::Option<__egui::Context>> =
-        const { ::std::cell::RefCell::new(::std::option::Option::None) };
+    /// The contexts in a pass on this thread, innermost last (a context's pass runs inside
+    /// another's only if the app nests them).
+    static HOT_PASSES: ::std::cell::RefCell<::std::vec::Vec<__egui::Context>> =
+        const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+}
+
+/// Keeps [`hot_context_in_pass`] current for its context: pushes the context when a pass
+/// begins (`input_hook`, called by `begin_pass` and so by `run`, `run_ui` and every rerun of a
+/// discarded pass), and pops it when the pass ends (`output_hook`). It holds no `Context`.
+pub struct HotPassPlugin;
+
+impl __egui::plugin::Plugin for HotPassPlugin {
+    fn debug_name(&self) -> &'static str {
+        "hot-ui pass tracker"
+    }
+
+    fn input_hook(&mut self, ctx: &__egui::Context, _input: &mut __egui::RawInput) {
+        HOT_PASSES.with(|p| {
+            let mut p = p.borrow_mut();
+            // A pass that panicked never ended: forget it.
+            p.retain(|c| c != ctx);
+            p.push(ctx.clone());
+        });
+    }
+
+    fn output_hook(&mut self, ctx: &__egui::Context, _output: &mut __egui::FullOutput) {
+        HOT_PASSES.with(|p| p.borrow_mut().retain(|c| c != ctx));
+    }
+}
+
+/// Lets the bridge know which context a view without a `ui` runs in: installs
+/// [`HotPassPlugin`] on `ctx` (once; egui keeps one plugin of a type) and, the first time, marks
+/// `ctx` as in a pass now (every caller is inside one), until that pass ends.
+///
+/// Called with every context the bridge sees in a pass: the `ui` of `run_view` and of a failed
+/// run, and a `&egui::Context` handed to `Window::show`, `Area::show` or `Modal::show`
+/// (`start_hot_ui_watcher` installs the plugin alone, as it is called outside a pass).
+pub fn hot_track_context(ctx: &__egui::Context) {
+    if ctx.plugin_opt::<HotPassPlugin>().is_some() {
+        return;
+    }
+    ctx.add_plugin(HotPassPlugin);
+    // The plugins of this pass were read when it began; its end runs `output_hook`.
+    HOT_PASSES.with(|p| {
+        let mut p = p.borrow_mut();
+        if !p.contains(ctx) {
+            p.push(ctx.clone());
+        }
+    });
+}
+
+/// The context in a pass on this thread (the innermost), if the bridge knows of one.
+pub fn hot_context_in_pass() -> ::std::option::Option<__egui::Context> {
+    HOT_PASSES.with(|p| p.borrow().last().cloned())
+}
+
+/// The methods that hand out a `Painter` (on `ui`, and `layer_painter`/`debug_painter` on the
+/// `Context`): not bound, with a diagnostic that says so.
+pub const HOT_PAINTER_METHODS: &[&str] = &[
+    "painter",
+    "painter_at",
+    "allocate_painter",
+    "layer_painter",
+    "debug_painter",
+];
+
+/// The types of painting: a path through one of them (`egui::Painter::new`,
+/// `egui::Shape::circle_filled`, `epaint::...`) gets [`hot_no_painting`].
+pub const HOT_PAINTING_TYPES: &[&str] = &[
+    "Painter",
+    "Shape",
+    "epaint",
+    "RectShape",
+    "CircleShape",
+    "PathShape",
+    "TextShape",
+];
+
+/// The diagnostic of `what`, a part of egui's painting API.
+pub fn hot_no_painting(what: &str) -> ::std::string::String {
+    format!(
+        "{what} is not available in interpreted views: hot-ui's egui bridge does not bind \
+         painting (`Painter`, `Shape`). Keep the painting in compiled code: a function without \
+         `#[hot_ui]`, called from a compiled view, or registered with `register_host_setup` \
+         (`table.register_fn(..)`, which gets the `ui`) and called from the view"
+    )
+}
+
+/// `Err` naming painting for a path through a painting type no host function answers;
+/// `Ok(None)` (unknown) for any other.
+fn hot_painting_path(
+    backend: &EguiBackend,
+    path: &[::std::string::String],
+) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<EguiBackend>>, ::std::string::String>
+{
+    let painting = path
+        .iter()
+        .any(|seg| HOT_PAINTING_TYPES.contains(&seg.as_str()));
+    if painting && hot_ui::UiBackend::host(backend).function(path).is_none() {
+        return ::std::result::Result::Err(hot_no_painting(&format!("`{}`", path.join("::"))));
+    }
+    ::std::result::Result::Ok(::std::option::Option::None)
 }
 
 /// Calls function `f` (`Button::new`, `vec2`, ...): node constructors first, then values.

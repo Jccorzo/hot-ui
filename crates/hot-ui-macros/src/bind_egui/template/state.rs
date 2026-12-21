@@ -13,11 +13,60 @@
 // honest. A stored value of another type than the one asked for reads as absent: `init` is
 // used and replaces it. Without the engine (`bind_egui!` without hot-ui's `vm` feature) the
 // same two functions store the real `T` in egui's memory.
+//
+// Scope and lifetime match egui's memory, as without the engine: each context has its own
+// values (the map is keyed by a token kept in the context's memory, `HotStateScope`), a value
+// stays while its context's memory does (like egui's temporary data, an id no longer used is
+// not forgotten), and the values of a context are freed once its memory is dropped (or
+// cleared). A context used from two threads has a store on each.
+
+/// The token a context's memory keeps (under [`HOT_STATE_SCOPE_ID`]) to name its values in
+/// this thread's map. When the memory goes, so does the token, and the map forgets the values.
+#[derive(Clone, Default)]
+pub struct HotStateScope(::std::sync::Arc<()>);
+
+/// Where a context's memory keeps its [`HotStateScope`].
+pub fn hot_state_scope_id() -> __egui::Id {
+    __egui::Id::unique("hot_ui::hot_state scope")
+}
 
 ::std::thread_local! {
     static HOT_EGUI_STATE: ::std::cell::RefCell<
-        ::std::collections::HashMap<__egui::Id, hot_ui::HotVal>,
-    > = ::std::cell::RefCell::new(::std::collections::HashMap::new());
+        ::std::vec::Vec<(
+            ::std::sync::Weak<()>,
+            ::std::collections::HashMap<__egui::Id, hot_ui::HotVal>,
+        )>,
+    > = const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+}
+
+/// Runs `f` on the values `ctx` keeps on this thread.
+fn hot_state_in<R>(
+    ctx: &__egui::Context,
+    f: impl ::std::ops::FnOnce(&mut ::std::collections::HashMap<__egui::Id, hot_ui::HotVal>) -> R,
+) -> R {
+    let scope = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<HotStateScope>(hot_state_scope_id())
+            .clone()
+    });
+    HOT_EGUI_STATE.with(|m| {
+        let mut m = m.borrow_mut();
+        let at = m
+            .iter()
+            .position(|(w, _)| ::std::ptr::eq(w.as_ptr(), ::std::sync::Arc::as_ptr(&scope.0)));
+        let at = match at {
+            ::std::option::Option::Some(at) => at,
+            ::std::option::Option::None => {
+                // A context seen for the first time: forget those that are gone.
+                m.retain(|(w, _)| w.strong_count() > 0);
+                m.push((
+                    ::std::sync::Arc::downgrade(&scope.0),
+                    ::std::collections::HashMap::new(),
+                ));
+                m.len() - 1
+            }
+        };
+        f(&mut m[at].1)
+    })
 }
 
 /// The value kept under `key` in `ui`'s id scope, or `init` (which is then kept).
@@ -26,14 +75,14 @@ where
     T: hot_ui::HotValue + ::std::clone::Clone + ::std::marker::Send + ::std::marker::Sync + 'static,
 {
     let id = ui.make_persistent_id(key);
-    HOT_EGUI_STATE.with(|m| {
-        let mut m = m.borrow_mut();
-        if let ::std::option::Option::Some(t) = m.get(&id).and_then(T::from_hot) {
-            return t;
-        }
-        m.insert(id, init.to_hot());
-        init
-    })
+    // Converted with no borrow held: `from_hot` and `to_hot` are the app's code.
+    let stored = hot_state_in(ui.ctx(), |m| m.get(&id).cloned());
+    if let ::std::option::Option::Some(t) = stored.as_ref().and_then(T::from_hot) {
+        return t;
+    }
+    let value = init.to_hot();
+    hot_state_in(ui.ctx(), |m| m.insert(id, value));
+    init
 }
 
 /// Keeps `value` under `key` in `ui`'s id scope.
@@ -42,7 +91,19 @@ where
     T: hot_ui::HotValue + ::std::clone::Clone + ::std::marker::Send + ::std::marker::Sync + 'static,
 {
     let id = ui.make_persistent_id(key);
-    HOT_EGUI_STATE.with(|m| m.borrow_mut().insert(id, value.to_hot()));
+    let value = value.to_hot();
+    hot_state_in(ui.ctx(), |m| m.insert(id, value));
+}
+
+/// How many values `hot_state` keeps on this thread, over the contexts still alive.
+pub fn hot_state_len() -> usize {
+    HOT_EGUI_STATE.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|(w, _)| w.strong_count() > 0)
+            .map(|(_, v)| v.len())
+            .sum()
+    })
 }
 
 /// `hot_state(ui, key, init)` and `set_hot_state(ui, key, value)` called from interpreted code.
@@ -60,8 +121,7 @@ pub fn hot_state_call<S: ArgSource + ?Sized>(
     })?;
     let (ui, _, _) = hot_split_ctx(ctx, c)?;
     let id = ui.make_persistent_id(salt);
-    HOT_EGUI_STATE.with(|m| {
-        let mut m = m.borrow_mut();
+    hot_state_in(ui.ctx(), |m| {
         if f == FnM::HotState {
             if let ::std::option::Option::Some(v) = m.get(&id) {
                 if hot_same_kind(v, &value) {

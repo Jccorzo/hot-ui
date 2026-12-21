@@ -116,7 +116,7 @@ pub fn hot_widget_call(
             _ => return ::std::result::Result::Err(unknown("Label")),
         }),
         NodeKind::Separator(s) => NodeKind::Separator(match m {
-            NodeM::Spacing => s.spacing(hot_f32(a, c, 0)?),
+            NodeM::Spacing => s.spacing(hot_extent(a, c, 0)?),
             NodeM::Horizontal => s.horizontal(),
             NodeM::Vertical => s.vertical(),
             NodeM::Grow => s.grow(hot_f32(a, c, 0)?),
@@ -124,13 +124,13 @@ pub fn hot_widget_call(
             _ => return ::std::result::Result::Err(unknown("Separator")),
         }),
         NodeKind::Spinner(s) => NodeKind::Spinner(match m {
-            NodeM::Size => s.size(hot_f32(a, c, 0)?),
+            NodeM::Size => s.size(hot_extent(a, c, 0)?),
             NodeM::Color => s.color(hot_color(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Spinner")),
         }),
         NodeKind::ProgressBar(p) => NodeKind::ProgressBar(match m {
-            NodeM::DesiredWidth => p.desired_width(hot_f32(a, c, 0)?),
-            NodeM::DesiredHeight => p.desired_height(hot_f32(a, c, 0)?),
+            NodeM::DesiredWidth => p.desired_width(hot_extent(a, c, 0)?),
+            NodeM::DesiredHeight => p.desired_height(hot_extent(a, c, 0)?),
             NodeM::Fill => p.fill(hot_color(a, c, 0)?),
             NodeM::Text => p.text(hot_widget_text(a, c, 0)?),
             NodeM::ShowPercentage => p.show_percentage(),

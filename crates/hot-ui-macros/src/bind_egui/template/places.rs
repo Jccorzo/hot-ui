@@ -514,15 +514,15 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |s| s.suffix(v))
                 }
                 NodeM::MinDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.min_decimals(v))
                 }
                 NodeM::MaxDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.max_decimals(v))
                 }
                 NodeM::FixedDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.fixed_decimals(v))
                 }
                 NodeM::Integer => ::std::boxed::Box::new(|s| s.integer()),
@@ -563,15 +563,15 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.suffix(v))
                 }
                 NodeM::MinDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.min_decimals(v))
                 }
                 NodeM::MaxDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.max_decimals(v))
                 }
                 NodeM::FixedDecimals => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_decimals(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.fixed_decimals(v))
                 }
                 NodeM::UpdateWhileEditing => {

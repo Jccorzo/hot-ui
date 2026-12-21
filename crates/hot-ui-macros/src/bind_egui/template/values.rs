@@ -174,17 +174,17 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         FnM::FontIdNew => {
             n(2)?;
             hot_ui::HotVal::opaque(__egui::FontId::new(
-                hot_f32(args, c, 0)?,
+                hot_text_size(args, c, 0)?,
                 hot_enum(args, c, 1, "FontFamily")?,
             ))
         }
         FnM::FontIdProportional => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::FontId::proportional(hot_f32(args, c, 0)?))
+            hot_ui::HotVal::opaque(__egui::FontId::proportional(hot_text_size(args, c, 0)?))
         }
         FnM::FontIdMonospace => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::FontId::monospace(hot_f32(args, c, 0)?))
+            hot_ui::HotVal::opaque(__egui::FontId::monospace(hot_text_size(args, c, 0)?))
         }
         _ => {
             return ::std::result::Result::Err(format!(
@@ -345,7 +345,7 @@ pub fn hot_value_method(
     if let ::std::option::Option::Some(t) = o.downcast_ref::<__egui::RichText>() {
         let t = t.clone();
         let v = match m {
-            ValM::Size => t.size(hot_f32(args, c, 0)?),
+            ValM::Size => t.size(hot_text_size(args, c, 0)?),
             ValM::ExtraLetterSpacing => t.extra_letter_spacing(hot_f32(args, c, 0)?),
             ValM::LineHeight => {
                 t.line_height(hot_arg(args, c, 0, "an Option<f32>", |h| match h {
