@@ -232,6 +232,10 @@ pub(crate) struct CallDesc {
     pub engine_absent: std::cell::Cell<u64>,
     /// The backend's [`crate::UiBackend::fn_id`] for the path, asked once per backend type.
     pub id: BackendId,
+    /// For a name imported from outside the engine: the path the backend's function is asked
+    /// at, as chosen at a link epoch (plus one) for a backend type.
+    #[allow(clippy::type_complexity)]
+    pub backend_path: std::cell::RefCell<Option<(u64, std::any::TypeId, Option<Rc<[String]>>)>>,
 }
 
 /// A backend's number for a name ([`crate::UiBackend::method_id`],
@@ -292,6 +296,7 @@ impl CallDesc {
             host_absent: Default::default(),
             outside_ok: Default::default(),
             engine_absent: Default::default(),
+            backend_path: Default::default(),
             id: BackendId::default(),
         }
     }

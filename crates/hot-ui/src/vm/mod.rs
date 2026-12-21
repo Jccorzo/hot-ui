@@ -2970,15 +2970,26 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         // An imported name: the backend's function at the path it stands for, or without its
         // leading segments (down to as many as were written), the first the backend lists.
-        let mut asked: &[String] = segs;
+        let mut chosen = None;
         if import.is_some() {
-            let known = self.backend.known_fns();
-            if let Some(cand) = backend_candidates(module, &outside.path, segs.len())
-                .find(|c| known.iter().any(|k| path_is(k, c)))
-            {
-                asked = cand;
-            }
+            let key = (epoch, std::any::TypeId::of::<B>());
+            let cached = match &*desc.backend_path.borrow() {
+                Some((e, t, p)) if (*e, *t) == key => Some(p.clone()),
+                _ => None,
+            };
+            chosen = match cached {
+                Some(p) => p,
+                None => {
+                    let known = self.backend.known_fns();
+                    let p = backend_candidates(module, &outside.path, segs.len())
+                        .find(|c| known.iter().any(|k| path_is(k, c)))
+                        .map(Rc::from);
+                    *desc.backend_path.borrow_mut() = Some((key.0, key.1, p.clone()));
+                    p
+                }
+            };
         }
+        let asked: &[String] = chosen.as_deref().unwrap_or(segs);
         match rt::ctor_call(self, asked, args, span) {
             Err(Flow::Err(mut d)) if d.message.starts_with("unknown function") => {
                 let (message, hint) = unknown_item("function", &segs.join("::"), &near);
