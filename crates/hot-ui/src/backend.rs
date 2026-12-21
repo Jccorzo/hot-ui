@@ -275,6 +275,29 @@ pub trait UiBackend: Clone + 'static {
     /// check a reloaded file before it is used).
     fn known_methods(&self) -> Vec<&'static str>;
 
+    /// The name of the window type in diagnostics ("unknown method `.foo()` on Window"):
+    /// `"Ui"` for a toolkit whose window parameter is its `Ui`. The default is `"Window"`.
+    fn window_type_name(&self) -> &'static str {
+        "Window"
+    }
+
+    /// The name of the app context type in diagnostics. The default is `"App context"`.
+    fn cx_type_name(&self) -> &'static str {
+        "App context"
+    }
+
+    /// The methods of the window, for the "did you mean" hint of a window method the backend
+    /// does not have: only these are offered. `None` (the default) offers
+    /// [`UiBackend::known_methods`] and the built-in methods, as before.
+    fn known_window_methods(&self) -> Option<Vec<&'static str>> {
+        None
+    }
+
+    /// The methods of the app context, as [`UiBackend::known_window_methods`].
+    fn known_cx_methods(&self) -> Option<Vec<&'static str>> {
+        None
+    }
+
     /// Every function path the backend knows, joined with `::` (`div`, `Button::new`).
     fn known_fns(&self) -> Vec<&'static str> {
         Vec::new()

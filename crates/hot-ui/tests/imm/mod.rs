@@ -19,6 +19,7 @@
 //! - Backend paths: `kit::Color::RED` and `Color::RED` (the text `"red"`), and the function
 //!   `kit::scale(f64)` (twice its argument), which `known_fns` lists; `kit::Knob::new` is
 //!   `Knob::new`.
+//! - The window is named `Ui` in messages, and only its own methods are near misses.
 //! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
 //!   text, `start end inclusive`.
 
@@ -253,6 +254,24 @@ impl UiBackend for Imm {
             ["kit", "Color", "RED"] | ["Color", "RED"] => Some(RtVal::Data(HotVal::str("red"))),
             _ => None,
         }
+    }
+
+    fn window_type_name(&self) -> &'static str {
+        "Ui"
+    }
+
+    fn known_window_methods(&self) -> Option<Vec<&'static str>> {
+        Some(vec![
+            "checkbox",
+            "text",
+            "add",
+            "group",
+            "label",
+            "edit",
+            "scope",
+            "scope_quiet",
+            "bounds",
+        ])
     }
 
     fn known_fns(&self) -> Vec<&'static str> {

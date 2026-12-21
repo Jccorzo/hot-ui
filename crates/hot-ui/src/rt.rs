@@ -708,11 +708,22 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     drop(ctx);
     match out {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => rt.err_hint(
-            span,
-            format!("unknown method `.{method}()` on Window"),
-            rt.method_hint(method),
-        ),
+        Ok(None) => {
+            let hint = match backend.known_window_methods() {
+                Some(names) => {
+                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
+                }
+                None => rt.method_hint(method),
+            };
+            rt.err_hint(
+                span,
+                format!(
+                    "unknown method `.{method}()` on {}",
+                    backend.window_type_name()
+                ),
+                hint,
+            )
+        }
         Err(m) => rt.err(span, m),
     }
 }
@@ -733,11 +744,19 @@ pub(crate) fn eval_cx_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     drop(ctx);
     match out {
         Ok(Some(v)) => Ok(v),
-        Ok(None) => rt.err_hint(
-            span,
-            format!("unknown method `.{method}()` on App context"),
-            rt.method_hint(method),
-        ),
+        Ok(None) => {
+            let hint = match backend.known_cx_methods() {
+                Some(names) => {
+                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
+                }
+                None => rt.method_hint(method),
+            };
+            rt.err_hint(
+                span,
+                format!("unknown method `.{method}()` on {}", backend.cx_type_name()),
+                hint,
+            )
+        }
         Err(m) => rt.err(span, m),
     }
 }

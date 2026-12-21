@@ -85,3 +85,12 @@ pub fn f(ui: &mut Ui) -> i64 { make() }
         d.message
     );
 }
+
+#[test]
+fn an_unknown_window_method_names_the_window_type_and_its_own_methods() {
+    let d = run(r#"pub fn f(ui: &mut Ui) { ui.columns(2); }"#).unwrap_err();
+    assert_eq!(d.message, "unknown method `.columns()` on Ui");
+    assert_eq!(d.hint, None);
+    let d = run(r#"pub fn f(ui: &mut Ui) { ui.labl("x"); }"#).unwrap_err();
+    assert_eq!(d.hint.as_deref(), Some("Did you mean '.label()'?"));
+}
