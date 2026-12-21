@@ -13,6 +13,9 @@
 //! - `bump(&mut i64)` (a host table function): adds one.
 //! - `ui.edit(|v| ..)`: calls the closure with a place of its own holding 1 and logs what the
 //!   closure left in it.
+//! - `ui.scope(|ui| ..)`: runs the closure at once as part of the run
+//!   (`Ctx::call_closure_in_run`) and passes its error on; `ui.scope_quiet(|ui| ..)` does the
+//!   same but drops the error and returns `()`.
 //! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
 //!   text, `start end inclusive`.
 
@@ -177,6 +180,16 @@ impl UiBackend for Imm {
                     return Err("`group` expects a closure".into());
                 };
                 ctx.call_closure(&c, vec![RtVal::Window]).map(Some)
+            }
+            "scope" | "scope_quiet" => {
+                let Some(RtVal::Closure(c)) = args.pop() else {
+                    return Err("`scope` expects a closure".into());
+                };
+                let out = ctx.call_closure_in_run(&c, vec![RtVal::Window]);
+                if method == "scope_quiet" {
+                    return unit;
+                }
+                out.map(Some)
             }
             "bounds" => Ok(Some(RtVal::Data(HotVal::str(bounds(args.first())?)))),
             "label" => {

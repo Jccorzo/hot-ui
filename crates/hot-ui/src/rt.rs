@@ -4,7 +4,7 @@
 //! An engine provides a [`Runtime`] (its diagnostics, limit checks and closure calls) and gets the
 //! same behaviour, the same messages and the same limits as the other.
 
-use crate::backend::{Ctx, HotClosure, RtVal, UiBackend};
+use crate::backend::{HotClosure, RtVal, UiBackend};
 use crate::diag::{closest_match, BinOp, HotDiagnostic, Span};
 use crate::engine::OutsideItem;
 use crate::fmtspec::FmtArg;
@@ -153,7 +153,7 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// The backend of the run.
     fn backend(&self) -> &'a B;
     /// The window and app context of the run.
-    fn ctx(&mut self) -> Ctx<'_, B>;
+    fn ctx(&mut self) -> crate::vm::nested::HostCtx<'_, B>;
     /// The slots the running view was given, when it was given any.
     fn slots(&mut self) -> Option<&mut HotSlots<B::Element>>;
     /// Whether `cx.notify()` ran since the flag was last reset.
@@ -416,6 +416,7 @@ pub(crate) fn ctor_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     } else {
         Ok(None)
     };
+    drop(ctx);
     match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => {
@@ -668,7 +669,9 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
     let backend = rt.backend();
     let mut ctx = rt.ctx();
-    match backend.window_method(method, args, &mut ctx) {
+    let out = backend.window_method(method, args, &mut ctx);
+    drop(ctx);
+    match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => rt.err_hint(
             span,
@@ -691,7 +694,9 @@ pub(crate) fn eval_cx_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     }
     let backend = rt.backend();
     let mut ctx = rt.ctx();
-    match backend.cx_method(method, args, &mut ctx) {
+    let out = backend.cx_method(method, args, &mut ctx);
+    drop(ctx);
+    match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => rt.err_hint(
             span,
@@ -1774,9 +1779,9 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     if let Some(host_meth) = backend.host().method_for(&val) {
         if rt.outside_allows(OutsideItem::HostMethod { type_name, method }) {
             let mut ctx = rt.ctx();
-            if let Some(res) = host_meth(&val, method, args, &mut ctx)
-                .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-            {
+            let out = host_meth(&val, method, args, &mut ctx);
+            drop(ctx);
+            if let Some(res) = out.map_err(|m| Flow::Err(rt.diag(span, m, None)))? {
                 return Ok(res);
             }
         }
@@ -1791,10 +1796,9 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     if rt.outside_allows(OutsideItem::ValueMethod { type_name, method }) {
         let backend = rt.backend();
         let mut ctx = rt.ctx();
-        if let Some(res) = backend
-            .value_method(&val, method, args, &mut ctx)
-            .map_err(|m| Flow::Err(rt.diag(span, m, None)))?
-        {
+        let out = backend.value_method(&val, method, args, &mut ctx);
+        drop(ctx);
+        if let Some(res) = out.map_err(|m| Flow::Err(rt.diag(span, m, None)))? {
             return Ok(res);
         }
     }

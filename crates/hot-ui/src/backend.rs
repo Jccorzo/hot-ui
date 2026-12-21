@@ -343,6 +343,47 @@ impl<'a, B: UiBackend> Ctx<'a, B> {
     }
 }
 
+impl<'a, B: UiBackend> Ctx<'a, B> {
+    /// Calls an interpreted closure at once, as part of the run that made this host call (a
+    /// container's `|ui| ..` body): see [`call_closure_in_run`].
+    pub fn call_closure_in_run(
+        &mut self,
+        closure: &HotClosure<B>,
+        args: Vec<RtVal<B>>,
+    ) -> Result<RtVal<B>, String> {
+        call_closure_in_run(
+            self.backend,
+            closure,
+            args,
+            self.window.as_deref_mut(),
+            self.cx,
+        )
+    }
+}
+
+/// Calls an interpreted closure at once, as part of the run whose host call is running it (the
+/// body of a container, `ui.horizontal(|ui| ..)`), with `window` and `cx`.
+///
+/// The closure goes on from the run: from its call depth and the native stack it has used
+/// ([`crate::EvalLimits::max_call_depth`]), and it draws on the run's fuel. When it fails, the
+/// `Err` is the diagnostic as one line, and nothing is recorded: the host returns an error
+/// (any `Err`; or it goes on, and the run stops at its next fuel check, a call or a loop
+/// iteration, or at its end) and the run fails with the
+/// closure's own diagnostic (its file, line, column, message and hint), reported once, as the
+/// run's failure.
+///
+/// Called outside a host call of a run (from a listener after the run), it is
+/// [`invoke_event_closure`]: one callback run, whose failure is recorded.
+pub fn call_closure_in_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, String> {
+    crate::vm::call_closure_in_run(backend, closure, args, window, cx)
+}
+
 /// An interpreted closure: its compiled body, the version of the module it was created in, and
 /// its captured values.
 pub struct HotClosure<B: UiBackend> {

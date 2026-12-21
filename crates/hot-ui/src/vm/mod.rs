@@ -16,6 +16,7 @@
 
 pub mod coro;
 pub(crate) mod link;
+pub(crate) mod nested;
 #[doc(hidden)]
 pub mod op;
 pub(crate) mod slot;
@@ -48,6 +49,7 @@ use crate::slots::HotSlots;
 use crate::text::{self, Bounded, Sink, Stop};
 use crate::types::TypeRegistry;
 use crate::value::{EnumFields, HotVal, StructVal};
+use nested::HostCtx;
 use op::{a_of, bx_of, op_of, Op};
 
 /// How much native stack nested runs (closures called by builtin methods) may use.
@@ -529,6 +531,8 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     cell_stash: Vec<(usize, Option<slot::Cell<B>>)>,
     /// Whether the arguments on top of the stack are, or may hold, places.
     arg_places: ArgPlaces,
+    /// A run nested in one of this run's host calls failed with this: the run fails with it.
+    nested_fail: Cell<Option<Box<HotDiagnostic>>>,
 }
 
 /// What the arguments of the call about to be made have to do with places.
@@ -589,6 +593,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             _copies: nest::CopyCount::start(),
             cell_stash: Vec::new(),
             arg_places: ArgPlaces::None,
+            nested_fail: Cell::new(None),
         }
     }
 
@@ -646,6 +651,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     fn mk_diag(&self, span: Span, msg: impl Into<String>, hint: Option<String>) -> HotDiagnostic {
+        if let Some(d) = self.nested_fail.take() {
+            return *d;
+        }
         HotDiagnostic {
             file: self.cur_file().to_path_buf(),
             line: span.line,
@@ -660,6 +668,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     fn limit(&self, e: HotEvalError) -> Flow {
+        if let Some(d) = self.nested_fail.take() {
+            return Flow::Err(*d);
+        }
         Flow::Err(e.to_diagnostic(&self.cur_file()))
     }
 
@@ -1113,6 +1124,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
+    /// The end of a run: a run nested in one of its host calls that failed while the host went
+    /// on fails the run, with its own diagnostic.
+    fn settle(&self, res: EResult<RtVal<B>>) -> EResult<RtVal<B>> {
+        match (res, self.nested_fail.take()) {
+            (Err(Flow::Suspend(f)), None) => Err(Flow::Suspend(f)),
+            (res, None) => res,
+            (_, Some(d)) => Err(Flow::Err(*d)),
+        }
+    }
+
     /// Runs a closure to completion from native code (a builtin method or a backend callback).
     fn run_closure_nested(
         &mut self,
@@ -1431,13 +1452,25 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 window,
                                 cx,
                                 backend,
+                                fuel,
+                                kind,
+                                depth,
+                                stack_base,
+                                nested_fail,
                                 ..
                             } = self;
-                            let mut ctx = Ctx {
-                                window: window.as_deref_mut(),
-                                cx: &mut **cx,
-                                backend: *backend,
-                            };
+                            let mut ctx = HostCtx::new(
+                                Ctx {
+                                    window: window.as_deref_mut(),
+                                    cx: &mut **cx,
+                                    backend: *backend,
+                                },
+                                fuel,
+                                *kind,
+                                *depth,
+                                *stack_base,
+                                nested_fail,
+                            );
                             let id = desc.id.get::<B>(|| backend.fn_id(&desc.path));
                             let out = backend.fn_call(
                                 &desc.path,
@@ -1445,6 +1478,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 &mut Args::slots(&mut stack[at..]),
                                 &mut ctx,
                             );
+                            drop(ctx);
                             self.stack.truncate(at);
                             match out {
                                 Ok(Some(v)) => {
@@ -1526,25 +1560,39 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 window,
                                 cx,
                                 backend,
+                                fuel,
+                                kind,
+                                depth,
+                                stack_base,
+                                nested_fail,
                                 ..
                             } = self;
                             let (recv, rest) = stack.split_at_mut(recv_ix + 1);
                             let Slot::Node(node) = &mut recv[recv_ix] else {
                                 unreachable!("checked above")
                             };
-                            let mut ctx = Ctx {
-                                window: window.as_deref_mut(),
-                                cx: &mut **cx,
-                                backend: *backend,
-                            };
+                            let mut ctx = HostCtx::new(
+                                Ctx {
+                                    window: window.as_deref_mut(),
+                                    cx: &mut **cx,
+                                    backend: *backend,
+                                },
+                                fuel,
+                                *kind,
+                                *depth,
+                                *stack_base,
+                                nested_fail,
+                            );
                             let id = desc.id.get::<B>(|| backend.method_id(&desc.name));
-                            match backend.node_call(
+                            let out = backend.node_call(
                                 node,
                                 &desc.name,
                                 id,
                                 &mut Args::slots(rest),
                                 &mut ctx,
-                            ) {
+                            );
+                            drop(ctx);
+                            match out {
                                 Ok(NodeCall::Applied) => {
                                     self.stack.truncate(recv_ix + 1);
                                     self.in_place_hits += 1;
@@ -1987,17 +2035,31 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             window,
                             cx,
                             backend,
+                            fuel,
+                            kind,
+                            depth,
+                            stack_base,
+                            nested_fail,
                             ..
                         } = self;
                         let Some(Slot::Node(node)) = stack.last_mut() else {
                             unreachable!("checked above")
                         };
-                        let mut ctx = Ctx {
-                            window: window.as_deref_mut(),
-                            cx: &mut **cx,
-                            backend: *backend,
-                        };
-                        match backend.apply_style_batch(node, &f.batch, &mut ctx) {
+                        let mut ctx = HostCtx::new(
+                            Ctx {
+                                window: window.as_deref_mut(),
+                                cx: &mut **cx,
+                                backend: *backend,
+                            },
+                            fuel,
+                            *kind,
+                            *depth,
+                            *stack_base,
+                            nested_fail,
+                        );
+                        let out = backend.apply_style_batch(node, &f.batch, &mut ctx);
+                        drop(ctx);
+                        match out {
                             Ok(true) => {
                                 self.fused += u64::from(f.calls);
                                 self.batches += 1;
@@ -2763,7 +2825,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         if let Some(f) = self.backend.host().exact_function_in(segs, vis) {
             let mut ctx = self.ctx_now();
-            return f(args, &mut ctx)
+            let out = f(args, &mut ctx);
+            drop(ctx);
+            return out
                 .map(CallOut::Value)
                 .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
         }
@@ -2782,7 +2846,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         {
             HostLookup::Found(f) => {
                 let mut ctx = self.ctx_now();
-                return f(args, &mut ctx)
+                let out = f(args, &mut ctx);
+                drop(ctx);
+                return out
                     .map(CallOut::Value)
                     .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
             }
@@ -2798,7 +2864,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             match self.backend.host().lookup_fn(&path, false, vis) {
                 HostLookup::Found(f) => {
                     let mut ctx = self.ctx_now();
-                    return f(args, &mut ctx)
+                    let out = f(args, &mut ctx);
+                    drop(ctx);
+                    return out
                         .map(CallOut::Value)
                         .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
                 }
@@ -3040,12 +3108,32 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
-    fn ctx_now(&mut self) -> Ctx<'_, B> {
-        Ctx {
-            window: self.window.as_deref_mut(),
-            cx: self.cx,
-            backend: self.backend,
-        }
+    /// The context of a host call (see [`nested::HostCtx`]).
+    #[inline]
+    fn ctx_now(&mut self) -> HostCtx<'_, B> {
+        let Vm {
+            window,
+            cx,
+            backend,
+            fuel,
+            kind,
+            depth,
+            stack_base,
+            nested_fail,
+            ..
+        } = self;
+        HostCtx::new(
+            Ctx {
+                window: window.as_deref_mut(),
+                cx: &mut **cx,
+                backend: *backend,
+            },
+            fuel,
+            *kind,
+            *depth,
+            *stack_base,
+            nested_fail,
+        )
     }
 
     // ---- values ----
@@ -3576,9 +3664,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.node_calls += 1;
                 let backend = self.backend;
                 let mut ctx = self.ctx_now();
-                backend
-                    .node_method(node, method, args, &mut ctx)
-                    .map_err(|msg| self.node_method_error(span, method, msg))
+                let out = backend.node_method(node, method, args, &mut ctx);
+                drop(ctx);
+                out.map_err(|msg| self.node_method_error(span, method, msg))
             }
             RtVal::Element(_) if method == "into_any_element" || method == "into" => Ok(recv),
             RtVal::Element(_) => Err(Flow::Err(self.mk_diag(
@@ -3788,9 +3876,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         };
         let mut ctx = self.ctx_now();
         let backend = ctx.backend;
-        backend
-            .spawn(task, &mut ctx)
-            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
+        let out = backend.spawn(task, &mut ctx);
+        drop(ctx);
+        out.map_err(|m| Flow::Err(self.mk_diag(span, m, None)))?;
         Ok(RtVal::Data(HotVal::Unit))
     }
 
@@ -4494,7 +4582,7 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
         self.backend
     }
 
-    fn ctx(&mut self) -> Ctx<'_, B> {
+    fn ctx(&mut self) -> HostCtx<'_, B> {
         self.ctx_now()
     }
 
@@ -4702,6 +4790,7 @@ pub(crate) fn run_fn<B: UiBackend>(
         extra,
     });
     let res = vm.run();
+    let res = vm.settle(res);
     let span = vm
         .frames
         .last()
@@ -4752,6 +4841,7 @@ pub(crate) fn call_closure<B: UiBackend>(
         vm.arg_places = ArgPlaces::Adopt;
     }
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
+    let res = vm.settle(res);
     vm.finish();
     let d = match res {
         Ok(v) => return Ok(v),
@@ -4760,6 +4850,53 @@ pub(crate) fn call_closure<B: UiBackend>(
     };
     module.record_error(&d);
     Err(d.one_line())
+}
+
+/// Calls a VM closure from a host call of a run, as part of that run (see
+/// [`crate::Ctx::call_closure_in_run`]); outside a host call, as [`call_closure`] does.
+pub(crate) fn call_closure_in_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) -> Result<RtVal<B>, String> {
+    let Some(link) = nested::current() else {
+        return call_closure(backend, closure, args, window, cx);
+    };
+    let c = &closure.inner;
+    let module = c.module.clone();
+    let span = c.proto.span;
+    let mut vm = Vm::new(
+        backend,
+        module.limits(),
+        link.kind,
+        module.file.clone(),
+        None,
+        window,
+        cx,
+    );
+    vm.fuel = link.fuel;
+    vm.depth = link.depth;
+    vm.stack_base = link.stack_base;
+    if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
+        vm.arg_places = ArgPlaces::Adopt;
+    }
+    let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
+    let res = vm.settle(res);
+    let fuel = vm.fuel;
+    vm.finish();
+    let d = match res {
+        Ok(v) => {
+            nested::nested_done(link, fuel, None);
+            return Ok(v);
+        }
+        Err(Flow::Err(d)) => d,
+        Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
+    };
+    let line = d.one_line();
+    nested::nested_done(link, fuel, Some(d));
+    Err(line)
 }
 
 /// The stacks of a suspended task (see [`coro::HotTask`]).
@@ -4835,6 +4972,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
             vm.resume_task(input, span)
         }
     };
+    let res = vm.settle(res);
     let out = match res {
         Ok(v) => StepOut::Done(v),
         Err(Flow::Err(d)) => StepOut::Failed(d),
