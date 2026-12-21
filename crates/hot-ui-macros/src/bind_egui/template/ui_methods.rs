@@ -289,8 +289,8 @@ pub fn hot_ui_method(
             n(1)?;
             let (id, rect) = ui.allocate_space(hot_size2(a, c, 0)?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
-                hot_ui::HotVal::opaque(id),
-                hot_ui::HotVal::opaque(rect),
+                hot_val(id),
+                hot_val(rect),
             ])))
         }
         UiM::AllocateExactSize => {
@@ -298,8 +298,8 @@ pub fn hot_ui_method(
             let (rect, r) =
                 ui.allocate_exact_size(hot_size2(a, c, 0)?, hot_opaque(a, c, 1, "a Sense")?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
-                hot_ui::HotVal::opaque(rect),
-                hot_ui::HotVal::opaque(r),
+                hot_val(rect),
+                hot_val(r),
             ])))
         }
         UiM::AllocateResponse => {

@@ -72,7 +72,6 @@ impl EguiBackend {
             .map(|g| g.clone())
             .unwrap_or_default();
         let mut table = hot_ui::HostTable::new();
-        hot_register_paths(&mut table);
         for setup in setups.iter() {
             setup(&mut table);
         }
@@ -86,8 +85,7 @@ impl EguiBackend {
     }
 
     /// A backend with the given host table (no registered setups).
-    pub fn with_host(mut host: hot_ui::HostTable<EguiBackend>) -> Self {
-        hot_register_paths(&mut host);
+    pub fn with_host(host: hot_ui::HostTable<EguiBackend>) -> Self {
         EguiBackend {
             host: ::std::rc::Rc::new(host),
             states: ::std::default::Default::default(),
@@ -153,9 +151,12 @@ pub fn hot_split_ctx<'c, 'a>(
 }
 
 /// Runs the interpreted closure `closure` (`|ui| ..`) against `ui` (the child `Ui` egui hands
-/// the Rust closure), as one callback run. Returns the closure's value as data; a failure is
-/// kept in `err` (the first one) and gives `()`, so egui finishes the container it is in and
-/// the caller reports the error after.
+/// the Rust closure), as part of the run that called the container
+/// (`hot_ui::call_closure_in_run`: its call depth, native stack and fuel). Returns the
+/// closure's value as data; a failure is kept in `err` (the first one; later closures of the
+/// same call do not run) and gives `()`, so egui finishes the container it is in, and the
+/// caller returns the error after ([`hot_after_closure`]): the run then fails with the
+/// closure's own diagnostic.
 pub fn hot_run_ui_closure(
     backend: &EguiBackend,
     closure: &hot_ui::HotClosure<EguiBackend>,
@@ -166,20 +167,12 @@ pub fn hot_run_ui_closure(
     if err.is_some() {
         return hot_ui::HotVal::Unit;
     }
-    let _nest = match HotNestGuard::enter() {
-        ::std::result::Result::Ok(g) => g,
-        ::std::result::Result::Err(e) => {
-            *err = ::std::option::Option::Some(e);
-            return hot_ui::HotVal::Unit;
-        }
-    };
     let args = if closure.arity() == 0 {
         ::std::vec::Vec::new()
     } else {
         vec![hot_ui::RtVal::Window]
     };
-    match hot_ui::invoke_event_closure(backend, closure, args, ::std::option::Option::Some(ui), cx)
-    {
+    match hot_ui::call_closure_in_run(backend, closure, args, ::std::option::Option::Some(ui), cx) {
         ::std::result::Result::Ok(v) => match v.into_hot() {
             ::std::result::Result::Ok(h) => h,
             ::std::result::Result::Err(other) => {
@@ -191,72 +184,9 @@ pub fn hot_run_ui_closure(
             }
         },
         ::std::result::Result::Err(e) => {
-            // A closure nested in this one failed first: its message, with its location, is the
-            // one to report, not the chain of the calls it failed through.
-            let msg = HOT_INNER_ERR.with(|m| m.take()).unwrap_or(e);
-            if _nest.0 > 0 {
-                HOT_INNER_ERR.with(|m| m.replace(::std::option::Option::Some(msg.clone())));
-            }
-            *err = ::std::option::Option::Some(msg);
+            *err = ::std::option::Option::Some(e);
             hot_ui::HotVal::Unit
         }
-    }
-}
-
-/// The native stack nested `|ui| ..` closures may use, from the first one's entry, in bytes.
-///
-/// Each closure runs on a fresh interpreter run, and the engine bounds the stack of each run on
-/// its own, so a view that nests closures deeply (a recursive tree of `ui.collapsing`) would
-/// otherwise overflow the thread's stack. Past this, the closure fails with a diagnostic.
-pub const HOT_CLOSURE_STACK_BYTES: usize = 1024 * 1024;
-
-::std::thread_local! {
-    /// (closures entered and not left, the stack address at the outermost one's entry).
-    static HOT_NEST: ::std::cell::Cell<(usize, usize)> = const { ::std::cell::Cell::new((0, 0)) };
-}
-
-::std::thread_local! {
-    /// The message of the innermost nested closure that failed, while the closures around it
-    /// unwind.
-    static HOT_INNER_ERR: ::std::cell::RefCell<::std::option::Option<::std::string::String>> =
-        const { ::std::cell::RefCell::new(::std::option::Option::None) };
-}
-
-/// The address of a local of the caller's frame: where the stack is now.
-#[inline(never)]
-fn hot_stack_here() -> usize {
-    let marker = 0u8;
-    ::std::hint::black_box(&marker) as *const u8 as usize
-}
-
-/// One `|ui| ..` closure entered: counts the nesting, and refuses past
-/// [`HOT_CLOSURE_STACK_BYTES`].
-pub struct HotNestGuard(usize, usize);
-
-impl HotNestGuard {
-    /// Enters one closure, or explains why it cannot.
-    pub fn enter() -> ::std::result::Result<Self, ::std::string::String> {
-        let (depth, base) = HOT_NEST.with(::std::cell::Cell::get);
-        let here = hot_stack_here();
-        let start = if depth == 0 { here } else { base };
-        let used = start.abs_diff(here);
-        if used > HOT_CLOSURE_STACK_BYTES {
-            return ::std::result::Result::Err(format!(
-                "`|ui| ..` closures nest too deep: {depth} levels use {} KiB of stack, past \
-                 the egui bridge's {} KiB (an unbounded recursion through `ui.scope`, \
-                 `ui.collapsing` and the like?)",
-                used / 1024,
-                HOT_CLOSURE_STACK_BYTES / 1024
-            ));
-        }
-        HOT_NEST.with(|n| n.set((depth + 1, start)));
-        ::std::result::Result::Ok(HotNestGuard(depth, base))
-    }
-}
-
-impl ::std::ops::Drop for HotNestGuard {
-    fn drop(&mut self) {
-        HOT_NEST.with(|n| n.set((self.0, self.1)));
     }
 }
 
@@ -519,6 +449,14 @@ impl hot_ui::UiBackend for EguiBackend {
 
     fn known_fns(&self) -> ::std::vec::Vec<&'static str> {
         hot_egui_known_fns()
+    }
+
+    fn window_type_name(&self) -> &'static str {
+        "Ui"
+    }
+
+    fn known_window_methods(&self) -> ::std::option::Option<::std::vec::Vec<&'static str>> {
+        ::std::option::Option::Some(UiM::NAMES.to_vec())
     }
 
     fn node_type_name(&self, node: &Self::Node) -> ::std::option::Option<::std::string::String> {

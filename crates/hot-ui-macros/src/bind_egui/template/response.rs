@@ -280,25 +280,23 @@ pub fn hot_response_field(
 ) -> ::std::option::Option<hot_ui::HotVal> {
     if let ::std::option::Option::Some(r) = o.downcast_ref::<__egui::Response>() {
         return match field {
-            "rect" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.rect)),
-            "interact_rect" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.interact_rect)),
-            "id" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.id)),
-            "sense" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.sense)),
+            "rect" => ::std::option::Option::Some(hot_val(r.rect)),
+            "interact_rect" => ::std::option::Option::Some(hot_val(r.interact_rect)),
+            "id" => ::std::option::Option::Some(hot_val(r.id)),
+            "sense" => ::std::option::Option::Some(hot_val(r.sense)),
             _ => ::std::option::Option::None,
         };
     }
     if let ::std::option::Option::Some(r) = o.downcast_ref::<InnerResponse>() {
         return match field {
             "inner" => ::std::option::Option::Some(r.inner.clone()),
-            "response" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.response.clone())),
+            "response" => ::std::option::Option::Some(hot_val(r.response.clone())),
             _ => ::std::option::Option::None,
         };
     }
     if let ::std::option::Option::Some(r) = o.downcast_ref::<CollapsingResponse>() {
         return match field {
-            "header_response" => {
-                ::std::option::Option::Some(hot_ui::HotVal::opaque(r.header_response.clone()))
-            }
+            "header_response" => ::std::option::Option::Some(hot_val(r.header_response.clone())),
             "body_response" => ::std::option::Option::Some(hot_opt_opaque(r.body_response.clone())),
             "body_returned" => ::std::option::Option::Some(match &r.body_returned {
                 ::std::option::Option::Some(v) => hot_ui::HotVal::some(v.clone()),
@@ -311,9 +309,9 @@ pub fn hot_response_field(
     if let ::std::option::Option::Some(r) = o.downcast_ref::<ModalResponse>() {
         return match field {
             "inner" => ::std::option::Option::Some(r.inner.clone()),
-            "response" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.response.clone())),
+            "response" => ::std::option::Option::Some(hot_val(r.response.clone())),
             "backdrop_response" => {
-                ::std::option::Option::Some(hot_ui::HotVal::opaque(r.backdrop_response.clone()))
+                ::std::option::Option::Some(hot_val(r.backdrop_response.clone()))
             }
             _ => ::std::option::Option::None,
         };
@@ -321,9 +319,9 @@ pub fn hot_response_field(
     if let ::std::option::Option::Some(r) = o.downcast_ref::<ScrollAreaOutput>() {
         return match field {
             "inner" => ::std::option::Option::Some(r.inner.clone()),
-            "id" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.id)),
-            "content_size" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.content_size)),
-            "inner_rect" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.inner_rect)),
+            "id" => ::std::option::Option::Some(hot_val(r.id)),
+            "content_size" => ::std::option::Option::Some(hot_val(r.content_size)),
+            "inner_rect" => ::std::option::Option::Some(hot_val(r.inner_rect)),
             _ => ::std::option::Option::None,
         };
     }

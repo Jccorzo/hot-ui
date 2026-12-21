@@ -28,14 +28,7 @@ pub fn list(ui: &mut egui::Ui, list: &mut List) {
         });
     }
     if let Some(i) = remove {
-        // Not `list.items.remove(i)`: the engine has no `Vec::remove` yet.
-        list.items = list
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, item)| item.clone())
-            .collect();
+        list.items.remove(i);
     }
     ui.label(format!("{} items", list.items.len()));
 }

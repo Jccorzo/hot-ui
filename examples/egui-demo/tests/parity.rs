@@ -138,6 +138,21 @@ fn responses() {
 }
 
 #[test]
+fn values_print_as_compiled() {
+    let (a, b) = parity(
+        &frames(1),
+        views::responses::formatted,
+        "views::responses",
+        "formatted",
+        vec![],
+    );
+    assert_eq!(a.iter().map(HotVal::str).collect::<Vec<_>>(), b);
+    // Printed by the values' own `Debug` and `Display`, not as `<type name>`.
+    assert!(!a[0].contains('<'), "{}", a[0]);
+    assert!(a[0].contains("[1.5 -2.0]"), "{}", a[0]);
+}
+
+#[test]
 fn bench_rows_view() {
     let (a, b) = parity(
         &frames(2),

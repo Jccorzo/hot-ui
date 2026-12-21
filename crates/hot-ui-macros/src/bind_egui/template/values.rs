@@ -19,15 +19,15 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
     let v = match f {
         FnM::RichTextNew => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::RichText::new(hot_string(args, c, 0)?))
+            hot_val(__egui::RichText::new(hot_string(args, c, 0)?))
         }
         FnM::WidgetTextFrom => {
             n(1)?;
-            hot_ui::HotVal::opaque(hot_widget_text(args, c, 0)?)
+            hot_val(hot_widget_text(args, c, 0)?)
         }
         FnM::Color32FromRgb => {
             n(3)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_rgb(
+            hot_val(__egui::Color32::from_rgb(
                 hot_u8(args, c, 0)?,
                 hot_u8(args, c, 1)?,
                 hot_u8(args, c, 2)?,
@@ -35,7 +35,7 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::Color32FromRgba => {
             n(4)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_rgba_unmultiplied(
+            hot_val(__egui::Color32::from_rgba_unmultiplied(
                 hot_u8(args, c, 0)?,
                 hot_u8(args, c, 1)?,
                 hot_u8(args, c, 2)?,
@@ -44,7 +44,7 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::Color32FromRgbaPremultiplied => {
             n(4)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_rgba_premultiplied(
+            hot_val(__egui::Color32::from_rgba_premultiplied(
                 hot_u8(args, c, 0)?,
                 hot_u8(args, c, 1)?,
                 hot_u8(args, c, 2)?,
@@ -53,20 +53,20 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::Color32FromGray => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_gray(hot_u8(args, c, 0)?))
+            hot_val(__egui::Color32::from_gray(hot_u8(args, c, 0)?))
         }
         FnM::Color32FromBlackAlpha => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_black_alpha(hot_u8(args, c, 0)?))
+            hot_val(__egui::Color32::from_black_alpha(hot_u8(args, c, 0)?))
         }
         FnM::Color32FromWhiteAlpha => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Color32::from_white_alpha(hot_u8(args, c, 0)?))
+            hot_val(__egui::Color32::from_white_alpha(hot_u8(args, c, 0)?))
         }
         FnM::Color32FromHex => {
             n(1)?;
             match __egui::Color32::from_hex(&hot_string(args, c, 0)?) {
-                ::std::result::Result::Ok(col) => hot_result(true, hot_ui::HotVal::opaque(col)),
+                ::std::result::Result::Ok(col) => hot_result(true, hot_val(col)),
                 ::std::result::Result::Err(e) => {
                     hot_result(false, hot_ui::HotVal::str(format!("{e:?}")))
                 }
@@ -74,58 +74,58 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::Vec2New | FnM::Vec2Fn => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::vec2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
+            hot_val(__egui::vec2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
         }
         FnM::Vec2Splat => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Vec2::splat(hot_f32(args, c, 0)?))
+            hot_val(__egui::Vec2::splat(hot_f32(args, c, 0)?))
         }
         FnM::Pos2New | FnM::Pos2Fn => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::pos2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
+            hot_val(__egui::pos2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
         }
         FnM::RectFromMinMax => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::Rect::from_min_max(
+            hot_val(__egui::Rect::from_min_max(
                 hot_pos2(args, c, 0)?,
                 hot_pos2(args, c, 1)?,
             ))
         }
         FnM::RectFromMinSize => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::Rect::from_min_size(
+            hot_val(__egui::Rect::from_min_size(
                 hot_pos2(args, c, 0)?,
                 hot_vec2(args, c, 1)?,
             ))
         }
         FnM::RectFromCenterSize => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::Rect::from_center_size(
+            hot_val(__egui::Rect::from_center_size(
                 hot_pos2(args, c, 0)?,
                 hot_vec2(args, c, 1)?,
             ))
         }
         FnM::StrokeNew => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::Stroke::new(
+            hot_val(__egui::Stroke::new(
                 hot_f32(args, c, 0)?,
                 hot_color(args, c, 1)?,
             ))
         }
         FnM::MarginSame => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Margin::same(hot_i8(args, c, 0)?))
+            hot_val(__egui::Margin::same(hot_i8(args, c, 0)?))
         }
         FnM::MarginSymmetric => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::Margin::symmetric(
+            hot_val(__egui::Margin::symmetric(
                 hot_i8(args, c, 0)?,
                 hot_i8(args, c, 1)?,
             ))
         }
         FnM::CornerRadiusSame => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::CornerRadius::same(hot_u8(args, c, 0)?))
+            hot_val(__egui::CornerRadius::same(hot_u8(args, c, 0)?))
         }
         FnM::LayoutLeftToRight
         | FnM::LayoutRightToLeft
@@ -134,7 +134,7 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         | FnM::LayoutBottomUp => {
             n(1)?;
             let align: __egui::Align = hot_enum(args, c, 0, "Align")?;
-            hot_ui::HotVal::opaque(match f {
+            hot_val(match f {
                 FnM::LayoutLeftToRight => __egui::Layout::left_to_right(align),
                 FnM::LayoutRightToLeft => __egui::Layout::right_to_left(align),
                 FnM::LayoutTopDown => __egui::Layout::top_down(align),
@@ -144,7 +144,7 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::LayoutCenteredAndJustified => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Layout::centered_and_justified(hot_enum(
+            hot_val(__egui::Layout::centered_and_justified(hot_enum(
                 args,
                 c,
                 0,
@@ -153,38 +153,38 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::SenseHover => {
             n(0)?;
-            hot_ui::HotVal::opaque(__egui::Sense::hover())
+            hot_val(__egui::Sense::hover())
         }
         FnM::SenseClick => {
             n(0)?;
-            hot_ui::HotVal::opaque(__egui::Sense::click())
+            hot_val(__egui::Sense::click())
         }
         FnM::SenseDrag => {
             n(0)?;
-            hot_ui::HotVal::opaque(__egui::Sense::drag())
+            hot_val(__egui::Sense::drag())
         }
         FnM::SenseClickAndDrag => {
             n(0)?;
-            hot_ui::HotVal::opaque(__egui::Sense::click_and_drag())
+            hot_val(__egui::Sense::click_and_drag())
         }
         FnM::IdNew => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::Id::new(hot_salt(args, c, 0)?))
+            hot_val(__egui::Id::new(hot_salt(args, c, 0)?))
         }
         FnM::FontIdNew => {
             n(2)?;
-            hot_ui::HotVal::opaque(__egui::FontId::new(
+            hot_val(__egui::FontId::new(
                 hot_text_size(args, c, 0)?,
                 hot_enum(args, c, 1, "FontFamily")?,
             ))
         }
         FnM::FontIdProportional => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::FontId::proportional(hot_text_size(args, c, 0)?))
+            hot_val(__egui::FontId::proportional(hot_text_size(args, c, 0)?))
         }
         FnM::FontIdMonospace => {
             n(1)?;
-            hot_ui::HotVal::opaque(__egui::FontId::monospace(hot_text_size(args, c, 0)?))
+            hot_val(__egui::FontId::monospace(hot_text_size(args, c, 0)?))
         }
         _ => {
             return ::std::result::Result::Err(format!(
@@ -219,7 +219,7 @@ pub fn hot_result(ok: bool, v: hot_ui::HotVal) -> hot_ui::HotVal {
 pub fn hot_path_data(path: &[::std::string::String]) -> ::std::option::Option<hot_ui::HotVal> {
     use __egui::Color32 as C;
     fn o<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::HotVal {
-        hot_ui::HotVal::opaque(v)
+        hot_val(v)
     }
     ::std::option::Option::Some(match PathM::lookup_path(path)? {
         PathM::Color32Transparent => o(C::TRANSPARENT),
@@ -333,7 +333,7 @@ pub fn hot_value_method(
     let n = |k: usize| hot_arity(args, c, k);
     let op = |v: hot_ui::HotVal| hot_ok(hot_data(v));
     fn opaque<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::HotVal {
-        hot_ui::HotVal::opaque(v)
+        hot_val(v)
     }
     let float = |f: f32| hot_ui::HotVal::Float(f64::from(f));
     let none = || ::std::result::Result::Ok(::std::option::Option::None);
@@ -565,7 +565,7 @@ pub fn hot_value_field(
 ) -> ::std::option::Option<hot_ui::HotVal> {
     let float = |f: f32| ::std::option::Option::Some(hot_ui::HotVal::Float(f64::from(f)));
     fn opaque<T: ::std::clone::Clone + 'static>(v: T) -> ::std::option::Option<hot_ui::HotVal> {
-        ::std::option::Option::Some(hot_ui::HotVal::opaque(v))
+        ::std::option::Option::Some(hot_val(v))
     }
     if let ::std::option::Option::Some(v) = o.downcast_ref::<__egui::Vec2>() {
         return match field {
@@ -583,8 +583,8 @@ pub fn hot_value_field(
     }
     if let ::std::option::Option::Some(r) = o.downcast_ref::<__egui::Rect>() {
         return match field {
-            "min" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.min)),
-            "max" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.max)),
+            "min" => ::std::option::Option::Some(hot_val(r.min)),
+            "max" => ::std::option::Option::Some(hot_val(r.max)),
             _ => ::std::option::Option::None,
         };
     }
@@ -598,7 +598,7 @@ pub fn hot_value_field(
     if let ::std::option::Option::Some(f) = o.downcast_ref::<__egui::FontId>() {
         return match field {
             "size" => float(f.size),
-            "family" => ::std::option::Option::Some(hot_ui::HotVal::opaque(f.family.clone())),
+            "family" => ::std::option::Option::Some(hot_val(f.family.clone())),
             _ => ::std::option::Option::None,
         };
     }
@@ -642,7 +642,7 @@ pub fn hot_value_binop(
     use hot_ui::BinOp as B;
     let some = |v: hot_ui::HotVal| ::std::result::Result::Ok(::std::option::Option::Some(v));
     fn o<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::HotVal {
-        hot_ui::HotVal::opaque(v)
+        hot_val(v)
     }
     let (hot_ui::HotVal::Opaque(l), r) = (lhs, rhs) else {
         // `2.0 * v`
@@ -718,17 +718,4 @@ fn hot_value_eq(l: &hot_ui::OpaqueVal, r: &hot_ui::HotVal) -> ::std::option::Opt
         .or_else(|| same::<__egui::Direction>(l, r))
         .or_else(|| same::<__egui::Layout>(l, r))
         .or_else(|| same::<__egui::Sense>(l, r))
-}
-
-/// Registers every `PathM` constant in `table` too: the engine asks the backend's `path_value`
-/// only for a path written in full, so `use egui::Color32; Color32::RED` reaches the constant
-/// through the host table (registered as `Color32::RED`, which `egui::Color32::RED` ends with).
-pub fn hot_register_paths(table: &mut hot_ui::HostTable<EguiBackend>) {
-    for (name, _) in PathM::NAMES.iter().zip(PathM::ALL) {
-        let path: ::std::vec::Vec<::std::string::String> =
-            name.split("::").map(str::to_string).collect();
-        if let ::std::option::Option::Some(v) = hot_path_data(&path) {
-            table.register_const(name, v);
-        }
-    }
 }

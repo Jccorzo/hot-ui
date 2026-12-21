@@ -51,21 +51,17 @@ pub struct BenchRow {
 }
 
 /// A grid of writing widgets: per row a checkbox, a slider, a text edit and a drag value, each
-/// over a field of `rows`. Returns how many rows are on.
-///
-/// Indexed, not `rows.iter_mut()`: the engine has no `iter_mut`, and `for row in rows` over a
-/// `&mut` list does not write `row` back.
-#[allow(clippy::ptr_arg, clippy::needless_range_loop)]
-pub fn bench_form(ui: &mut egui::Ui, rows: &mut Vec<BenchRow>) -> usize {
+/// over a field of a row of `rows`. Returns how many rows are on.
+pub fn bench_form(ui: &mut egui::Ui, rows: &mut [BenchRow]) -> usize {
     let mut on = 0;
     egui::Grid::new("bench_form").show(ui, |ui| {
-        for i in 0..rows.len() {
-            ui.checkbox(&mut rows[i].on, format!("row {i}"));
-            ui.add(egui::Slider::new(&mut rows[i].level, 0..=10));
-            ui.add(egui::TextEdit::singleline(&mut rows[i].name).desired_width(80.0));
-            ui.add(egui::DragValue::new(&mut rows[i].speed).speed(0.1));
+        for (i, row) in rows.iter_mut().enumerate() {
+            ui.checkbox(&mut row.on, format!("row {i}"));
+            ui.add(egui::Slider::new(&mut row.level, 0..=10));
+            ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(80.0));
+            ui.add(egui::DragValue::new(&mut row.speed).speed(0.1));
             ui.end_row();
-            if rows[i].on {
+            if row.on {
                 on += 1;
             }
         }

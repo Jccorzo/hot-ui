@@ -2,11 +2,14 @@
 //! `src/views/` while it runs: the `#[hot_ui]` views run the edited source from the next
 //! frame, and the state of the app carries over.
 
-use egui_demo::views::{buttons, form, layout, list, misc, panels, responses, text, widgets};
+use egui_demo::views::{
+    buttons, form, layout, list, misc, panels, responses, tasks, text, widgets,
+};
 
 /// Which view the app shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
+    Tasks,
     Form,
     List,
     Counter,
@@ -16,6 +19,7 @@ enum Tab {
 
 struct App {
     tab: Tab,
+    tasks: tasks::Tasks,
     form: form::Form,
     list: list::List,
     panels: panels::Panels,
@@ -26,7 +30,14 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         App {
-            tab: Tab::Form,
+            tab: Tab::Tasks,
+            tasks: tasks::Tasks {
+                tasks: vec![tasks::Task {
+                    title: "Save a view file while the app runs".to_string(),
+                    ..tasks::Task::default()
+                }],
+                ..tasks::Tasks::default()
+            },
             form: form::Form::default(),
             list: list::List {
                 items: vec!["milk".to_string(), "eggs".to_string()],
@@ -45,12 +56,13 @@ impl eframe::App for App {
             // The panels view lays out the whole window itself.
             panels::panels(ui, &mut self.panels);
             if ui.button("Back").clicked() {
-                self.tab = Tab::Form;
+                self.tab = Tab::Tasks;
             }
             return;
         }
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Tasks, "Tasks");
                 ui.selectable_value(&mut self.tab, Tab::Form, "Form");
                 ui.selectable_value(&mut self.tab, Tab::List, "List");
                 ui.selectable_value(&mut self.tab, Tab::Counter, "Counter");
@@ -59,6 +71,9 @@ impl eframe::App for App {
             });
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                Tab::Tasks => {
+                    tasks::tasks(ui, &mut self.tasks);
+                }
                 Tab::Form => {
                     form::form(ui, &mut self.form);
                     panels::colors(ui, &mut self.colors);

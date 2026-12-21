@@ -296,7 +296,72 @@ fn the_writing_bench_renders_the_same() {
         &[Step::Idle, Step::ClickText("row 1")],
         rows,
         "bench_form",
-        bench::bench_form,
+        |ui, rows: &mut Vec<BenchRow>| bench::bench_form(ui, rows),
     );
     assert!(state[1].on);
+}
+
+fn three_tasks() -> egui_demo::views::tasks::Tasks {
+    use egui_demo::views::tasks::{Task, Tasks};
+    let task = |title: &str, priority| Task {
+        title: title.to_string(),
+        priority,
+        ..Task::default()
+    };
+    Tasks {
+        tasks: vec![task("alpha", 1), task("beta", 2), task("gamma", 3)],
+        ..Tasks::default()
+    }
+}
+
+fn run_tasks(steps: &[Step]) -> egui_demo::views::tasks::Tasks {
+    use egui_demo::views::tasks;
+    parity_in("views::tasks", steps, three_tasks(), "tasks", tasks::tasks).0
+}
+
+#[test]
+fn tasks_are_added_checked_moved_and_removed_in_place() {
+    let state = run_tasks(&[
+        Step::ClickText("new task"),
+        Step::Type("delta"),
+        Step::ClickText("Add task"),
+        Step::ClickText("done 1"),
+        Step::ClickText("up 2"),
+        Step::ClickText("down 0"),
+        Step::ClickText("remove 3"),
+    ]);
+    let titles: Vec<&str> = state.tasks.iter().map(|t| t.title.as_str()).collect();
+    // Added "delta"; "gamma" up over "beta"; "alpha" down below "gamma"; "delta" removed.
+    assert_eq!(titles, ["gamma", "alpha", "beta"]);
+    assert!(state.tasks[2].done, "{state:?}");
+    assert_eq!((state.stats.added, state.stats.removed), (1, 1));
+    assert_eq!(state.draft, "");
+}
+
+#[test]
+fn the_selected_task_is_edited_through_a_helper() {
+    let state = run_tasks(&[
+        Step::ClickText("beta"),
+        Step::ClickText("Raise"),
+        Step::ClickText("Raise"),
+        Step::ClickText("notes"),
+        Step::Type("call back"),
+    ]);
+    assert_eq!(state.selected, Some(1));
+    assert_eq!(state.tasks[1].priority, 4);
+    assert_eq!(state.tasks[1].notes, "call back");
+}
+
+#[test]
+fn the_settings_window_opens_edits_and_hides_done_tasks() {
+    let state = run_tasks(&[
+        Step::ClickText("done 0"),
+        Step::ClickText("Settings"),
+        Step::Idle,
+        Step::ClickText("Show done tasks"),
+        Step::Idle,
+    ]);
+    assert!(state.settings_open);
+    assert!(!state.settings.show_done);
+    assert!(state.tasks[0].done);
 }

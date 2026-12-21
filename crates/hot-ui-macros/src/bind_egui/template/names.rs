@@ -746,13 +746,9 @@ pub fn hot_egui_known_methods() -> ::std::vec::Vec<&'static str> {
     names
 }
 
-/// Every function path the bridge answers, for `UiBackend::known_fns`: each as the table
-/// names it (`Button::new`) and under `egui::` (`egui::Button::new`), since a "did you mean"
-/// hint compares the path as written.
+/// Every function path the bridge answers, for `UiBackend::known_fns`, as the table names it
+/// (`Button::new`): the engine compares a path as written (`egui::Buton::new`) by its last
+/// segments too.
 pub fn hot_egui_known_fns() -> ::std::vec::Vec<&'static str> {
-    static PREFIXED: ::std::sync::LazyLock<::std::vec::Vec<::std::string::String>> =
-        ::std::sync::LazyLock::new(|| FnM::NAMES.iter().map(|n| format!("egui::{n}")).collect());
-    let mut names = FnM::NAMES.to_vec();
-    names.extend(PREFIXED.iter().map(::std::string::String::as_str));
-    names
+    FnM::NAMES.to_vec()
 }

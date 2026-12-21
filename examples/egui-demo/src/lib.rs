@@ -16,6 +16,7 @@ pub mod views {
     pub mod misc;
     pub mod panels;
     pub mod responses;
+    pub mod tasks;
     pub mod text;
     pub mod widgets;
 }
@@ -33,6 +34,7 @@ pub mod sources {
         ("views::misc", include_str!("views/misc.rs")),
         ("views::panels", include_str!("views/panels.rs")),
         ("views::responses", include_str!("views/responses.rs")),
+        ("views::tasks", include_str!("views/tasks.rs")),
         ("views::text", include_str!("views/text.rs")),
         ("views::widgets", include_str!("views/widgets.rs")),
     ];

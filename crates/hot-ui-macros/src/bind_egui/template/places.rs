@@ -110,7 +110,7 @@ impl HotLocal for __egui::Color32 {
         v.downcast_opaque::<__egui::Color32>().copied()
     }
     fn to_place(&self) -> hot_ui::HotVal {
-        hot_ui::HotVal::opaque(*self)
+        hot_val(*self)
     }
 }
 
@@ -275,36 +275,26 @@ pub fn hot_range<S: ArgSource + ?Sized>(
         args,
         call,
         i,
-        "a range (`0..=10`, `0.0..=1.0`)",
+        "an inclusive range (`0..=10`, `0.0..=1.0`)",
         hot_to_range,
     )
 }
 
-/// The bounds of a range value.
+/// The bounds of an inclusive range (`0..=10`, `0.0..=1.0`, the engine's range value read with
+/// `HotVal::as_range`, or a host's `RangeInclusive<f64>`). An exclusive range (`0..10`) is
+/// not one: `Slider::new` and `DragValue::range` take a `RangeInclusive`, as compiled.
 pub fn hot_to_range(v: &hot_ui::HotVal) -> ::std::option::Option<HotRange> {
-    fn bounds(lo: &hot_ui::HotVal, hi: &hot_ui::HotVal) -> ::std::option::Option<HotRange> {
-        match (lo, hi) {
-            (hot_ui::HotVal::Int(a), hot_ui::HotVal::Int(b)) => {
-                ::std::option::Option::Some(HotRange::Int(*a, *b))
-            }
-            (a, b) => ::std::option::Option::Some(HotRange::Float(
-                a.as_float().or_else(|| a.as_int().map(|i| i as f64))?,
-                b.as_float().or_else(|| b.as_int().map(|i| i as f64))?,
-            )),
+    if let ::std::option::Option::Some((lo, hi, inclusive)) = v.as_range() {
+        if !inclusive {
+            return ::std::option::Option::None;
         }
+        return ::std::option::Option::Some(match (lo, hi) {
+            (hot_ui::HotVal::Int(a), hot_ui::HotVal::Int(b)) => HotRange::Int(*a, *b),
+            (a, b) => HotRange::Float(a.as_float()?, b.as_float()?),
+        });
     }
-    match v {
-        hot_ui::HotVal::List(items) => bounds(items.first()?, items.last()?),
-        hot_ui::HotVal::Struct(s) => {
-            let field = |n: &str| s.fields.iter().find(|(k, _)| &**k == n).map(|(_, v)| v);
-            bounds(field("start")?, field("end")?)
-        }
-        hot_ui::HotVal::Opaque(o) => {
-            let r = o.downcast_ref::<::std::ops::RangeInclusive<f64>>()?;
-            ::std::option::Option::Some(HotRange::Float(*r.start(), *r.end()))
-        }
-        _ => ::std::option::Option::None,
-    }
+    let r = v.downcast_opaque::<::std::ops::RangeInclusive<f64>>()?;
+    ::std::option::Option::Some(HotRange::Float(*r.start(), *r.end()))
 }
 
 /// An inclusive range of a slider or drag value.

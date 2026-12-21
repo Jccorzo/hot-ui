@@ -26,11 +26,7 @@ pub struct Form {
     pub speed: f64,
     pub mode: Mode,
     pub choice: usize,
-    // Three fields, not an `[f32; 3]`: a `#[hot_ui]` function's `&mut` state is converted back
-    // with `HotValue::from_hot`, which arrays do not have yet.
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
+    pub rgb: [f32; 3],
     pub angle: f32,
 }
 
@@ -87,11 +83,8 @@ pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 {
         });
     let names = ["alpha", "beta", "gamma"];
     ComboBox::from_id_salt("choice").show_index(ui, &mut form.choice, 3, |i| names[i].to_string());
-    let mut rgb = [form.r, form.g, form.b];
-    if ui.color_edit_button_rgb(&mut rgb).changed() {
-        form.r = rgb[0];
-        form.g = rgb[1];
-        form.b = rgb[2];
+    if ui.color_edit_button_rgb(&mut form.rgb).changed() {
+        changed += 1;
     }
     ui.drag_angle(&mut form.angle);
     ui.label(format!(
@@ -105,7 +98,7 @@ pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 {
     changed
 }
 
-/// A slider over a float (needs float ranges on the engine).
+/// A slider over a float.
 #[hot_ui::hot_ui]
 pub fn float_slider(ui: &mut egui::Ui, value: &mut f64) {
     ui.add(

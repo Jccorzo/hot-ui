@@ -45,7 +45,7 @@ fn nodes(response: &egui::Response) -> Vec<(FnM, Vec<RtVal<EguiBackend>>)> {
             FnM::SliderNew,
             vec![
                 place(HotVal::Int(1)),
-                RtVal::Data(HotVal::list(vec![HotVal::Int(0), HotVal::Int(9)])),
+                RtVal::Data(HotVal::range(HotVal::Int(0), HotVal::Int(9), true)),
             ],
         ),
         (FnM::DragValueNew, vec![place(HotVal::Float(1.0))]),
@@ -173,13 +173,12 @@ fn reported_names_are_the_tables() {
         assert!(methods.contains(&name), "{name}");
     }
     let fns = hot_ui::UiBackend::known_fns(&backend);
-    for name in [
-        "Button::new",
-        "egui::Button::new",
-        "vec2",
-        "Color32::from_rgb",
-        "Grid::new",
-    ] {
+    for name in ["Button::new", "vec2", "Color32::from_rgb", "Grid::new"] {
         assert!(fns.contains(&name), "{name}");
     }
+    // Paths as the tables name them: the engine matches `egui::Button::new` by its end.
+    assert!(!fns.contains(&"egui::Button::new"));
+    let window = hot_ui::UiBackend::known_window_methods(&backend).expect("the `Ui` methods");
+    assert!(window.contains(&"label") && !window.contains(&"clicked"));
+    assert_eq!(hot_ui::UiBackend::window_type_name(&backend), "Ui");
 }

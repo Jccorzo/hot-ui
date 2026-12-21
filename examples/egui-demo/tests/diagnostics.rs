@@ -51,9 +51,13 @@ fn assert_diag(body: &str, message: &str, hint: Option<&str>) {
 fn unknown_ui_method() {
     assert_diag(
         "ui.lable(\"x\");",
-        "unknown method `.lable()`",
+        "unknown method `.lable()` on Ui",
         Some("label"),
     );
+    // The hint offers `Ui` methods only, not those of responses or builders.
+    let d = diag_of("ui.clickd();");
+    let hint = d.hint.unwrap_or_default();
+    assert!(!hint.contains("clicked"), "{hint}");
 }
 
 #[test]
@@ -184,14 +188,11 @@ fn unbounded_nesting_is_a_diagnostic_not_a_stack_overflow() {
     common::frame_text(out);
     assert!(results[0].is_ok(), "{:?}", results[0]);
     let d = results[1].as_ref().unwrap_err();
-    // A `|ui|` closure the host runs goes on from its run's call depth, so the engine's depth
-    // limit is reached first; the bridge's own stack bound stays for closures run outside it.
-    assert!(
-        d.message.contains("call depth") || d.message.contains("closures nest too deep"),
-        "{}",
-        d.message
-    );
-    assert_eq!(d.message.matches("m.rs:").count(), 1, "{}", d.message);
+    // A `|ui|` closure runs as part of its view's run, from its call depth: the engine's
+    // depth limit stops the recursion, with one diagnostic at the recursive call.
+    assert!(d.message.contains("call depth"), "{}", d.message);
+    assert!(!d.message.contains("m.rs:"), "{}", d.message);
+    assert_eq!(d.line, 2, "{d:?}");
 }
 
 #[test]
@@ -279,6 +280,10 @@ fn values_egui_asserts_on_are_diagnostics() {
         (
             "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..=3).fixed_decimals(100));",
             "`fixed_decimals` expects a number of decimals",
+        ),
+        (
+            "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..10));",
+            "`Slider::new` expects an inclusive range (`0..=10`, `0.0..=1.0`) as argument 2",
         ),
         (
             "ui.label(RichText::new(\"x\").size(-1.0));",

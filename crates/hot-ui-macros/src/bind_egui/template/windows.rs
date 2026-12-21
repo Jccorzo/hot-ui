@@ -334,7 +334,7 @@ pub fn hot_window_call(
                         return __egui::WidgetText::default();
                     }
                     let arg = hot_ui::RtVal::Data(hot_ui::HotVal::Int(i as i64));
-                    let out = hot_ui::invoke_event_closure(
+                    let out = hot_ui::call_closure_in_run(
                         backend,
                         &closure,
                         vec![arg],
@@ -417,7 +417,7 @@ pub fn hot_inner_opt(
 ) -> hot_ui::RtVal<EguiBackend> {
     hot_data(match r {
         ::std::option::Option::Some((inner, response)) => {
-            hot_ui::HotVal::some(hot_ui::HotVal::opaque(InnerResponse::new(inner, response)))
+            hot_ui::HotVal::some(hot_val(InnerResponse::new(inner, response)))
         }
         ::std::option::Option::None => hot_ui::HotVal::none(),
     })

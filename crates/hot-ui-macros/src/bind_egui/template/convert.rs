@@ -678,9 +678,37 @@ pub fn hot_data(v: hot_ui::HotVal) -> hot_ui::RtVal<EguiBackend> {
     hot_ui::RtVal::Data(v)
 }
 
+/// An egui value as an opaque value that prints as compiled code prints it: with its `Debug`
+/// (`{:?}`), and its `Display` (`{}`) for the types that have one (`Vec2`, `Pos2`, `Rect`,
+/// `TextStyle`, `FontFamily`). Every opaque value the bridge makes goes through here; a type
+/// not listed prints as `<type name>`.
+pub fn hot_val<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::HotVal {
+    let any: &dyn ::std::any::Any = &v;
+    macro_rules! shown {
+        ($make:ident: $($t:ty),* $(,)?) => {$(
+            if let ::std::option::Option::Some(x) = any.downcast_ref::<$t>() {
+                return hot_ui::HotVal::$make(x.clone());
+            }
+        )*};
+    }
+    shown!(opaque_display:
+        __egui::Vec2, __egui::Pos2, __egui::Rect, __egui::TextStyle, __egui::FontFamily,
+    );
+    shown!(opaque_debug:
+        __egui::Color32, __egui::Rgba, __egui::Id, __egui::Sense, __egui::Margin,
+        __egui::Stroke, __egui::CornerRadius, __egui::FontId, __egui::RichText,
+        __egui::WidgetText, __egui::Align, __egui::Align2, __egui::Layout, __egui::Direction,
+        __egui::TextWrapMode, __egui::CursorIcon, __egui::Response, __egui::Vec2b,
+        __egui::Shadow, __egui::Order, __egui::PopupCloseBehavior, __egui::SliderClamping,
+        __egui::SliderOrientation, __egui::Key, __egui::Modifiers, __egui::PointerButton,
+        __egui::Frame,
+    );
+    hot_ui::HotVal::opaque(v)
+}
+
 /// An egui value as an opaque runtime value.
 pub fn hot_opaque_val<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::RtVal<EguiBackend> {
-    hot_ui::RtVal::Data(hot_ui::HotVal::opaque(v))
+    hot_ui::RtVal::Data(hot_val(v))
 }
 
 /// `Some(Ok(value))`, the answer of a method that ran.
@@ -696,7 +724,7 @@ pub fn hot_opt_opaque<T: ::std::clone::Clone + 'static>(
     v: ::std::option::Option<T>,
 ) -> hot_ui::HotVal {
     match v {
-        ::std::option::Option::Some(v) => hot_ui::HotVal::some(hot_ui::HotVal::opaque(v)),
+        ::std::option::Option::Some(v) => hot_ui::HotVal::some(hot_val(v)),
         ::std::option::Option::None => hot_ui::HotVal::none(),
     }
 }
