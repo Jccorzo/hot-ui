@@ -115,6 +115,9 @@ struct Gen<'c, 'a> {
     new_cells: Vec<u16>,
     /// The code hands `&mut` places to calls: every call is followed by [`Op::Flush`].
     flush_calls: bool,
+    /// The range being compiled is a call argument a host may read: it is made as a range value
+    /// even with integer bounds (see [`HotVal::range`]).
+    range_arg: bool,
     nparams: u16,
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
@@ -170,6 +173,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             cells: Rc::default(),
             new_cells: Vec::new(),
             flush_calls: false,
+            range_arg: false,
             nparams: 0,
             captures: Vec::new(),
             capture_shared: Vec::new(),
@@ -885,10 +889,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 to,
                 inclusive,
             } => {
+                let as_value = std::mem::take(&mut self.range_arg);
                 let mut flags = 0u8;
                 if let Some(f) = from {
                     self.expr(f)?;
-                    self.emit(Op::ExpectInt, 0, 0, f.span)?;
                     flags |= 1;
                 }
                 let Some(t) = to else {
@@ -899,10 +903,12 @@ impl<'c, 'a> Gen<'c, 'a> {
                     return Ok(());
                 };
                 self.expr(t)?;
-                self.emit(Op::ExpectInt, 1, 0, t.span)?;
                 flags |= 2;
                 if *inclusive {
                     flags |= 4;
+                }
+                if as_value {
+                    flags |= 8;
                 }
                 self.emit(Op::MakeRange, flags, 0, span)?;
                 self.depth -= i32::from(flags & 1);
@@ -1158,7 +1164,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             self.depth -= i32::from(argc);
             return self.after_call(span);
         };
-        let (arg_locals, places, muts) = self.args(args, span)?;
+        let (arg_locals, places, muts) = self.args(args, !builtin_path(segs), span)?;
         let local = if segs.len() == 1 {
             self.local(&segs[0])
         } else {
@@ -1212,6 +1218,7 @@ impl<'c, 'a> Gen<'c, 'a> {
     fn args(
         &mut self,
         args: &[ExprIr],
+        ranges: bool,
         span: Span,
     ) -> R<(Vec<Option<u16>>, Vec<u32>, Vec<MutArg>)> {
         let mut arg_locals = Vec::with_capacity(args.len());
@@ -1242,6 +1249,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     }
                 }
                 None => {
+                    self.range_arg = ranges && matches!(a.kind, ExprKind::Range { .. });
                     self.expr(a)?;
                     let local = mut_ref_target(a).and_then(|v| self.local(v));
                     arg_locals.push(local);
@@ -1302,7 +1310,8 @@ impl<'c, 'a> Gen<'c, 'a> {
         if mut_local.is_none() {
             self.expr(recv)?;
         }
-        let (arg_locals, places, muts) = self.args(args, span)?;
+        let ranges = !crate::rt::BUILTIN_METHODS.contains(&method);
+        let (arg_locals, places, muts) = self.args(args, ranges, span)?;
         self.mut_wrap(argc, muts, span)?;
         self.emit_method(
             method,
@@ -1940,4 +1949,33 @@ fn unwrap_deref_var(expr: &ExprIr) -> Option<&str> {
         cur = expr;
     }
     cur.as_var()
+}
+
+/// A path the engine itself answers (`Some`, `Vec::from`, `String::new`): its range arguments
+/// stay lists, as before. Any other call may reach a host, which reads a range as bounds.
+fn builtin_path(segs: &[String]) -> bool {
+    if matches!(segs.last().map(String::as_str), Some("Some" | "Ok" | "Err")) {
+        return true;
+    }
+    segs.len() > 1
+        && matches!(
+            segs[0].as_str(),
+            "String"
+                | "Vec"
+                | "VecDeque"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "Option"
+                | "Result"
+                | "Default"
+                | "Box"
+                | "Rc"
+                | "Arc"
+                | "std"
+                | "core"
+                | "alloc"
+                | "iter"
+        )
 }

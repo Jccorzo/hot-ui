@@ -303,6 +303,42 @@ impl HotVal {
         }
     }
 
+    /// A range value: `start..end`, or `start..=end` when `inclusive`. Guest code makes one for
+    /// a range with a float bound (`0.0..=1.0`) and for a range written straight as the
+    /// argument of a call that is not one of the built-in methods (`Slider::new(&mut v, 0..=10)`):
+    /// a struct named `Range` or `RangeInclusive` with the fields `start` and `end`.
+    /// [`HotVal::as_range`] reads it.
+    pub fn range(start: HotVal, end: HotVal, inclusive: bool) -> Self {
+        let name = if inclusive { "RangeInclusive" } else { "Range" };
+        HotVal::Struct(Rc::new(StructVal::new(
+            name,
+            vec![(Rc::from("start"), start), (Rc::from("end"), end)],
+        )))
+    }
+
+    /// The bounds of a range value ([`HotVal::range`]): `(start, end, inclusive)`, each bound an
+    /// `Int` or a `Float`. `None` for anything else, a struct declared in guest code under the
+    /// same name included.
+    pub fn as_range(&self) -> Option<(&HotVal, &HotVal, bool)> {
+        let HotVal::Struct(st) = self else {
+            return None;
+        };
+        let inclusive = match &*st.name {
+            "Range" => false,
+            "RangeInclusive" => true,
+            _ => return None,
+        };
+        if st.layout().is_some() {
+            return None;
+        }
+        match st.fields.as_slice() {
+            [(a, start), (b, end)] if &**a == "start" && &**b == "end" => {
+                Some((start, end, inclusive))
+            }
+            _ => None,
+        }
+    }
+
     /// An opaque host value.
     pub fn opaque<T: Any + Clone>(v: T) -> Self {
         HotVal::Opaque(OpaqueVal::new(v))
@@ -575,6 +611,11 @@ impl HotVal {
                 t.finish()
             }
             HotVal::Opt(Some(v)) => f.debug_tuple("Some").field(v).finish(),
+            HotVal::Struct(_) if self.as_range().is_some() => {
+                let (start, end, inclusive) = self.as_range().expect("checked above");
+                let dots = if inclusive { "..=" } else { ".." };
+                write!(f, "{start:#?}{dots}{end:#?}")
+            }
             HotVal::Struct(st) => {
                 let mut s = f.debug_struct(&st.name);
                 for (n, v) in &st.fields {

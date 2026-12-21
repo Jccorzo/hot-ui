@@ -171,7 +171,14 @@ fn open<'v, S: Sink + ?Sized>(
         HotVal::Tuple(items) => tuple(out, stack, "", items),
         HotVal::Opt(None) => out.put("None"),
         HotVal::Opt(Some(inner)) => tuple(out, stack, "Some", std::slice::from_ref(&**inner)),
-        HotVal::Struct(st) => named(out, stack, &st.name, &st.fields),
+        HotVal::Struct(st) => match v.as_range() {
+            Some((start, end, inclusive)) => {
+                open(start, out, stack)?;
+                out.put(if inclusive { "..=" } else { ".." })?;
+                open(end, out, stack)
+            }
+            None => named(out, stack, &st.name, &st.fields),
+        },
         HotVal::Enum {
             variant, fields, ..
         } => match fields {

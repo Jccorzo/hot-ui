@@ -13,6 +13,8 @@
 //! - `bump(&mut i64)` (a host table function): adds one.
 //! - `ui.edit(|v| ..)`: calls the closure with a place of its own holding 1 and logs what the
 //!   closure left in it.
+//! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
+//!   text, `start end inclusive`.
 
 #![allow(dead_code)]
 
@@ -47,8 +49,20 @@ impl Imm {
             p.set(HotVal::Int(n + 1));
             Ok(RtVal::Data(HotVal::Unit))
         });
+        t.register_fn("bounds", |args, _ctx| {
+            Ok(RtVal::Data(HotVal::str(bounds(args.first())?)))
+        });
         Imm(Rc::new(t))
     }
+}
+
+/// `start end inclusive` of a range argument.
+pub fn bounds(v: Option<&RtVal<Imm>>) -> Result<String, String> {
+    let (s, e, inc) = v
+        .and_then(RtVal::as_hot)
+        .and_then(HotVal::as_range)
+        .ok_or("`bounds` expects a range")?;
+    Ok(format!("{s:?} {e:?} {inc}"))
 }
 
 fn place(args: &[RtVal<Imm>], i: usize, what: &str) -> Result<HotPlace, String> {
@@ -164,6 +178,7 @@ impl UiBackend for Imm {
                 };
                 ctx.call_closure(&c, vec![RtVal::Window]).map(Some)
             }
+            "bounds" => Ok(Some(RtVal::Data(HotVal::str(bounds(args.first())?)))),
             "label" => {
                 let text = args
                     .first()

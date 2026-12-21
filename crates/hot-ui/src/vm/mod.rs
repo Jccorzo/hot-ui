@@ -1737,8 +1737,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::MakeRange => {
                         let span = proto.span_at(pc - 1);
-                        let end = self.pop_i128() + i128::from(a & 4 != 0);
-                        let start = if a & 1 != 0 { self.pop_i128() } else { 0 };
+                        let end = self.pop();
+                        let start = if a & 1 != 0 { Some(self.pop()) } else { None };
+                        let start_i = match &start {
+                            Some(v) => v.as_hot().and_then(HotVal::int_value),
+                            None => Some(0),
+                        };
+                        let end_i = end.as_hot().and_then(HotVal::int_value);
+                        let (Some(start_i), Some(end_i), false) = (start_i, end_i, a & 8 != 0)
+                        else {
+                            let v = self.range_value(start, end, a & 4 != 0, span)?;
+                            self.push(RtVal::Data(v));
+                            continue;
+                        };
+                        let end = end_i + i128::from(a & 4 != 0);
+                        let start = start_i;
                         let count = (end - start).max(0);
                         self.vm_check_len(count as u128, span)?;
                         self.alloc(count as usize * 16, span)?;
@@ -1867,6 +1880,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         if a == 0 {
                             let v = self.pop();
+                            if let Some((start, end, inclusive)) =
+                                v.as_hot().and_then(HotVal::as_range)
+                            {
+                                let (Some(s), Some(e)) = (start.int_value(), end.int_value())
+                                else {
+                                    return self
+                                        .fail(span, "`for` cannot step through a float range");
+                                };
+                                self.iters.push(Iter::Range(s, e + i128::from(inclusive)));
+                                continue;
+                            }
                             let Some(items) = rt::into_rt_vec(v) else {
                                 return self.fail(span, "`for` expects a list or range");
                             };
@@ -2437,6 +2461,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     /// The integer on top of the stack (an `ExpectInt` checked it), at its full value.
+    /// A range value ([`HotVal::range`]): what a range with a float bound, or a range a host may
+    /// read, evaluates to.
+    #[cold]
+    #[inline(never)]
+    fn range_value(
+        &mut self,
+        start: Option<RtVal<B>>,
+        end: RtVal<B>,
+        inclusive: bool,
+        span: Span,
+    ) -> EResult<HotVal> {
+        let num = |v: &RtVal<B>| {
+            v.as_hot()
+                .filter(|h| h.int_value().is_some() || matches!(h, HotVal::Float(_)))
+                .cloned()
+        };
+        let Some(end_v) = num(&end) else {
+            return self.fail(span, "range end must be a number");
+        };
+        let start_v = match &start {
+            Some(s) => match num(s) {
+                Some(v) => v,
+                None => return self.fail(span, "range start must be a number"),
+            },
+            None if matches!(end_v, HotVal::Float(_)) => {
+                return self.fail(span, "a float range needs a start (`0.0..x`)")
+            }
+            None => HotVal::Int(0),
+        };
+        if matches!(start_v, HotVal::Float(_)) != matches!(end_v, HotVal::Float(_)) {
+            return self.fail(
+                span,
+                "range bounds must be the same type: both integers or both floats",
+            );
+        }
+        self.alloc(64, span)?;
+        Ok(HotVal::range(start_v, end_v, inclusive))
+    }
+
     fn pop_i128(&mut self) -> i128 {
         self.pop()
             .as_hot()
@@ -3494,6 +3557,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             _ => {}
         }
+        if let RtVal::Data(h) = &recv {
+            if h.as_range().is_some() {
+                return self.range_method(recv, method, args, turbofish, outside_ok, span);
+            }
+        }
         match recv {
             RtVal::Node(node) => {
                 let gen = self.frames.last().map_or(0, |f| f.module.outside.gen());
@@ -3567,6 +3635,69 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 span,
             ),
         }
+    }
+
+    /// A method of a range value ([`HotVal::range`]): `start`, `end`, `contains`, `is_empty`
+    /// answer from the bounds; any other method runs on the range's items, for an integer range
+    /// (`(0..n).map(..)`), and fails for a float range.
+    #[cold]
+    #[inline(never)]
+    fn range_method(
+        &mut self,
+        recv: RtVal<B>,
+        method: &str,
+        args: Vec<RtVal<B>>,
+        turbofish: Option<&str>,
+        outside_ok: Option<&Cell<u64>>,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let h = recv.as_hot().expect("a range is data");
+        let (start, end, inclusive) = h.as_range().expect("a range");
+        let (start, end) = (start.clone(), end.clone());
+        let before = |a: &HotVal, b: &HotVal| -> bool {
+            match (a.int_value(), b.int_value()) {
+                (Some(x), Some(y)) => x < y,
+                _ => a.as_float().unwrap_or(f64::NAN) < b.as_float().unwrap_or(f64::NAN),
+            }
+        };
+        let within = |x: &HotVal| -> bool {
+            !before(x, &start) && (before(x, &end) || (inclusive && !before(&end, x)))
+        };
+        match method {
+            "start" if args.is_empty() => return Ok(RtVal::Data(start)),
+            "end" if args.is_empty() => return Ok(RtVal::Data(end)),
+            "clone" if args.is_empty() => return Ok(recv),
+            "is_empty" if args.is_empty() => {
+                let empty = !(before(&start, &end) || (inclusive && !before(&end, &start)));
+                return Ok(RtVal::Data(HotVal::Bool(empty)));
+            }
+            "contains" if args.len() == 1 => {
+                let Some(x) = args[0].as_hot() else {
+                    return self.fail(span, "`.contains` expects a number");
+                };
+                return Ok(RtVal::Data(HotVal::Bool(within(x))));
+            }
+            _ => {}
+        }
+        let (Some(s), Some(e)) = (start.int_value(), end.int_value()) else {
+            return self.fail(
+                span,
+                format!("unknown method `.{method}()` on a float range"),
+            );
+        };
+        let e = e + i128::from(inclusive);
+        let count = (e - s).max(0);
+        self.vm_check_len(count as u128, span)?;
+        self.alloc(count as usize * 16, span)?;
+        let items: Vec<HotVal> = (s..e).map(rt::int_val).collect();
+        self.method_at(
+            RtVal::Data(HotVal::list(items)),
+            method,
+            args,
+            turbofish,
+            outside_ok,
+            span,
+        )
     }
 
     /// `cx.spawn(async move |cx| ..)` (`window` false) or `window.spawn(cx, async move |cx| ..)`:
