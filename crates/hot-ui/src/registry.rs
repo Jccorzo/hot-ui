@@ -222,7 +222,9 @@ struct FileSlot {
     good: HashMap<String, GoodScopes>,
     /// The versions of `#[hot_ui]` functions that failed at run time on a backend that does
     /// not try a failed version again ([`crate::UiBackend::retry_failed_version`]): by name, the
-    /// scopes they failed in. Cleared when the file is reloaded.
+    /// scopes they failed in. Cleared when any file is loaded or reloaded: a run can fail
+    /// because of what it calls in another file, so a save anywhere tries each again (at the
+    /// cost of one more failed run when it still fails).
     failed: Vec<(String, Arc<FileScope>)>,
 }
 
@@ -405,10 +407,13 @@ impl RegistryInner {
         }
         self.known_files.insert(path.to_path_buf());
         self.logged_runtime.retain(|(p, _, _)| p != path);
+        // A failure may have come from code in any file: every failed version is tried again.
+        for slot in self.files.values_mut() {
+            slot.failed.clear();
+        }
         match self.files.get_mut(path) {
             Some(slot) => {
                 slot.scope = scope;
-                slot.failed.clear();
             }
             None => {
                 self.files.insert(
@@ -663,7 +668,7 @@ impl HotRegistry {
     }
 
     /// Records that the `#[hot_ui]` function `name` failed at run time in `scope` (a version of
-    /// its file) on a backend that does not try a failed version again: until the file is
+    /// its file) on a backend that does not try a failed version again: until a file is
     /// reloaded, the function resolves past that version to its fallback, or to the compiled
     /// body.
     pub(crate) fn mark_failed(&self, scope: &Arc<FileScope>, name: &str) {

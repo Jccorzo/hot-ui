@@ -28,7 +28,6 @@ fn reload_at(file: &str, src: &str) {
 }
 
 #[test]
-#[ignore = "review: a caller marked failed by its callee stays compiled after the callee's file is fixed"]
 fn fixing_the_callee_file_retries_the_caller() {
     let _g = setup();
     reload_at(
