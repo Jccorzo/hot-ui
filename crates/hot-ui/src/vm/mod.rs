@@ -15,6 +15,7 @@
 //! the slot again is a "use of moved value" diagnostic.
 
 pub mod coro;
+mod edit;
 pub(crate) mod link;
 pub(crate) mod nested;
 #[doc(hidden)]
@@ -2801,6 +2802,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let Some(out) = self.scope_const(module, segs, span)? {
             return Ok((out, None));
         }
+        if let Some(v) = edit::ordering_const(segs) {
+            return Ok((PathOut::Value(RtVal::Data(v)), None));
+        }
         if let Some(v) = rt::int_type_const(segs) {
             return match v {
                 Ok(v) => Ok((PathOut::Value(RtVal::Data(v)), None)),
@@ -3872,6 +3876,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let cl = args.pop().unwrap();
                 return self.call_rt_closure(cl, vec![recv], span);
             }
+            (RtVal::Data(a), "cmp" | "partial_cmp") if args.len() == 1 => {
+                if let Some(b) = args[0].as_hot() {
+                    let a = a.clone();
+                    let b = b.clone();
+                    return self
+                        .compare(&a, &b, method == "partial_cmp", span)
+                        .map(RtVal::Data);
+                }
+            }
+            (RtVal::Data(h), _) if edit::as_ordering(h).is_some() => {
+                let o = edit::as_ordering(h).expect("checked above");
+                let plain: Option<Vec<HotVal>> = args.iter().map(|a| a.as_hot().cloned()).collect();
+                if let Some(v) = plain.and_then(|a| edit::ordering_method(o, method, &a)) {
+                    return Ok(RtVal::Data(v));
+                }
+            }
             (RtVal::Data(HotVal::List(_)) | RtVal::List(_), "iter_mut") => {
                 return self.fail(
                     span,
@@ -4200,7 +4220,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         args: Vec<RtVal<B>>,
         span: Span,
     ) -> EResult<RtVal<B>> {
-        let args = self.unrange(args, span)?;
+        let args = if method == "drain" {
+            args
+        } else {
+            self.unrange(args, span)?
+        };
         // The local is changed as an `RtVal` where it stands, then put back in its plain form.
         self.stack[at].rt_mut();
         let out = self.mut_method_rt(at, method, args, span);
@@ -4477,6 +4501,18 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 self.stack[at] = Slot::from_rt(list);
                 Ok(unit)
             }
+            _ if edit::EDIT_METHODS.contains(&method) && self.editable(at) => {
+                self.edit_method(at, method, args, span)
+            }
+            // Anything else that is not a list or string takes the method as any value does
+            // (an `Ordering`'s `.reverse()`, a host value's `.clear()`).
+            _ if edit::EDIT_METHODS.contains(&method) => {
+                let v = match self.stack[at].try_clone() {
+                    Some(v) => v.into_rt(),
+                    None => std::mem::replace(self.stack[at].rt_mut(), RtVal::Moved),
+                };
+                self.method(v, method, args, None, span)
+            }
             _ => self.fail(span, format!("unknown method `.{method}()`")),
         }
     }
@@ -4488,6 +4524,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         module: &Rc<VmModule>,
         segs: &[String],
     ) -> EResult<Option<HotVal>> {
+        if let Some(v) = edit::ordering_const(segs) {
+            return Ok(Some(v));
+        }
         if let Some(v) = rt::int_type_const(segs) {
             return Ok(v.ok());
         }

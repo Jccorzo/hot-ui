@@ -154,26 +154,32 @@ pub fn mut_params() -> (Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>) {{
 
 #[test]
 fn methods_the_engine_does_not_run_stay_diagnostics_on_a_place() {
-    // Only `push`, `pop`, `extend`, `push_str`, `retain` and `sort_by_key` change a value in
-    // place; any other mutating method is refused at the call, on a field as on a local.
+    // The methods the engine runs on a list or string in place are `push`, `pop`, `extend`,
+    // `push_str`, `retain`, `sort_by_key`, `remove`, `insert`, `clear`, `truncate`, `swap`,
+    // `drain`, `dedup`, `sort`, `sort_by`, `reverse` and `insert_str`; any other is refused at
+    // the call, on a field as on a local.
     let src = format!(
         "{TYPES}
-pub fn insert() -> i64 {{ let mut o = Order::default(); o.notes.insert(0, 1); 0 }}
-pub fn remove() -> i64 {{ let mut o = Order::default(); o.notes.remove(0); 0 }}
-pub fn clear() -> i64 {{ let mut o = Order::default(); o.memo.clear(); 0 }}
-pub fn truncate() -> i64 {{ let mut b = Book::default(); b.order.notes.truncate(1); 0 }}
-pub fn sort() -> i64 {{ let mut rows = vec![vec![2, 1]]; rows[0].sort(); 0 }}
-pub fn sort_local() -> i64 {{ let mut v = vec![2, 1]; v.sort(); 0 }}
+pub fn insert() -> i64 {{ let mut o = Order::default(); o.notes.resize(2, 0); 0 }}
+pub fn remove() -> i64 {{ let mut o = Order::default(); o.notes.split_off(0); 0 }}
+pub fn clear() -> i64 {{ let mut o = Order::default(); o.memo.make_ascii_uppercase(); 0 }}
+pub fn truncate() -> i64 {{ let mut b = Book::default(); b.order.notes.rotate_left(1); 0 }}
+pub fn sort() -> i64 {{ let mut rows = vec![vec![2, 1]]; rows[0].sort_unstable(); 0 }}
+pub fn sort_local() -> i64 {{ let mut v = vec![2, 1]; v.sort_unstable(); 0 }}
 "
     );
     let e = engine_with(&[("m", &src)]);
     for (f, needle, method) in [
-        ("insert", "o.notes.insert(0, 1)", "insert"),
-        ("remove", "o.notes.remove(0)", "remove"),
-        ("clear", "o.memo.clear()", "clear"),
-        ("truncate", "b.order.notes.truncate(1)", "truncate"),
-        ("sort", "rows[0].sort()", "sort"),
-        ("sort_local", "v.sort()", "sort"),
+        ("insert", "o.notes.resize(2, 0)", "resize"),
+        ("remove", "o.notes.split_off(0)", "split_off"),
+        (
+            "clear",
+            "o.memo.make_ascii_uppercase()",
+            "make_ascii_uppercase",
+        ),
+        ("truncate", "b.order.notes.rotate_left(1)", "rotate_left"),
+        ("sort", "rows[0].sort_unstable()", "sort_unstable"),
+        ("sort_local", "v.sort_unstable()", "sort_unstable"),
     ] {
         let d = fails_data(&e, "m", f);
         assert_eq!((d.line, d.col), place_of(&src, needle), "{f}: {d}");
@@ -268,7 +274,11 @@ pub fn temporary() -> i64 {{
             "o.id.push(2)",
             "`.push()` expects a list or string",
         ),
-        ("unsupported", "o.notes.drain(0..1)", "drain"),
+        (
+            "unsupported",
+            "o.notes.drain(0..1)",
+            "range end index 1 out of range",
+        ),
         ("temporary", "make().notes.push(1)", "push"),
     ] {
         let d = fails_data(&e, "m", f);

@@ -164,7 +164,25 @@ enum Collect {
 
 /// Methods that work on a local variable in place: the mutating ones, plus `len` and `is_empty`
 /// (which borrow, so a list of elements stays in its variable).
-const MUT_METHODS: &[&str] = &["push", "pop", "extend", "push_str", "retain", "sort_by_key"];
+const MUT_METHODS: &[&str] = &[
+    "push",
+    "pop",
+    "extend",
+    "push_str",
+    "retain",
+    "sort_by_key",
+    "remove",
+    "insert",
+    "clear",
+    "truncate",
+    "swap",
+    "drain",
+    "dedup",
+    "sort",
+    "sort_by",
+    "reverse",
+    "insert_str",
+];
 
 impl<'c, 'a> Gen<'c, 'a> {
     fn new(ctx: &'c ModuleCtx<'a>, name: Rc<str>, span: Span) -> Self {
@@ -1488,6 +1506,24 @@ impl<'c, 'a> Gen<'c, 'a> {
         turbofish: Option<&str>,
         span: Span,
     ) -> R<()> {
+        // `v.drain(a..)` and `v.drain(..)`: the start alone (to the end of the list).
+        if let (
+            "drain",
+            [ExprIr {
+                kind: ExprKind::Range { from, to: None, .. },
+                span: rspan,
+            }],
+        ) = (method, args)
+        {
+            let start = match from {
+                Some(f) => (**f).clone(),
+                None => ExprIr {
+                    kind: ExprKind::Lit(LitIr::Int(0)),
+                    span: *rspan,
+                },
+            };
+            return self.method_call(recv, method, &[start], turbofish, span);
+        }
         // A run of calls with literal arguments ending here (`.flex().gap_2().opacity(0.5)`).
         if literal_call(method, args).is_some() {
             let mut run = vec![(method, args, turbofish, span)];

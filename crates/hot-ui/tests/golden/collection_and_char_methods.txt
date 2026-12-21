@@ -3,4 +3,4 @@ Ok(())
 == tree
 div#compiled(Ledger)
 == diagnostics
-golden.rs:7:45: unknown method `.sort()` on list/iterator
+golden.rs:7:132: unknown method `.is_alphabetic()` on char

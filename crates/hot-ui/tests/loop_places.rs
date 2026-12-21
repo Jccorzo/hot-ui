@@ -303,3 +303,109 @@ pub fn view(ui: &mut Ui, state: &mut State) -> (i64, i64) {
     assert_eq!(out, HotVal::tuple(vec![HotVal::Int(13), HotVal::Int(5)]));
     assert_eq!(field(&state, "on"), &HotVal::Bool(true));
 }
+
+#[test]
+fn list_methods_change_the_list_in_place() {
+    let e = engine(
+        r#"
+use std::cmp::Ordering;
+fn tidy(v: &mut Vec<i64>) { v.sort(); v.dedup(); }
+pub fn view(ui: &mut Ui, state: &mut State) -> String {
+    let mut v = vec![3, 1, 2, 3, 3, 9];
+    let r = v.remove(0);
+    v.insert(1, 7);
+    v.swap(0, 1);
+    tidy(&mut v);
+    let mut w = v.clone();
+    w.reverse();
+    w.truncate(2);
+    let d: Vec<i64> = v.drain(1..3).collect();
+    let mut all = vec![1, 2, 3];
+    let rest = all.drain(1..);
+    let gone = all.drain(..);
+    state.items.sort_by(|a, b| b.name.cmp(&a.name));
+    state.items.insert(0, Item { on: true, name: String::from("w") });
+    let first = state.items.remove(1);
+    state.items[0].name.insert_str(0, "<");
+    state.items[0].name.insert(1, '-');
+    let mut s = String::from("héllo");
+    s.truncate(3);
+    let c = s.remove(1);
+    let mut t = String::from("x");
+    t.clear();
+    let mut e: Vec<i64> = vec![5];
+    e.clear();
+    let o = 1.cmp(&2);
+    let p = 2.5_f64.partial_cmp(&1.0);
+    format!(
+        "{} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {} {:?} {} {:?} {:?} {}",
+        r, v, w, d, rest, gone, all, first.name, s, c, t, e.len(), o, p,
+        o == Ordering::Less && o.reverse() == Ordering::Greater
+    )
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::str("3 [1, 7, 9] [9, 7] [2, 3] [2, 3] [1] [] y h é \"\" 0 Less Some(Greater) true")
+    );
+    assert_eq!(field(&state, "items.0.name"), &HotVal::str("<-w"));
+    assert_eq!(field(&state, "items.1.name"), &HotVal::str("x"));
+}
+
+#[test]
+fn list_methods_fail_as_rust_panics() {
+    for (src, want) in [
+        (
+            "let mut v = vec![1]; v.remove(3);",
+            "removal index (is 3) should be < len (is 1)",
+        ),
+        (
+            "let mut v = vec![1]; v.insert(3, 0);",
+            "insertion index (is 3) should be <= len (is 1)",
+        ),
+        (
+            "let mut v = vec![1]; v.swap(0, 2);",
+            "the len is 1 but the index is 2",
+        ),
+        (
+            "let mut v = vec![1]; v.drain(0..4);",
+            "range end index 4 out of range",
+        ),
+        (
+            "let mut s = String::from(\"é\"); s.truncate(1);",
+            "not a char boundary",
+        ),
+    ] {
+        let e = engine(&format!(
+            "pub fn view(ui: &mut Ui, state: &mut State) {{ {src} }}"
+        ));
+        let (out, _, _) = try_run(&e, "view");
+        let d = out.unwrap_err();
+        assert!(d.message.contains(want), "{src}: {d}");
+    }
+}
+
+#[test]
+fn an_ordering_matches_its_variants() {
+    let e = engine(
+        r#"
+use std::cmp::Ordering;
+pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
+    let mut n = 0;
+    for (a, b) in [(1, 2), (2, 2), (3, 2)] {
+        n = n * 10 + match a.cmp(&b) {
+            Ordering::Less => 1,
+            Ordering::Equal => 2,
+            Ordering::Greater => 3,
+        };
+    }
+    if "b".cmp("a").then(Ordering::Less).is_gt() { n += 1000; }
+    n
+}
+"#,
+    );
+    let (out, _, _) = run(&e, "view");
+    assert_eq!(out, HotVal::Int(1123));
+}
