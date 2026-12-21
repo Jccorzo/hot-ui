@@ -1175,7 +1175,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         self.depth += 1 - i32::from(argc);
         self.after_call(span)?;
         for ix in places {
-            self.put_place(ix, span)?;
+            self.put_place(ix, true, span)?;
         }
         Ok(())
     }
@@ -1192,11 +1192,13 @@ impl<'c, 'a> Gen<'c, 'a> {
         Ok(())
     }
 
-    /// Moves the value held for place `ix` back to the place.
-    fn put_place(&mut self, ix: u32, span: Span) -> R<()> {
+    /// Moves the value held for place `ix` back to the place; `copied`: the place was passed
+    /// to a call as a copy (`TakePlace` with `a` = 1), and is left as it is when the callee
+    /// did not change the copy (a host may have written the place itself meanwhile).
+    fn put_place(&mut self, ix: u32, copied: bool, span: Span) -> R<()> {
         let root = self.places[ix as usize].root;
         self.on_local(Some(root), span, |g| {
-            g.emit(Op::PutPlace, 0, ix, span).map(drop)
+            g.emit(Op::PutPlace, u8::from(copied), ix, span).map(drop)
         })
     }
 
@@ -1312,7 +1314,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             span,
         )?;
         for ix in places {
-            self.put_place(ix, span)?;
+            self.put_place(ix, true, span)?;
         }
         Ok(())
     }
@@ -1371,7 +1373,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             g.emit(Op::TakePlace, 0, ix, span).map(drop)
         })?;
         self.emit_method(method, turbofish, argc, Some(held), Some(held), &[], span)?;
-        self.put_place(ix, span)
+        self.put_place(ix, false, span)
     }
 
     /// Records place `steps` below local `root`, evaluating its indexes into slots now; returns

@@ -160,3 +160,25 @@ pub fn per_iteration() -> i64 {
     );
     assert_eq!(int(&e, "per_iteration"), 4 + 8 + 12);
 }
+
+#[test]
+fn a_mut_parameter_changed_by_a_closure_is_written_back() {
+    let e = engine(
+        r#"
+#[derive(Clone, Debug, Default)]
+pub struct Acc { pub total: i64, pub seen: Vec<i64> }
+fn helper(s: &mut Acc, n: &mut i64) {
+    let mut add = |v: i64| { s.total += v; s.seen.push(v); *n += 1; };
+    add(2);
+    add(3);
+}
+pub fn via_helper() -> i64 {
+    let mut acc = Acc { total: 0, seen: Vec::new() };
+    let mut n = 0;
+    helper(&mut acc, &mut n);
+    acc.total * 100 + acc.seen.len() as i64 * 10 + n
+}
+"#,
+    );
+    assert_eq!(int(&e, "via_helper"), 522);
+}

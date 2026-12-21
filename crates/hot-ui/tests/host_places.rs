@@ -1,0 +1,358 @@
+//! `&mut` places handed to host calls, on an immediate-mode backend shaped like egui (see
+//! `imm`): a host widget writes the guest's place while it runs (`ui.checkbox(&mut s.on, ..)`),
+//! or later through a widget it returned (`ui.add(Knob::new(&mut s.v))`), from the function
+//! itself or from closures the host runs at once (`ui.group(|ui| ..)`); and the `&mut`
+//! parameter of the entry function, passed as a `HotPlace`, holds its final value when the run
+//! ends.
+
+#![cfg(feature = "vm")]
+
+mod imm;
+use imm::*;
+
+use hot_ui::{EvalLimits, HotEngine, HotPlace, HotVal, RtVal};
+
+const TYPES: &str = r#"
+#[derive(Clone, Debug, Default)]
+pub struct Item { pub on: bool, pub name: String }
+
+#[derive(Clone, Debug, Default)]
+pub struct State { pub on: bool, pub name: String, pub v: f64, pub count: i64, pub items: Vec<Item> }
+
+pub fn init() -> State {
+    State {
+        on: false,
+        name: "a".to_string(),
+        v: 1.0,
+        count: 0,
+        items: vec![Item { on: false, name: "x".to_string() }, Item { on: true, name: "y".to_string() }],
+    }
+}
+"#;
+
+fn engine(body: &str) -> HotEngine {
+    let mut e = HotEngine::new(EvalLimits::DEFAULT);
+    e.upsert_module("m", &format!("{TYPES}\n{body}"))
+        .expect("upserts");
+    e
+}
+
+/// Runs `f(ui, state)` with the state of `init()` passed as a place; returns what `f` returned,
+/// the state left in the place, and the ui's log.
+fn run(e: &HotEngine, f: &str) -> (HotVal, HotVal, Vec<String>) {
+    let (out, place, ui) = try_run(e, f);
+    match out {
+        Ok(v) => (v, place.get(), ui.log),
+        Err(d) => panic!("{f} failed: {d}"),
+    }
+}
+
+fn try_run(e: &HotEngine, f: &str) -> (Result<HotVal, hot_ui::HotDiagnostic>, HotPlace, Ui) {
+    let backend = Imm::new();
+    let init = e
+        .call(&backend, "m", "init", Vec::new(), None, None, &mut ())
+        .expect("init runs")
+        .into_hot()
+        .unwrap_or(HotVal::Unit);
+    let place = HotPlace::new(init);
+    let mut ui = Ui::default();
+    let out = e
+        .call(
+            &backend,
+            "m",
+            f,
+            vec![RtVal::Window, RtVal::MutRef(place.clone())],
+            None,
+            Some(&mut ui),
+            &mut (),
+        )
+        .map(|v| v.into_hot().unwrap_or(HotVal::Unit));
+    (out, place, ui)
+}
+
+fn field<'a>(v: &'a HotVal, path: &str) -> &'a HotVal {
+    let mut cur = v;
+    for seg in path.split('.') {
+        cur = match seg.parse::<usize>() {
+            Ok(i) => match cur {
+                HotVal::List(items) => &items[i],
+                other => panic!("no index {i} in {other:?}"),
+            },
+            Err(_) => cur
+                .field(seg)
+                .unwrap_or_else(|| panic!("no field {seg} in {cur:?}")),
+        };
+    }
+    cur
+}
+
+#[test]
+fn a_host_widget_writes_a_local() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> (bool, String) {
+    let mut flag = false;
+    let changed = ui.checkbox(&mut flag, "flag");
+    let mut text = String::from("hi");
+    ui.text(&mut text);
+    ui.text(&mut text);
+    (flag && changed, text)
+}
+"#,
+    );
+    let (out, _, log) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![HotVal::Bool(true), HotVal::str("hi++")])
+    );
+    assert_eq!(log, vec!["checkbox flag"]);
+}
+
+#[test]
+fn a_host_widget_writes_a_field_and_a_list_element() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> bool {
+    ui.checkbox(&mut state.on, "on");
+    let i = 1;
+    ui.checkbox(&mut state.items[i].on, "item");
+    ui.checkbox(&mut state.items[0].on, "item");
+    ui.text(&mut state.items[0].name);
+    let mut local = init();
+    ui.checkbox(&mut local.items[1].on, "local");
+    state.on && local.items[1].on == false
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(out, HotVal::Bool(true));
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "items.1.on"), &HotVal::Bool(false));
+    assert_eq!(field(&state, "items.0.name"), &HotVal::str("x+"));
+}
+
+#[test]
+fn a_field_of_a_mut_parameter_of_a_helper() {
+    let e = engine(
+        r#"
+fn toggle(ui: &mut Ui, s: &mut State) {
+    ui.checkbox(&mut s.on, "on");
+    ui.text(&mut s.name);
+}
+pub fn view(ui: &mut Ui, state: &mut State) -> String {
+    toggle(ui, state);
+    toggle(ui, state);
+    toggle(ui, state);
+    state.name.clone()
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(out, HotVal::str("a+++"));
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+++"));
+}
+
+#[test]
+fn a_widget_made_with_a_place_writes_it_when_it_is_added() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> f64 {
+    ui.add(Knob::new(&mut state.v).step(2.0));
+    let k = Knob::new(&mut state.v).step(0.5);
+    ui.label("between");
+    ui.add(k);
+    let mut local = 10.0;
+    let k = Knob::new(&mut local).also(&mut state.count);
+    ui.add(k);
+    state.v + local
+}
+"#,
+    );
+    let (out, state, log) = run(&e, "view");
+    assert_eq!(field(&state, "v"), &HotVal::Float(3.5));
+    assert_eq!(field(&state, "count"), &HotVal::Int(42));
+    assert_eq!(out, HotVal::Float(3.5 + 11.0));
+    assert_eq!(log, vec!["between"]);
+}
+
+#[test]
+fn the_same_inside_a_group() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> (i64, bool, f64) {
+    let mut flag = false;
+    let mut count = 0;
+    let i = 1;
+    ui.group(|ui| {
+        ui.checkbox(&mut flag, "flag");
+        ui.checkbox(&mut state.on, "on");
+        ui.checkbox(&mut state.items[i].on, "item");
+        ui.text(&mut state.name);
+        ui.add(Knob::new(&mut state.v).step(2.0));
+        let k = Knob::new(&mut state.v);
+        ui.add(k);
+        count += 1;
+        state.count += 1;
+    });
+    (count, flag, state.v)
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![HotVal::Int(1), HotVal::Bool(true), HotVal::Float(4.0)])
+    );
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "items.1.on"), &HotVal::Bool(false));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+    assert_eq!(field(&state, "v"), &HotVal::Float(4.0));
+    assert_eq!(field(&state, "count"), &HotVal::Int(1));
+}
+
+#[test]
+fn two_groups_deep() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> (i64, bool, f64) {
+    let mut flag = false;
+    let mut count = 0;
+    ui.group(|ui| {
+        count += 1;
+        ui.group(|ui| {
+            ui.checkbox(&mut flag, "flag");
+            ui.checkbox(&mut state.items[0].on, "item");
+            ui.text(&mut state.name);
+            let k = Knob::new(&mut state.v).step(3.0);
+            ui.add(k);
+            count += 10;
+            state.count += 5;
+        });
+        ui.text(&mut state.name);
+        count += 100;
+    });
+    (count, flag, state.v)
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![
+            HotVal::Int(111),
+            HotVal::Bool(true),
+            HotVal::Float(4.0)
+        ])
+    );
+    assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "name"), &HotVal::str("a++"));
+    assert_eq!(field(&state, "v"), &HotVal::Float(4.0));
+    assert_eq!(field(&state, "count"), &HotVal::Int(5));
+}
+
+#[test]
+fn a_host_table_function_and_a_temporary() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
+    let mut n = 1;
+    bump(&mut n);
+    bump(&mut state.count);
+    bump(&mut 40);
+    let mut many = vec![1, 2];
+    bump(&mut many[1]);
+    n * 100 + many[1]
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(out, HotVal::Int(203));
+    assert_eq!(field(&state, "count"), &HotVal::Int(1));
+}
+
+#[test]
+fn a_closure_the_host_passes_a_place() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) {
+    ui.edit(|v| {
+        *v += 4;
+        bump(&mut *v);
+    });
+    let mut seen = 0;
+    ui.edit(|v| { seen = *v; *v = 9; });
+    ui.label(&format!("seen {seen}"));
+}
+"#,
+    );
+    let (_, _, log) = run(&e, "view");
+    assert_eq!(log, vec!["edited 6", "edited 9", "seen 1"]);
+}
+
+#[test]
+fn an_entry_parameter_passed_as_data_works_as_before() {
+    let e = engine(
+        r#"
+pub fn view(ui: &mut Ui, state: &mut State) -> bool {
+    ui.checkbox(&mut state.on, "on");
+    state.on
+}
+"#,
+    );
+    let backend = Imm::new();
+    let init = e
+        .call(&backend, "m", "init", Vec::new(), None, None, &mut ())
+        .unwrap_or_else(|d| panic!("{d}"))
+        .into_hot()
+        .unwrap_or(HotVal::Unit);
+    let mut ui = Ui::default();
+    let out = e
+        .call(
+            &backend,
+            "m",
+            "view",
+            vec![RtVal::Window, RtVal::Data(init)],
+            None,
+            Some(&mut ui),
+            &mut (),
+        )
+        .unwrap_or_else(|d| panic!("{d}"));
+    assert_eq!(out.into_hot().ok(), Some(HotVal::Bool(true)));
+}
+
+#[test]
+fn a_failed_run_leaves_the_place_as_it_was() {
+    let e = engine(
+        r#"
+pub fn unknown(ui: &mut Ui, state: &mut State) {
+    ui.checkbox(&mut state.on, "on");
+    state.count = 7;
+    ui.no_such_widget();
+}
+pub fn in_group(ui: &mut Ui, state: &mut State) {
+    ui.group(|ui| {
+        ui.checkbox(&mut state.on, "on");
+        state.count = 7;
+        ui.no_such_widget();
+    });
+}
+pub fn spins(ui: &mut Ui, state: &mut State) {
+    ui.checkbox(&mut state.on, "on");
+    loop { state.count += 1; }
+}
+"#,
+    );
+    for f in ["unknown", "in_group", "spins"] {
+        let (out, place, _) = try_run(&e, f);
+        let d = out.expect_err("the run fails");
+        assert!(
+            d.message.contains("no_such_widget") || d.message.contains("operations"),
+            "{f}: {d}"
+        );
+        let state = place.get();
+        assert_eq!(field(&state, "on"), &HotVal::Bool(false), "{f}");
+        assert_eq!(field(&state, "count"), &HotVal::Int(0), "{f}");
+    }
+}
