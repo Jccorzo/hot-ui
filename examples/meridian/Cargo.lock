@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "hot-ui"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "hot-ui-macros",
  "notify",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "hot-ui-macros"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "proc-macro2",
  "quote",
