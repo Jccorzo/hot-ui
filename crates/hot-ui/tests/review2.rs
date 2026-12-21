@@ -356,3 +356,17 @@ pub fn f({U}) -> String {{
         "not a constant",
     );
 }
+
+/// A closure keeps the copies it captures and changes from one call to the next (a `move`
+/// counter); the function's variable stays as it was, and each closure has its own.
+#[test]
+fn a_move_closure_keeps_what_it_changes_across_calls() {
+    rust_ints(
+        r#"
+pub fn counter(U) -> i64 { let mut n = 0; let mut f = move || { n += 1; n }; f(); f(); let c = f(); c * 10 + n }
+pub fn two(U) -> i64 { let n = 5; let mut a = move || { let mut m = n; m += 1; m }; let mut v = vec![1]; let mut g = move || { v.push(2); v.len() as i64 }; a(); g(); g() * 100 + a() }
+pub fn each(U) -> i64 { let mk = |start: i64| move || { let mut s = start; s += 1; s }; let mut k = 0; let mut f = move || { k += 1; k }; let mut h = move || { k += 10; k }; f(); h(); f() * 100 + h() + mk(1)() * 0 }
+"#,
+        &[("counter", 30), ("two", 306), ("each", 220)],
+    );
+}

@@ -1895,7 +1895,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         for (k, &s) in child.captures.iter().enumerate() {
                             let slot = &mut self.stack[base + s as usize];
                             let shared = child.capture_shared.get(k).copied().unwrap_or(false);
-                            caps.push(match slot {
+                            let owned = child.capture_owned.get(k).copied().unwrap_or(false);
+                            let cap = match slot {
                                 // The closure and this frame share the local.
                                 Slot::Cell(c) if shared => Slot::Cell(c.clone()),
                                 // A copy of it.
@@ -1904,7 +1905,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     Some(v) => v,
                                     None => std::mem::replace(slot, Slot::Moved),
                                 },
-                            });
+                            };
+                            // A copy the closure changes: in a cell of the closure's own.
+                            caps.push(if owned { Slot::new_cell(cap) } else { cap });
                         }
                         self.alloc(64 + caps.len() * 16, span)?;
                         let mut deepest = 0;

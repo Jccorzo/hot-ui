@@ -150,6 +150,9 @@ pub(crate) struct Proto {
     /// Closures: for each capture, whether the closure shares the enclosing frame's cell of the
     /// local (a closure without `move` capturing a local kept in a cell) instead of copying it.
     pub capture_shared: Vec<bool>,
+    /// Closures: for each capture it copies, whether the closure keeps its copy in a cell of
+    /// its own, so what a call changes (a `move` closure's counter) is there on the next call.
+    pub capture_owned: Vec<bool>,
     /// Functions: which parameters are `&mut` values written back to the caller.
     pub param_mut_ref: Vec<bool>,
     /// The calls of a closure value ([`Op::CallValue`]): for each argument, the local a `&mut`

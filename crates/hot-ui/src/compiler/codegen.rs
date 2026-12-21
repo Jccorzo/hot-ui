@@ -151,6 +151,7 @@ struct Gen<'c, 'a> {
     nparams: u16,
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
+    capture_owned: Vec<bool>,
     param_mut_ref: Vec<bool>,
     value_calls: Vec<Box<[Option<u16>]>>,
     first_param_slot: Option<u16>,
@@ -230,6 +231,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             nparams: 0,
             captures: Vec::new(),
             capture_shared: Vec::new(),
+            capture_owned: Vec::new(),
             param_mut_ref: Vec::new(),
             value_calls: Vec::new(),
             first_param_slot: None,
@@ -283,6 +285,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             nparams: self.nparams,
             captures: self.captures,
             capture_shared: self.capture_shared,
+            capture_owned: self.capture_owned,
             param_mut_ref: self.param_mut_ref,
             value_calls: self.value_calls,
             first_param_slot: self.first_param_slot,
@@ -2253,6 +2256,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
         }
         g.nparams = params.len() as u16;
+        let changed = changed_locals(body);
         for (name, parent_slot) in &caps {
             let slot = g.new_slot(name)?;
             g.scopes[0].push((
@@ -2267,7 +2271,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);
-            if shared {
+            // A copy the closure changes stays changed from one call to the next.
+            let owned = !shared && changed.contains(name);
+            g.capture_owned.push(owned);
+            if shared || owned {
                 g.slot_cell[slot as usize] = true;
             } else {
                 g.mark_cell(name, slot);
@@ -2480,7 +2487,6 @@ fn root_var(e: &ExprIr) -> Option<&str> {
 fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut captured: HashSet<String> = HashSet::new();
-    let mut changed: HashSet<String> = HashSet::new();
     crate::ir::visit_expr(body, &mut |e| match &e.kind {
         ExprKind::Closure {
             captures,
@@ -2498,6 +2504,18 @@ fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<Stri
                 .filter(|c| refs.contains(&c.as_str()))
                 .cloned(),
         ),
+        _ => {}
+    });
+    let changed = changed_locals(body);
+    captured.retain(|n| changed.contains(n));
+    captured
+}
+
+/// The names of the variables `body` may change (an assignment, `&mut`, a method that changes
+/// its receiver, a call it is handed to as it is), in it or in its closures, by name.
+fn changed_locals(body: &ExprIr) -> std::collections::HashSet<String> {
+    let mut changed = std::collections::HashSet::new();
+    crate::ir::visit_expr(body, &mut |e| match &e.kind {
         ExprKind::Assign { target, .. } | ExprKind::AssignOp { target, .. } => {
             changed.extend(root_var(target).map(str::to_string));
         }
@@ -2518,8 +2536,7 @@ fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<Stri
         ExprKind::Call { args, .. } => changed.extend(passed_bare(args)),
         _ => {}
     });
-    captured.retain(|n| changed.contains(n));
-    captured
+    changed
 }
 
 /// The variables among `args` passed as they are (`f(x)`, `f(*x)`).
