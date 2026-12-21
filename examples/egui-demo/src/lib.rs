@@ -10,8 +10,10 @@ pub mod views {
     pub mod bench;
     pub mod buttons;
     pub mod containers;
+    pub mod form;
     pub mod layout;
     pub mod misc;
+    pub mod panels;
     pub mod responses;
     pub mod text;
     pub mod widgets;
@@ -24,8 +26,10 @@ pub mod sources {
         ("views::bench", include_str!("views/bench.rs")),
         ("views::buttons", include_str!("views/buttons.rs")),
         ("views::containers", include_str!("views/containers.rs")),
+        ("views::form", include_str!("views/form.rs")),
         ("views::layout", include_str!("views/layout.rs")),
         ("views::misc", include_str!("views/misc.rs")),
+        ("views::panels", include_str!("views/panels.rs")),
         ("views::responses", include_str!("views/responses.rs")),
         ("views::text", include_str!("views/text.rs")),
         ("views::widgets", include_str!("views/widgets.rs")),

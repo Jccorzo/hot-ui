@@ -79,6 +79,7 @@ pub fn hot_container_call(
     let a = &*args;
     let c = method;
     if matches!(m, NodeM::Show | NodeM::ShowUnindented) {
+        hot_arity(a, c, 2)?;
         hot_expect_ui(a, c, 0)?;
         let closure = hot_closure(a, c, 1)?;
         let (ui, backend, cx) = hot_split_ctx(ctx, c)?;

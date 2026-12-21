@@ -10,7 +10,7 @@ use egui_demo::EguiBackend;
 use egui_demo::hot_egui::{
     FnM, NodeM, ValM, hot_call_fn, hot_node_arity, hot_node_call, hot_value_method,
 };
-use hot_ui::{Args, Ctx, HotVal, NodeCall, RtVal};
+use hot_ui::{Args, Ctx, HotPlace, HotVal, NodeCall, RtVal};
 
 /// Runs `f` with a context whose window is a `Ui` of a headless frame.
 fn with_ctx(f: impl FnOnce(&mut Ctx<'_, EguiBackend>)) {
@@ -32,9 +32,34 @@ fn with_ctx(f: impl FnOnce(&mut Ctx<'_, EguiBackend>)) {
 }
 
 /// A sample of each node kind, built through its constructor.
-fn nodes() -> Vec<(FnM, Vec<HotVal>)> {
+fn nodes(response: &egui::Response) -> Vec<(FnM, Vec<RtVal<EguiBackend>>)> {
     let s = || HotVal::str("x");
-    vec![
+    let place = |v: HotVal| RtVal::MutRef(HotPlace::new(v));
+    let data = |vals: Vec<HotVal>| vals.into_iter().map(RtVal::Data).collect::<Vec<_>>();
+    let mut out: Vec<(FnM, Vec<RtVal<EguiBackend>>)> = vec![
+        (
+            FnM::CheckboxNew,
+            vec![place(HotVal::Bool(true)), RtVal::Data(s())],
+        ),
+        (
+            FnM::SliderNew,
+            vec![
+                place(HotVal::Int(1)),
+                RtVal::Data(HotVal::list(vec![HotVal::Int(0), HotVal::Int(9)])),
+            ],
+        ),
+        (FnM::DragValueNew, vec![place(HotVal::Float(1.0))]),
+        (FnM::TextEditSingleline, vec![place(s())]),
+        (FnM::WindowNew, data(vec![s()])),
+        (FnM::PanelLeft, data(vec![s()])),
+        (FnM::CentralPanelDefault, vec![]),
+        (FnM::AreaNew, data(vec![HotVal::opaque(egui::Id::NULL)])),
+        (FnM::ModalNew, data(vec![HotVal::opaque(egui::Id::NULL)])),
+        (FnM::ComboBoxFromLabel, data(vec![s()])),
+        (FnM::MenuBarNew, vec![]),
+        (FnM::PopupMenu, data(vec![HotVal::opaque(response.clone())])),
+    ];
+    let owned: Vec<(FnM, Vec<HotVal>)> = vec![
         (FnM::ButtonNew, vec![s()]),
         (FnM::LabelNew, vec![s()]),
         (FnM::SeparatorDefault, vec![]),
@@ -47,25 +72,28 @@ fn nodes() -> Vec<(FnM, Vec<HotVal>)> {
         (FnM::ScrollAreaVertical, vec![]),
         (FnM::CollapsingHeaderNew, vec![s()]),
         (FnM::GridNew, vec![s()]),
-    ]
+    ];
+    out.extend(owned.into_iter().map(|(f, v)| (f, data(v))));
+    out
 }
 
 #[test]
 fn every_builder_method_is_a_method_of_some_node() {
     with_ctx(|ctx| {
+        let response = ctx.window.as_deref_mut().expect("a ui").label("x");
         for (name, m) in NodeM::NAMES.iter().zip(NodeM::ALL) {
             if matches!(m, NodeM::Ui | NodeM::Show | NodeM::ShowUnindented) {
                 continue; // shown in the parity tests
             }
             let mut answered = false;
-            for (ctor, args) in nodes() {
-                let args: Vec<RtVal<EguiBackend>> = args.into_iter().map(RtVal::Data).collect();
+            for (ctor, args) in nodes(&response) {
                 let Ok(RtVal::Node(mut node)) = hot_call_fn(ctor, &args[..], ctx) else {
                     panic!("{ctor:?} did not build a node");
                 };
-                let mut vals: Vec<RtVal<EguiBackend>> = (0..hot_node_arity(*m))
-                    .map(|_| RtVal::Data(HotVal::Int(0)))
-                    .collect();
+                // A method whose arity differs by node checks it in the node's own arm.
+                let arity = hot_node_arity(*m).unwrap_or(0);
+                let mut vals: Vec<RtVal<EguiBackend>> =
+                    (0..arity).map(|_| RtVal::Data(HotVal::Int(0))).collect();
                 match hot_node_call(&mut node, *m, name, &mut Args::from_vals(&mut vals), ctx) {
                     Err(e) if e.starts_with("unknown method") => {}
                     Ok(NodeCall::Applied) | Err(_) => answered = true,

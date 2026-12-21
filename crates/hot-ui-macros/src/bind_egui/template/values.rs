@@ -291,6 +291,30 @@ pub fn hot_path_data(path: &[::std::string::String]) -> ::std::option::Option<ho
         PathM::CursorIconHelp => o(__egui::CursorIcon::Help),
         PathM::CursorIconWait => o(__egui::CursorIcon::Wait),
         PathM::CursorIconMove => o(__egui::CursorIcon::Move),
+        PathM::SliderClampingNever => o(__egui::SliderClamping::Never),
+        PathM::SliderClampingEdits => o(__egui::SliderClamping::Edits),
+        PathM::SliderClampingAlways => o(__egui::SliderClamping::Always),
+        PathM::SliderOrientationHorizontal => o(__egui::SliderOrientation::Horizontal),
+        PathM::SliderOrientationVertical => o(__egui::SliderOrientation::Vertical),
+        PathM::OrderBackground => o(__egui::Order::Background),
+        PathM::OrderMiddle => o(__egui::Order::Middle),
+        PathM::OrderForeground => o(__egui::Order::Foreground),
+        PathM::OrderTooltip => o(__egui::Order::Tooltip),
+        PathM::OrderDebug => o(__egui::Order::Debug),
+        PathM::PopupCloseBehaviorCloseOnClick => o(__egui::PopupCloseBehavior::CloseOnClick),
+        PathM::PopupCloseBehaviorCloseOnClickOutside => {
+            o(__egui::PopupCloseBehavior::CloseOnClickOutside)
+        }
+        PathM::PopupCloseBehaviorIgnoreClicks => o(__egui::PopupCloseBehavior::IgnoreClicks),
+        PathM::Align2LeftTop => o(__egui::Align2::LEFT_TOP),
+        PathM::Align2CenterTop => o(__egui::Align2::CENTER_TOP),
+        PathM::Align2RightTop => o(__egui::Align2::RIGHT_TOP),
+        PathM::Align2LeftCenter => o(__egui::Align2::LEFT_CENTER),
+        PathM::Align2CenterCenter => o(__egui::Align2::CENTER_CENTER),
+        PathM::Align2RightCenter => o(__egui::Align2::RIGHT_CENTER),
+        PathM::Align2LeftBottom => o(__egui::Align2::LEFT_BOTTOM),
+        PathM::Align2CenterBottom => o(__egui::Align2::CENTER_BOTTOM),
+        PathM::Align2RightBottom => o(__egui::Align2::RIGHT_BOTTOM),
     })
 }
 

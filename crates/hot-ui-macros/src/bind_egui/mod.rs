@@ -28,6 +28,8 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("values.rs", include_str!("template/values.rs")),
     ("widgets.rs", include_str!("template/widgets.rs")),
     ("containers.rs", include_str!("template/containers.rs")),
+    ("places.rs", include_str!("template/places.rs")),
+    ("windows.rs", include_str!("template/windows.rs")),
 ];
 
 pub fn expand_bind_egui(input: TokenStream) -> TokenStream {

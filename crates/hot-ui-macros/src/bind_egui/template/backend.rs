@@ -87,9 +87,24 @@ impl EguiBackend {
         ui: &mut __egui::Ui,
         args: ::std::vec::Vec<hot_ui::HotVal>,
     ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
+        let args = args.into_iter().map(hot_ui::RtVal::Data).collect();
+        self.run_view_with(engine, module, function, ui, args)
+    }
+
+    /// [`EguiBackend::run_view`] with arguments of any kind: pass a `&mut` parameter as
+    /// `RtVal::MutRef(place)` (a `hot_ui::HotPlace::new(value)`), and its final value is in
+    /// the place when the run succeeds.
+    pub fn run_view_with(
+        &self,
+        engine: &hot_ui::HotEngine,
+        module: &str,
+        function: &str,
+        ui: &mut __egui::Ui,
+        args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
+    ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
         let mut all = ::std::vec::Vec::with_capacity(args.len() + 1);
         all.push(hot_ui::RtVal::Window);
-        all.extend(args.into_iter().map(hot_ui::RtVal::Data));
+        all.extend(args);
         let out = engine.call(
             self,
             module,
@@ -464,6 +479,12 @@ pub fn hot_call_fn<S: ArgSource + ?Sized>(
         return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
     }
     if let ::std::option::Option::Some(node) = hot_container_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    if let ::std::option::Option::Some(node) = hot_place_widget_ctor(f, args)? {
+        return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
+    }
+    if let ::std::option::Option::Some(node) = hot_window_ctor(f, args)? {
         return ::std::result::Result::Ok(hot_ui::RtVal::Node(node));
     }
     hot_value_fn(f, args, ctx)

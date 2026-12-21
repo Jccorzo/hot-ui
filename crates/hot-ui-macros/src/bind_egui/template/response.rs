@@ -86,6 +86,15 @@ pub fn hot_response_method(
             _ => ::std::result::Result::Ok(::std::option::Option::None),
         };
     }
+    if let ::std::option::Option::Some(r) = o.downcast_ref::<ModalResponse>() {
+        return match RespM::lookup(method) {
+            ::std::option::Option::Some(RespM::ShouldClose) => {
+                hot_arity(args, method, 0)?;
+                hot_ok(hot_data(hot_ui::HotVal::Bool(r.should_close)))
+            }
+            _ => ::std::result::Result::Ok(::std::option::Option::None),
+        };
+    }
     ::std::result::Result::Ok(::std::option::Option::None)
 }
 
@@ -258,7 +267,7 @@ pub fn hot_response_call(
             r.scroll_to_me(align);
             hot_ok(hot_data(hot_ui::HotVal::Unit))
         }
-        RespM::FullyOpen | RespM::FullyClosed => {
+        RespM::FullyOpen | RespM::FullyClosed | RespM::ShouldClose => {
             ::std::result::Result::Ok(::std::option::Option::None)
         }
     }
@@ -296,6 +305,16 @@ pub fn hot_response_field(
                 ::std::option::Option::None => hot_ui::HotVal::none(),
             }),
             "openness" => ::std::option::Option::Some(hot_ui::HotVal::Float(f64::from(r.openness))),
+            _ => ::std::option::Option::None,
+        };
+    }
+    if let ::std::option::Option::Some(r) = o.downcast_ref::<ModalResponse>() {
+        return match field {
+            "inner" => ::std::option::Option::Some(r.inner.clone()),
+            "response" => ::std::option::Option::Some(hot_ui::HotVal::opaque(r.response.clone())),
+            "backdrop_response" => {
+                ::std::option::Option::Some(hot_ui::HotVal::opaque(r.backdrop_response.clone()))
+            }
             _ => ::std::option::Option::None,
         };
     }

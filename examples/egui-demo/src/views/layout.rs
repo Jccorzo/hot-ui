@@ -79,3 +79,22 @@ pub fn row_is_horizontal(ui: &mut egui::Ui) -> bool {
     });
     r.inner
 }
+
+/// Counts the rows it adds from inside their closures: the closures change `n` of this
+/// function.
+pub fn counted_rows(ui: &mut egui::Ui) -> i64 {
+    let mut n = 0;
+    for i in 0..3 {
+        ui.horizontal(|ui| {
+            n += 1;
+            ui.label(format!("row {i}"));
+        });
+    }
+    ui.group(|ui| {
+        ui.vertical(|ui| {
+            n += 10;
+            ui.label("nested");
+        });
+    });
+    n
+}
