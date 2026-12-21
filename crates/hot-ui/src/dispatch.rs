@@ -26,6 +26,7 @@ pub struct HotFnEntry {
     ir: Arc<HotFnIr>,
     current: bool,
     fallback: Option<(Arc<FileScope>, Arc<HotFnIr>)>,
+    past_failed: bool,
 }
 
 impl HotFnEntry {
@@ -35,6 +36,7 @@ impl HotFnEntry {
             ir: r.ir,
             current: r.current,
             fallback: r.fallback,
+            past_failed: r.past_failed,
         }
     }
 }
@@ -89,6 +91,9 @@ pub enum HotArg<'a, E> {
     Value(HotVal),
     /// Named live child elements (`&mut HotSlots<E>`).
     Slots(&'a mut HotSlots<E>),
+    /// Named live child elements whose element type the caller does not know: a
+    /// `&mut HotSlots<E>`, which the runner uses when `E` is its backend's element type.
+    AnySlots(&'a mut (dyn Any + 'static)),
     /// A type-erased [`crate::HotCallback`] (`Box<ErasedCallback<W, C>>`).
     Callback(Box<dyn Any>),
     /// Placeholder for the `&mut Window` parameter.
@@ -96,6 +101,16 @@ pub enum HotArg<'a, E> {
     /// Placeholder for the `&mut App` / `&mut Cx` parameter.
     Cx,
 }
+
+/// The element type of the [`HotArg`]s a `#[hot_ui]` wrapper builds: it passes its slots as
+/// [`HotArg::AnySlots`], so the arguments name no element type.
+#[doc(hidden)]
+pub enum NoElement {}
+
+/// Stands for the window or the context parameter of a `#[hot_ui]` function that does not take
+/// one, in [`try_eval_ret`] and in the key of a [`RunnerAny`].
+#[doc(hidden)]
+pub enum Absent {}
 
 /// Type-erased runner for `(W, C, E)` when a `#[hot_ui]` function takes both `&mut W` and `&mut C`.
 pub type RunnerWithWindow<W, C, E> = Arc<
@@ -112,6 +127,22 @@ pub type RunnerCxOnly<C, E> = Arc<
 /// Type-erased runner for pure `(E)` functions taking neither window nor context (unit tests).
 pub type RunnerPure<E> =
     Arc<dyn Fn(&HotFnMeta, Option<HotFnEntry>, Vec<HotArg<'_, E>>) -> Option<E> + Send + Sync>;
+
+/// Type-erased runner for a `#[hot_ui]` function of any return type, by the window and context
+/// types it takes ([`Absent`] for one it does not take): what [`try_eval_ret`] calls. The run's
+/// value goes into the [`HotReturn`]; the runner returns whether it holds one.
+pub type RunnerAny<W, C> = Arc<
+    dyn Fn(
+            &HotFnMeta,
+            Option<HotFnEntry>,
+            Vec<HotArg<'_, NoElement>>,
+            Option<&mut W>,
+            Option<&mut C>,
+            &mut dyn HotReturn,
+        ) -> bool
+        + Send
+        + Sync,
+>;
 
 type RunnerKey = (TypeId, TypeId, TypeId);
 type ErasedRunner = Arc<dyn Any + Send + Sync>;
@@ -150,9 +181,75 @@ fn lookup_runner_cached<T: 'static + Clone>(key: RunnerKey) -> Option<T> {
     })
 }
 
-/// Registers the backend runner for `(W, C, E)` (both with-window and cx-only call shapes).
+/// The key of the [`RunnerAny`] for window type `W` and context type `C`.
+fn any_key<W: 'static, C: 'static>() -> RunnerKey {
+    (
+        TypeId::of::<W>(),
+        TypeId::of::<C>(),
+        TypeId::of::<dyn HotReturn>(),
+    )
+}
+
+/// The [`RunnerAny`] of backend `B` for a function taking a window of type `W` (`B::Window`, or
+/// [`Absent`]) and a context of type `C` (`B::Cx`, or [`Absent`] when `B::Cx` is `()`).
+fn any_runner<B: UiBackend, W: 'static, C: 'static>(
+    factory: Arc<dyn Fn() -> B + Send + Sync>,
+) -> RunnerAny<W, C> {
+    Arc::new(move |meta, entry, args, window, cx, ret| {
+        let window = window.and_then(|w| (w as &mut dyn Any).downcast_mut::<B::Window>());
+        let mut unit = ();
+        let cx = match cx {
+            Some(c) => (c as &mut dyn Any).downcast_mut::<B::Cx>(),
+            None => (&mut unit as &mut dyn Any).downcast_mut::<B::Cx>(),
+        };
+        let Some(cx) = cx else {
+            return false;
+        };
+        let backend = factory();
+        run_entry(&backend, meta, entry, args, window, cx, ret)
+    })
+}
+
+/// Registers `B`'s runners for every call shape `B` can run (see [`register_backend_runner`]).
+fn register_any_runners<B: UiBackend>(
+    map: &mut HashMap<RunnerKey, ErasedRunner>,
+    factory: Arc<dyn Fn() -> B + Send + Sync>,
+) {
+    map.insert(
+        any_key::<B::Window, B::Cx>(),
+        Arc::new(any_runner::<B, B::Window, B::Cx>(factory.clone())),
+    );
+    map.insert(
+        any_key::<Absent, B::Cx>(),
+        Arc::new(any_runner::<B, Absent, B::Cx>(factory.clone())),
+    );
+    if TypeId::of::<B::Cx>() == TypeId::of::<()>() {
+        map.insert(
+            any_key::<B::Window, Absent>(),
+            Arc::new(any_runner::<B, B::Window, Absent>(factory.clone())),
+        );
+        map.insert(
+            any_key::<Absent, Absent>(),
+            Arc::new(any_runner::<B, Absent, Absent>(factory)),
+        );
+    }
+}
+
+/// Registers backend `B` as the one that runs `#[hot_ui]` functions taking its window and
+/// context types: a bridge calls this once, with a function that makes the backend for a run.
+///
+/// The call shapes it serves, by the parameters a function takes:
+///
+/// - `&mut B::Window` and `&mut B::Cx`, and `&mut B::Cx` alone;
+/// - when `B::Cx` is `()`: `&mut B::Window` alone (a `&mut Ui`), and neither, the run getting
+///   no window and a `&mut ()` context. One backend serves the functions that take neither: the
+///   last one registered with a `()` context.
+///
+/// A function returns its element type through [`UiBackend::into_element`] when that type is
+/// `B::Element`, and any other type it can be converted to from the run's value (see
+/// [`try_eval_ret`]).
 pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send + Sync + 'static) {
-    let factory = Arc::new(make_backend);
+    let factory: Arc<dyn Fn() -> B + Send + Sync> = Arc::new(make_backend);
 
     // 1. Runner with (&mut W, &mut C).
     let f1 = factory.clone();
@@ -168,7 +265,7 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
     );
 
     // 2. Runner with (&mut C) only (no &mut Window parameter in the #[hot_ui] fn).
-    let f2 = factory;
+    let f2 = factory.clone();
     let cx_only: RunnerCxOnly<B::Cx, B::Element> = Arc::new(move |meta, entry, args, cx| {
         let backend = f2();
         run_with_backend_entry(&backend, meta, entry, args, None, cx)
@@ -182,6 +279,7 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
     if let Ok(mut map) = runners().write() {
         map.insert(key1, Arc::new(with_win));
         map.insert(key2, Arc::new(cx_only));
+        register_any_runners(&mut map, factory);
         RUNNERS_VER.fetch_add(1, Ordering::Release);
     }
 }
@@ -190,9 +288,10 @@ pub fn register_backend_runner<B: UiBackend>(make_backend: impl Fn() -> B + Send
 pub fn register_pure_runner<B: UiBackend<Window = (), Cx = ()>>(
     make_backend: impl Fn() -> B + Send + Sync + 'static,
 ) {
-    let factory = Arc::new(make_backend);
+    let factory: Arc<dyn Fn() -> B + Send + Sync> = Arc::new(make_backend);
+    let f1 = factory.clone();
     let pure: RunnerPure<B::Element> = Arc::new(move |meta, entry, args| {
-        let backend = factory();
+        let backend = f1();
         let mut cx = ();
         run_with_backend_entry(&backend, meta, entry, args, None, &mut cx)
     });
@@ -203,6 +302,10 @@ pub fn register_pure_runner<B: UiBackend<Window = (), Cx = ()>>(
     );
     if let Ok(mut map) = runners().write() {
         map.insert(key, Arc::new(pure));
+        map.insert(
+            any_key::<Absent, Absent>(),
+            Arc::new(any_runner::<B, Absent, Absent>(factory)),
+        );
         RUNNERS_VER.fetch_add(1, Ordering::Release);
     }
 }
@@ -291,6 +394,181 @@ pub fn try_eval_pure_cached<E: 'static>(
     runner(meta, Some(entry), args)
 }
 
+/// Entry point emitted by `#[hot_ui]` for a function whose return type it can name: runs
+/// `entry` on the backend registered for window type `W` and context type `C` ([`Absent`] for
+/// a parameter the function does not take) and returns the run's value as an `R`.
+///
+/// The value becomes an `R` through [`UiBackend::into_element`] when `R` is the backend's
+/// element type, and otherwise through `conv` (chosen by the wrapper: [`HotValue::from_hot`]
+/// for data, a downcast for a host value). A value `conv` refuses fails the run like any other
+/// failure: a diagnostic, then the last-known-good version, then `None` (the compiled body).
+/// With no `conv` and a type other than the element type, the function is not run at all.
+///
+/// [`HotValue::from_hot`]: crate::HotValue::from_hot
+#[doc(hidden)]
+pub fn try_eval_ret<W: 'static, C: 'static, R: 'static>(
+    meta: &HotFnMeta,
+    entry: HotFnEntry,
+    args: Vec<HotArg<'_, NoElement>>,
+    window: Option<&mut W>,
+    cx: Option<&mut C>,
+    conv: RetConv<R>,
+) -> Option<R> {
+    let runner = lookup_runner_cached::<RunnerAny<W, C>>(any_key::<W, C>())?;
+    let mut ret = HotRet { conv, value: None };
+    if runner(meta, Some(entry), args, window, cx, &mut ret) {
+        ret.value
+    } else {
+        None
+    }
+}
+
+/// How the value of a run becomes the Rust value a `#[hot_ui]` function returns.
+pub type RetConv<R> = Option<fn(&HotVal) -> Option<R>>;
+
+/// Where a run puts its value, as the type-erased runner sees it.
+#[doc(hidden)]
+pub trait HotReturn {
+    /// The type the function returns.
+    fn return_type(&self) -> TypeId;
+    /// Its name, for diagnostics.
+    fn return_type_name(&self) -> &'static str;
+    /// Whether a value of a type other than the backend's element type can become one.
+    fn convertible(&self) -> bool;
+    /// Takes the value out of `value` when it is an `Option` of the return type holding one.
+    fn put_any(&mut self, value: &mut dyn Any) -> bool;
+    /// Converts plain data; `false` when it does not convert.
+    fn put_hot(&mut self, value: &HotVal) -> bool;
+}
+
+/// The return value of one run of a `#[hot_ui]` function.
+#[doc(hidden)]
+pub struct HotRet<R> {
+    conv: RetConv<R>,
+    value: Option<R>,
+}
+
+impl<R: 'static> HotReturn for HotRet<R> {
+    fn return_type(&self) -> TypeId {
+        TypeId::of::<R>()
+    }
+
+    fn return_type_name(&self) -> &'static str {
+        std::any::type_name::<R>()
+    }
+
+    fn convertible(&self) -> bool {
+        self.conv.is_some()
+    }
+
+    fn put_any(&mut self, value: &mut dyn Any) -> bool {
+        match value.downcast_mut::<Option<R>>().and_then(Option::take) {
+            Some(v) => {
+                self.value = Some(v);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn put_hot(&mut self, value: &HotVal) -> bool {
+        match self.conv.and_then(|conv| conv(value)) {
+            Some(v) => {
+                self.value = Some(v);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+pub use ret_spec::HotRetTy;
+
+/// Picks the conversion of a run's value into a `#[hot_ui]` function's return type by autoref
+/// specialization: `(&&&&HotRetTy::<R>::new()).__hot_ret()` is, in order of preference,
+/// [`crate::HotValue::from_hot`], an `Option` of a host value, a host value (a downcast of the
+/// opaque value), or none.
+#[doc(hidden)]
+pub mod ret_spec {
+    use super::RetConv;
+    use crate::value::{HotVal, HotValue};
+    use std::any::Any;
+    use std::marker::PhantomData;
+
+    /// Names the return type `R`.
+    pub struct HotRetTy<R>(PhantomData<fn() -> R>);
+
+    impl<R> HotRetTy<R> {
+        /// The marker for `R`.
+        pub fn new() -> Self {
+            HotRetTy(PhantomData)
+        }
+    }
+
+    impl<R> Default for HotRetTy<R> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// First choice: the type implements [`HotValue`].
+    pub trait RetViaHotValue<R> {
+        /// The conversion.
+        fn __hot_ret(&self) -> RetConv<R>;
+    }
+    impl<R: HotValue> RetViaHotValue<R> for &&&HotRetTy<R> {
+        fn __hot_ret(&self) -> RetConv<R> {
+            Some(R::from_hot)
+        }
+    }
+
+    /// Second choice: an `Option` of a host value.
+    pub trait RetViaOptionOpaque<R> {
+        /// The conversion.
+        fn __hot_ret(&self) -> RetConv<R>;
+    }
+    impl<T: Any + Clone> RetViaOptionOpaque<Option<T>> for &&HotRetTy<Option<T>> {
+        fn __hot_ret(&self) -> RetConv<Option<T>> {
+            Some(option_opaque::<T>)
+        }
+    }
+
+    /// Third choice: a host value.
+    pub trait RetViaOpaque<R> {
+        /// The conversion.
+        fn __hot_ret(&self) -> RetConv<R>;
+    }
+    impl<R: Any + Clone> RetViaOpaque<R> for &HotRetTy<R> {
+        fn __hot_ret(&self) -> RetConv<R> {
+            Some(opaque::<R>)
+        }
+    }
+
+    /// Last choice: no conversion (an element type, which only the backend makes).
+    pub trait RetViaNothing<R> {
+        /// The conversion.
+        fn __hot_ret(&self) -> RetConv<R>;
+    }
+    impl<R> RetViaNothing<R> for HotRetTy<R> {
+        fn __hot_ret(&self) -> RetConv<R> {
+            None
+        }
+    }
+
+    fn opaque<R: Any + Clone>(v: &HotVal) -> Option<R> {
+        v.downcast_opaque::<R>().cloned()
+    }
+
+    fn option_opaque<T: Any + Clone>(v: &HotVal) -> Option<Option<T>> {
+        match v {
+            HotVal::Opt(None) => Some(None),
+            HotVal::Opt(Some(inner)) => opaque::<T>(inner).map(Some),
+            // A host value of type `Option<T>` itself.
+            other => opaque::<Option<T>>(other),
+        }
+    }
+}
+
 /// Executes a `#[hot_ui]` function through `backend` with Last-Known-Good fault recovery.
 pub fn run_with_backend<B: UiBackend>(
     backend: &B,
@@ -307,13 +585,45 @@ fn run_with_backend_entry<B: UiBackend>(
     meta: &HotFnMeta,
     entry: Option<HotFnEntry>,
     args: Vec<HotArg<'_, B::Element>>,
-    mut window: Option<&mut B::Window>,
+    window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Option<B::Element> {
+    let mut ret = HotRet::<B::Element> {
+        conv: None,
+        value: None,
+    };
+    if run_entry(backend, meta, entry, args, window, cx, &mut ret) {
+        ret.value
+    } else {
+        None
+    }
+}
+
+/// Runs `meta` (or the resolved `entry`) through `backend`, putting its value into `ret`, with
+/// Last-Known-Good fault recovery. Returns whether `ret` holds a value; `false` sends the caller
+/// to the compiled body.
+fn run_entry<B: UiBackend, X: 'static>(
+    backend: &B,
+    meta: &HotFnMeta,
+    entry: Option<HotFnEntry>,
+    args: Vec<HotArg<'_, X>>,
+    mut window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+    ret: &mut dyn HotReturn,
+) -> bool {
+    let wants_element = ret.return_type() == TypeId::of::<B::Element>();
+    if !wants_element && !ret.convertible() {
+        // Nothing a run makes could become the return type: the compiled body runs, as it
+        // did before functions could return anything but the element type.
+        return false;
+    }
     let reg = HotRegistry::global();
     let entry = match entry {
         Some(e) => e,
-        None => reg.resolve_fn(meta).map(HotFnEntry::new)?,
+        None => match reg.resolve_fn(meta) {
+            Some(r) => HotFnEntry::new(r),
+            None => return false,
+        },
     };
 
     let mut slots_ref: Option<&mut HotSlots<B::Element>> = None;
@@ -322,7 +632,11 @@ fn run_with_backend_entry<B: UiBackend>(
         match arg {
             HotArg::Value(v) => rt_args.push(RtVal::Data(v)),
             HotArg::Slots(s) => {
-                slots_ref = Some(s);
+                slots_ref = (s as &mut dyn Any).downcast_mut::<HotSlots<B::Element>>();
+                rt_args.push(RtVal::Slots);
+            }
+            HotArg::AnySlots(s) => {
+                slots_ref = s.downcast_mut::<HotSlots<B::Element>>();
                 rt_args.push(RtVal::Slots);
             }
             HotArg::Callback(boxed) => {
@@ -355,25 +669,34 @@ fn run_with_backend_entry<B: UiBackend>(
         slots_ref.as_deref_mut(),
         window.as_deref_mut(),
         cx,
+        ret,
     ) {
-        Ok(el) => {
-            reg.clear_runtime_error(&file, &name);
+        Ok(()) => {
+            // A version passed over because it failed keeps its diagnostic on record.
+            if !entry.past_failed {
+                reg.clear_runtime_error(&file, &name);
+            }
             if entry.current {
                 reg.mark_good(&entry.scope, &name);
             }
-            Some(el)
+            true
         }
         Err(diag) => {
             // Any failure, a limit included, takes this one path: record the diagnostic (printed
-            // once per version of the function), then show the last version that rendered, or
-            // the compiled function if none did.
+            // once per version of the function), tell the backend, then show the last version
+            // that rendered, or the compiled function if none did.
             let first = reg.record_quietly(&file, &name, diag.clone());
+            let retry = backend.retry_failed_version();
+            failed_run(backend, &diag, window.as_deref_mut(), cx);
+            if !retry {
+                reg.mark_failed(&entry.scope, &name);
+            }
             let slots_after = slots_ref.as_deref().map_or(0, HotSlots::taken_count);
             // Rendering the last-known-good version is safe even if slots were touched, because
             // the interpreter's `slots.take` never panics.
-            let mut shown = None;
+            let mut shown = false;
             if let (Some((lkg_scope, lkg_ir)), Some(args_copy)) = (entry.fallback, retry_args) {
-                if let Ok(el) = eval_entry(
+                match eval_entry(
                     backend,
                     &lkg_scope,
                     &lkg_ir,
@@ -381,39 +704,64 @@ fn run_with_backend_entry<B: UiBackend>(
                     slots_ref,
                     window.as_deref_mut(),
                     cx,
+                    ret,
                 ) {
-                    shown = Some(el);
+                    Ok(()) => shown = true,
+                    Err(lkg_diag) => {
+                        failed_run(backend, &lkg_diag, window.as_deref_mut(), cx);
+                        if !retry {
+                            reg.mark_failed(&lkg_scope, &name);
+                        }
+                    }
                 }
             }
+            let error_in_place = !shown && slots_before != slots_after && wants_element;
             if first {
-                let showing = if shown.is_some() {
+                let showing = if shown {
                     "showing the last version that rendered"
-                } else if slots_before == slots_after {
-                    "showing the compiled version"
-                } else {
+                } else if error_in_place {
                     "showing the error in place of the view"
+                } else {
+                    "showing the compiled version"
                 };
                 eprintln!("[hot-ui] {} ({showing})", diag.one_line());
             }
-            if shown.is_some() {
-                return shown;
+            if shown {
+                return true;
             }
-            // If slots were untouched, return `None` so the caller falls back to the compiled
+            // If slots were untouched, return `false` so the caller falls back to the compiled
             // `__hot_cold_<fn>` body with full live slots intact!
-            if slots_before == slots_after {
-                return None;
+            if !error_in_place {
+                return false;
             }
             let mut ctx = Ctx {
                 window,
                 cx,
                 backend,
             };
-            Some(backend.error_element(&diag, &mut ctx))
+            ret.put_any(&mut Some(backend.error_element(&diag, &mut ctx)))
         }
     }
 }
 
-/// Runs a `#[hot_ui]` function as one render pass on this thread's registry engine.
+/// Tells `backend` an interpreted run failed with `diag` ([`UiBackend::run_failed`]).
+fn failed_run<B: UiBackend>(
+    backend: &B,
+    diag: &HotDiagnostic,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+) {
+    let mut ctx = Ctx {
+        window,
+        cx,
+        backend,
+    };
+    backend.run_failed(diag, &mut ctx);
+}
+
+/// Runs a `#[hot_ui]` function as one render pass on this thread's registry engine, putting its
+/// value into `ret`.
+#[allow(clippy::too_many_arguments)]
 fn eval_entry<B: UiBackend>(
     backend: &B,
     scope: &Arc<FileScope>,
@@ -422,7 +770,8 @@ fn eval_entry<B: UiBackend>(
     slots: Option<&mut HotSlots<B::Element>>,
     mut window: Option<&mut B::Window>,
     cx: &mut B::Cx,
-) -> Result<B::Element, HotDiagnostic> {
+    ret: &mut dyn HotReturn,
+) -> Result<(), HotDiagnostic> {
     let mut slots = slots;
     let val = crate::registry::with_engine(|engine| {
         engine.run_scoped(
@@ -441,20 +790,40 @@ fn eval_entry<B: UiBackend>(
             HotRegistry::global().warn_unused_slots(&ir.file, &ir.name, remaining);
         }
     }
-    let mut ctx = crate::backend::Ctx {
-        window,
-        cx,
-        backend,
+    let diag = |message: String| HotDiagnostic {
+        file: ir.file.clone(),
+        line: ir.span.line,
+        col: ir.span.col,
+        message,
+        hint: None,
     };
-    backend
-        .into_element(val, &mut ctx)
-        .map_err(|msg| HotDiagnostic {
-            file: ir.file.clone(),
-            line: ir.span.line,
-            col: ir.span.col,
-            message: msg,
-            hint: None,
-        })
+    if ret.return_type() == TypeId::of::<B::Element>() {
+        let mut ctx = crate::backend::Ctx {
+            window,
+            cx,
+            backend,
+        };
+        let el = backend.into_element(val, &mut ctx).map_err(diag)?;
+        ret.put_any(&mut Some(el));
+        return Ok(());
+    }
+    let found = match val.into_hot() {
+        Ok(v) => {
+            if ret.put_hot(&v) {
+                return Ok(());
+            }
+            match &v {
+                HotVal::Opaque(o) => format!("a host value of type `{}`", o.type_name()),
+                other => format!("a value of type `{}`", other.type_name()),
+            }
+        }
+        Err(v) => format!("a value of kind `{}`", v.kind_name()),
+    };
+    Err(diag(format!(
+        "`{}` returned {found}, which does not convert to its return type `{}`",
+        ir.name,
+        ret.return_type_name()
+    )))
 }
 
 pub use crate::backend::invoke_event_closure;

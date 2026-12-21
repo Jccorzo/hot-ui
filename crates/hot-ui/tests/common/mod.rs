@@ -941,3 +941,176 @@ pub fn place_of(src: &str, needle: &str) -> (u32, u32) {
     let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
     (line, col)
 }
+
+/// The `Ui` of [`ImmBackend`], an immediate-mode toolkit in the shape of egui's: widgets are
+/// drawn by calling methods on it, and what was drawn is the log.
+#[cfg(feature = "dev")]
+#[derive(Default)]
+pub struct Ui {
+    pub log: Vec<String>,
+}
+
+#[cfg(feature = "dev")]
+impl Ui {
+    pub fn label(&mut self, text: &str) {
+        self.log.push(format!("label:{text}"));
+    }
+
+    pub fn button(&mut self, text: &str) -> ImmResponse {
+        self.log.push(format!("button:{text}"));
+        ImmResponse {
+            text: text.to_string(),
+        }
+    }
+}
+
+/// What a widget of [`Ui`] returns: a host value (`egui::Response`).
+#[cfg(feature = "dev")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImmResponse {
+    pub text: String,
+}
+
+/// A shared handle with interior mutability passed by `&` (`egui::Context`).
+#[cfg(feature = "dev")]
+#[derive(Clone, Default)]
+pub struct ImmContext(pub std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+#[cfg(feature = "dev")]
+impl ImmContext {
+    pub fn log(&self, text: &str) {
+        self.0.lock().unwrap().push(text.to_string());
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The element type of [`ImmBackend`], which none of its views return.
+#[cfg(feature = "dev")]
+#[derive(Debug, PartialEq)]
+pub struct ImmFrame(pub String);
+
+/// An immediate-mode backend: `Window = Ui`, `Cx = ()`. A failed run is logged in the `Ui`
+/// (`run_failed:<message>`); `retry` is its [`UiBackend::retry_failed_version`].
+#[cfg(feature = "dev")]
+#[derive(Clone)]
+pub struct ImmBackend {
+    host: Rc<HostTable<Self>>,
+    retry: bool,
+}
+
+#[cfg(feature = "dev")]
+impl ImmBackend {
+    pub fn new(retry: bool) -> Self {
+        ImmBackend {
+            host: Rc::new(HostTable::new()),
+            retry,
+        }
+    }
+}
+
+#[cfg(feature = "dev")]
+impl UiBackend for ImmBackend {
+    type Window = Ui;
+    type Cx = ();
+    type Node = ();
+    type Element = ImmFrame;
+    type State = ();
+
+    fn host(&self) -> &HostTable<Self> {
+        &self.host
+    }
+
+    fn call_fn(
+        &self,
+        _: &[String],
+        _: Vec<RtVal<Self>>,
+        _: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        Ok(None)
+    }
+
+    fn node_method(
+        &self,
+        _: (),
+        method: &str,
+        _: Vec<RtVal<Self>>,
+        _: &mut Ctx<'_, Self>,
+    ) -> Result<RtVal<Self>, String> {
+        Err(format!("unknown method `.{method}()`"))
+    }
+
+    fn value_method(
+        &self,
+        recv: &HotVal,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        _: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        match (recv.downcast_opaque::<ImmContext>(), method) {
+            (Some(c), "log") => {
+                c.log(args.first().and_then(RtVal::as_str).unwrap_or_default());
+                Ok(Some(RtVal::Data(HotVal::Unit)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn window_method(
+        &self,
+        method: &str,
+        args: Vec<RtVal<Self>>,
+        ctx: &mut Ctx<'_, Self>,
+    ) -> Result<Option<RtVal<Self>>, String> {
+        let ui = ctx.window.as_deref_mut().ok_or("no Ui")?;
+        let text = args.first().and_then(RtVal::as_str).unwrap_or_default();
+        match method {
+            "label" => {
+                ui.label(text);
+                Ok(Some(RtVal::Data(HotVal::Unit)))
+            }
+            "button" => Ok(Some(RtVal::Data(HotVal::opaque(ui.button(text))))),
+            "fail" => Err("the widget failed".to_string()),
+            _ => Ok(None),
+        }
+    }
+
+    fn into_element(&self, value: RtVal<Self>, _: &mut Ctx<'_, Self>) -> Result<ImmFrame, String> {
+        match value {
+            RtVal::Data(h) => Ok(ImmFrame(h.display())),
+            other => Err(format!("cannot make a frame of {}", other.kind_name())),
+        }
+    }
+
+    fn empty_element(&self, _: &mut Ctx<'_, Self>) -> ImmFrame {
+        ImmFrame(String::new())
+    }
+
+    fn use_keyed_state(&self, _: &LocalStateHandle, _: HotVal, _: &mut Ctx<'_, Self>) {}
+
+    fn read_state(&self, _: &(), _: &mut Ctx<'_, Self>) -> HotVal {
+        HotVal::Unit
+    }
+
+    fn write_state(&self, _: &(), _: HotVal, _: bool, _: &mut Ctx<'_, Self>) {}
+
+    fn error_element(&self, diag: &HotDiagnostic, _: &mut Ctx<'_, Self>) -> ImmFrame {
+        ImmFrame(format!("ERR:{}", diag.one_line()))
+    }
+
+    fn run_failed(&self, diag: &HotDiagnostic, ctx: &mut Ctx<'_, Self>) {
+        if let Some(ui) = ctx.window.as_deref_mut() {
+            ui.log.push(format!("run_failed:{}", diag.message));
+        }
+    }
+
+    fn retry_failed_version(&self) -> bool {
+        self.retry
+    }
+
+    fn known_methods(&self) -> Vec<&'static str> {
+        vec!["label", "button", "fail", "log"]
+    }
+}

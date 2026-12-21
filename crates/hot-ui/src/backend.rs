@@ -250,6 +250,27 @@ pub trait UiBackend: Clone + 'static {
     /// The element shown in place of a view whose interpreted run failed.
     fn error_element(&self, diag: &HotDiagnostic, ctx: &mut Ctx<'_, Self>) -> Self::Element;
 
+    /// Called when an interpreted run of a `#[hot_ui]` function failed (an error, a limit, or
+    /// a value that does not convert to the function's return type), after the diagnostic is
+    /// recorded and before anything runs in its place (the last version that ran cleanly, the
+    /// compiled function, or the error element). Called once per failed run: a last-known-good
+    /// version that then fails too is a second call.
+    ///
+    /// For an immediate-mode toolkit, the failed run has already drawn part of the view this
+    /// frame; this is where the backend can ask the toolkit to throw the frame away. The
+    /// default does nothing.
+    fn run_failed(&self, diag: &HotDiagnostic, ctx: &mut Ctx<'_, Self>) {
+        let _ = (diag, ctx);
+    }
+
+    /// Whether a version of a `#[hot_ui]` function that failed at run time is tried again on
+    /// the next run. `true` (the default): every run tries the newest version first. `false`:
+    /// once a version failed, the runs that follow go straight to the last version that ran
+    /// cleanly, or to the compiled function, until the file is reloaded.
+    fn retry_failed_version(&self) -> bool {
+        true
+    }
+
     /// Every method name the backend knows on nodes and values (for "did you mean" hints and to
     /// check a reloaded file before it is used).
     fn known_methods(&self) -> Vec<&'static str>;

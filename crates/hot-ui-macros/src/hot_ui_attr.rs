@@ -33,6 +33,13 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut hot_arg_exprs = Vec::new();
     let mut window_ident: Option<Ident> = None;
     let mut cx_ident: Option<Ident> = None;
+    // The return type the wrapper converts a run's value into, when it can name it; `None`
+    // keeps the element-only dispatch (an `impl Trait`, or a type with a lifetime in it).
+    let ret_ty: Option<proc_macro2::TokenStream> = match &sig.output {
+        syn::ReturnType::Default => Some(quote!(())),
+        syn::ReturnType::Type(_, ty) => nameable_return(ty).then(|| quote!(#ty)),
+    };
+    let named_ret = ret_ty.is_some();
 
     for (idx, input) in wrapper_sig.inputs.iter_mut().enumerate() {
         match input {
@@ -65,12 +72,16 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 let is_ref_mut = matches!(ref_kind, RefKind::Mut);
 
                 if ty_name.ends_with("Slots") {
-                    hot_arg_exprs.push(quote!(hot_ui::HotArg::Slots(#param_ident)));
+                    if named_ret {
+                        hot_arg_exprs.push(quote!(hot_ui::HotArg::AnySlots(#param_ident)));
+                    } else {
+                        hot_arg_exprs.push(quote!(hot_ui::HotArg::Slots(#param_ident)));
+                    }
                 } else if ty_name.ends_with("Callback") {
                     hot_arg_exprs.push(quote!(hot_ui::HotArg::Callback(
                         hot_ui::callback::erase_callback_any(&#param_ident)
                     )));
-                } else if is_ref_mut && ty_name.ends_with("Window") {
+                } else if is_ref_mut && (ty_name.ends_with("Window") || ty_name == "Ui") {
                     window_ident = Some(param_ident);
                     hot_arg_exprs.push(quote!(hot_ui::HotArg::Window));
                 } else if is_ref_mut
@@ -92,24 +103,62 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
 
-    let dispatch_call = match (window_ident, cx_ident) {
-        (Some(w), Some(c)) => quote! {
-            hot_ui::dispatch::try_eval_with_window_cached(&__HOT_META, __hot_entry, __hot_args, #w, #c)
-        },
-        (None, Some(c)) => quote! {
-            hot_ui::dispatch::try_eval_cx_only_cached(&__HOT_META, __hot_entry, __hot_args, #c)
-        },
-        (None, None) => quote! {
-            hot_ui::dispatch::try_eval_pure_cached(&__HOT_META, __hot_entry, __hot_args)
-        },
-        (Some(_), None) => {
-            return syn::Error::new_spanned(
-                sig,
-                "#[hot_ui] function taking `&mut Window` must also take `&mut App` (or `&mut Cx`)",
+    let dispatch_call = if let Some(ret_ty) = &ret_ty {
+        let window_arg = match &window_ident {
+            Some(w) => quote!(::std::option::Option::Some(&mut *#w)),
+            None => quote!(::std::option::Option::None::<&mut hot_ui::dispatch::Absent>),
+        };
+        let cx_arg = match &cx_ident {
+            Some(c) => quote!(::std::option::Option::Some(&mut *#c)),
+            None => quote!(::std::option::Option::None::<&mut hot_ui::dispatch::Absent>),
+        };
+        quote! {
+            hot_ui::dispatch::try_eval_ret(
+                &__HOT_META,
+                __hot_entry,
+                __hot_args,
+                #window_arg,
+                #cx_arg,
+                (&&&&hot_ui::dispatch::HotRetTy::<#ret_ty>::new()).__hot_ret(),
             )
-            .to_compile_error()
-            .into();
         }
+    } else {
+        match (window_ident, cx_ident) {
+            (Some(w), Some(c)) => quote! {
+                hot_ui::dispatch::try_eval_with_window_cached(&__HOT_META, __hot_entry, __hot_args, #w, #c)
+            },
+            (None, Some(c)) => quote! {
+                hot_ui::dispatch::try_eval_cx_only_cached(&__HOT_META, __hot_entry, __hot_args, #c)
+            },
+            (None, None) => quote! {
+                hot_ui::dispatch::try_eval_pure_cached(&__HOT_META, __hot_entry, __hot_args)
+            },
+            (Some(_), None) => {
+                return syn::Error::new_spanned(
+                    sig,
+                    "#[hot_ui] function returning `impl Trait` (or a type with a lifetime) and \
+                     taking `&mut Window` must also take `&mut App` (or `&mut Cx`)",
+                )
+                .to_compile_error()
+                .into();
+            }
+        }
+    };
+    let args_ty = if named_ret {
+        quote!(: ::std::vec::Vec<hot_ui::HotArg<'_, hot_ui::dispatch::NoElement>>)
+    } else {
+        quote!()
+    };
+    let ret_imports = if named_ret {
+        quote! {
+            #[allow(unused_imports)]
+            use hot_ui::dispatch::ret_spec::{
+                RetViaHotValue as _, RetViaNothing as _, RetViaOpaque as _,
+                RetViaOptionOpaque as _,
+            };
+        }
+    } else {
+        quote!()
     };
 
     // Strip any `mut` on pattern bindings inside the wrapper signature (the cold fn keeps its own).
@@ -150,7 +199,8 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
             {
                 #[allow(unused_imports)]
                 use hot_ui::value::spec::{ViaAsRefStr as _, ViaHotValue as _, ViaOpaque as _};
-                let __hot_args = vec![ #(#hot_arg_exprs),* ];
+                #ret_imports
+                let __hot_args #args_ty = vec![ #(#hot_arg_exprs),* ];
                 if let ::std::option::Option::Some(__hot_el) = #dispatch_call {
                     return __hot_el;
                 }
@@ -194,4 +244,22 @@ fn inspect_type(ty: &syn::Type) -> (String, RefKind) {
         syn::Type::Group(g) => inspect_type(&g.elem),
         _ => (String::new(), RefKind::Owned),
     }
+}
+
+/// Whether the wrapper can name `ty` as the type a run's value converts to: a type without
+/// `impl Trait`, references or lifetimes (those keep the element-only dispatch, which infers
+/// the type from the compiled function).
+#[cfg(feature = "dev")]
+fn nameable_return(ty: &syn::Type) -> bool {
+    use proc_macro2::{TokenStream, TokenTree};
+    use quote::ToTokens;
+    fn plain(tokens: TokenStream) -> bool {
+        tokens.into_iter().all(|t| match t {
+            TokenTree::Ident(i) => i != "impl",
+            TokenTree::Punct(p) => p.as_char() != '&' && p.as_char() != '\'',
+            TokenTree::Group(g) => plain(g.stream()),
+            TokenTree::Literal(_) => true,
+        })
+    }
+    !matches!(ty, syn::Type::Never(_)) && plain(ty.to_token_stream())
 }

@@ -82,7 +82,7 @@ pub enum ParamKind {
     Slots,
     /// A callback (any type whose name ends in `Callback`).
     Callback,
-    /// `&mut Window`.
+    /// `&mut Window` (any type whose name ends in `Window`), or `&mut Ui`.
     Window,
     /// `&mut App` (or another context type named `App`, `Context` or `Cx`).
     Cx,
@@ -96,7 +96,7 @@ impl ParamKind {
             ParamKind::Slots
         } else if ty_name.ends_with("Callback") {
             ParamKind::Callback
-        } else if is_ref_mut && ty_name.ends_with("Window") {
+        } else if is_ref_mut && (ty_name.ends_with("Window") || ty_name == "Ui") {
             ParamKind::Window
         } else if is_ref_mut
             && (ty_name == "App" || ty_name.ends_with("Context") || ty_name.ends_with("Cx"))
@@ -757,6 +757,8 @@ mod tests {
             ParamKind::Callback
         );
         assert_eq!(ParamKind::classify("Window", true), ParamKind::Window);
+        assert_eq!(ParamKind::classify("Ui", true), ParamKind::Window);
+        assert_eq!(ParamKind::classify("Ui", false), ParamKind::Value);
         assert_eq!(ParamKind::classify("App", true), ParamKind::Cx);
         assert_eq!(ParamKind::classify("App", false), ParamKind::Value);
         assert_eq!(

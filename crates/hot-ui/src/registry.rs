@@ -220,6 +220,18 @@ impl GoodScopes {
 struct FileSlot {
     scope: Arc<FileScope>,
     good: HashMap<String, GoodScopes>,
+    /// The versions of `#[hot_ui]` functions that failed at run time on a backend that does
+    /// not try a failed version again ([`crate::UiBackend::retry_failed_version`]): by name, the
+    /// scopes they failed in. Cleared when the file is reloaded.
+    failed: Vec<(String, Arc<FileScope>)>,
+}
+
+impl FileSlot {
+    fn failed(&self, name: &str, scope: &Arc<FileScope>) -> bool {
+        self.failed
+            .iter()
+            .any(|(n, s)| n == name && Arc::ptr_eq(s, scope))
+    }
 }
 
 /// A `#[hot_ui]` function resolved for one render: the scope and IR to run, and the
@@ -231,6 +243,9 @@ pub(crate) struct ResolvedFn {
     /// the function did not lower).
     pub(crate) current: bool,
     pub(crate) fallback: Option<(Arc<FileScope>, Arc<HotFnIr>)>,
+    /// A newer version was passed over because it failed at run time
+    /// ([`HotRegistry::mark_failed`]): its diagnostic stays while `scope` runs in its place.
+    pub(crate) past_failed: bool,
 }
 
 #[derive(Default)]
@@ -328,24 +343,47 @@ impl RegistryInner {
     }
 
     /// The `#[hot_ui]` function `name` of the loaded file `path`, with its fallback.
+    ///
+    /// A version marked failed ([`HotRegistry::mark_failed`]) is passed over: the function
+    /// resolves to its fallback, or to nothing (the compiled body) when it has none.
     fn resolve(&self, path: &Path, name: &str) -> Option<ResolvedFn> {
         let slot = self.files.get(path)?;
         let good = slot.good.get(name);
         if let Some(ir) = slot.scope.entry_fn(name) {
             let fallback = good
                 .and_then(|g| g.fallback_for(&slot.scope))
+                .filter(|s| !slot.failed(name, s))
                 .and_then(|s| s.entry_fn(name).cloned().map(|ir| (s, ir)));
+            if slot.failed(name, &slot.scope) {
+                let (scope, ir) = fallback?;
+                return Some(ResolvedFn {
+                    scope,
+                    ir,
+                    current: false,
+                    fallback: None,
+                    past_failed: true,
+                });
+            }
             return Some(ResolvedFn {
                 scope: slot.scope.clone(),
                 ir: ir.clone(),
                 current: true,
                 fallback,
+                past_failed: false,
             });
         }
         // The current version did not lower: run the last version that rendered.
-        let scope = good.and_then(|g| g.newest.clone())?;
+        let newest = good.and_then(|g| g.newest.as_ref());
+        let scope = good.and_then(|g| {
+            [&g.newest, &g.older]
+                .into_iter()
+                .flatten()
+                .find(|s| !slot.failed(name, s))
+                .cloned()
+        })?;
         let ir = scope.entry_fn(name)?.clone();
         Some(ResolvedFn {
+            past_failed: newest.is_some_and(|n| !Arc::ptr_eq(n, &scope)),
             scope,
             ir,
             current: false,
@@ -368,13 +406,17 @@ impl RegistryInner {
         self.known_files.insert(path.to_path_buf());
         self.logged_runtime.retain(|(p, _, _)| p != path);
         match self.files.get_mut(path) {
-            Some(slot) => slot.scope = scope,
+            Some(slot) => {
+                slot.scope = scope;
+                slot.failed.clear();
+            }
             None => {
                 self.files.insert(
                     path.to_path_buf(),
                     FileSlot {
                         scope,
                         good: HashMap::new(),
+                        failed: Vec::new(),
                     },
                 );
             }
@@ -617,6 +659,25 @@ impl HotRegistry {
                 }
             }
         }
+        self.cache_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Records that the `#[hot_ui]` function `name` failed at run time in `scope` (a version of
+    /// its file) on a backend that does not try a failed version again: until the file is
+    /// reloaded, the function resolves past that version to its fallback, or to the compiled
+    /// body.
+    pub(crate) fn mark_failed(&self, scope: &Arc<FileScope>, name: &str) {
+        let Ok(mut g) = self.inner.write() else {
+            return;
+        };
+        let Some(slot) = g.files.get_mut(scope.path()) else {
+            return;
+        };
+        if slot.failed(name, scope) {
+            return;
+        }
+        slot.failed.push((name.to_string(), scope.clone()));
+        drop(g);
         self.cache_epoch.fetch_add(1, Ordering::Release);
     }
 
