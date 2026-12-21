@@ -6,8 +6,8 @@ It has its own workspace and lockfile, so building it does not touch the `hot-ui
 
 ## Layout
 
-- [`src/views/`](src/views): the views, one file per area (text, buttons, layout, containers, widgets, responses, a form over a state struct, a list, panels and windows, a bench). [`src/lib.rs`](src/lib.rs) compiles each file as a module of `views` and embeds its text in `sources::ALL`, so the engine runs the same functions; `engine()` loads them all into a `HotEngine`.
-- [`src/main.rs`](src/main.rs): an `eframe` app that shows the views, behind the `app` feature.
+- [`src/views/`](src/views): the views, one file per area (text, buttons, layout, containers, widgets, responses, a form over a state struct, a list, a task list edited in place, panels and windows, a bench). [`src/lib.rs`](src/lib.rs) compiles each file as a module of `views` and embeds its text in `sources::ALL`, so the engine runs the same functions; `engine()` loads them all into a `HotEngine`.
+- [`src/main.rs`](src/main.rs): an `eframe` app that shows the views in tabs (Tasks, Form, List, Counter, Showcase, Panels), behind the `app` feature.
 - [`tests/`](tests): headless egui frames, no display needed.
 
 ## Features
@@ -36,19 +36,20 @@ The app compiles (`cargo check --features app,hot-ui` runs in CI); it has not be
 ## Tests
 
 ```sh
-cargo test                          # parity, writing widgets, diagnostics, bridge names, keyed state
+cargo test                          # parity, writing widgets, aliases, ids, diagnostics, bridge names, keyed state
 cargo test --features hot-ui        # plus reloads through the #[hot_ui] registry
 cargo test --no-default-features    # keyed state without the engine
 ```
 
 - `tests/parity.rs`: each view run compiled and interpreted in the same headless frames; what egui painted, its platform output and the view's value must be equal.
-- `tests/writing.rs`: widgets that write through `&mut`, driven by the same clicks, drags and typing both ways; the frames, the values and the final state must be equal, and the input must have changed the state.
-- `tests/reload.rs` (`hot-ui`): views compiled before any reload and interpreted after one, every return shape, `&mut` state written back, keyed state carried across a reload in both directions, and the three outcomes of a failed frame (discarded and redrawn by the last good version; skipped until the next save; both drawn in one frame when egui has no pass left to discard).
+- `tests/writing.rs`: widgets that write through `&mut`, driven by the same clicks, drags and typing both ways; the frames, the values and the final state must be equal, and the input must have changed the state. The task list is added to, checked, moved and removed from this way.
+- `tests/aliases.rs`: writing through `let r = &mut ..`, `if let` and `match` over a `&mut` place, `get_mut` and `as_mut`, compiled and interpreted in the same frames.
+- `tests/ids.rs`: which integer id salts give the compiled id when interpreted (`make_persistent_id`, `push_id`, `Grid::new`).
+- `tests/reload.rs` (`hot-ui`): views compiled before any reload and interpreted after one, every return shape, `&mut` state written back, keyed state carried across a reload in both directions, the three outcomes of a failed frame (discarded and redrawn by the last good version; skipped until the next save; both drawn in one frame when egui has no pass left to discard), the discard of a failed view without a `ui` on its own context, and a watcher started twice.
+- `tests/review.rs` (`hot-ui`): the `colors` view (array fields) and a helper called inside a container closure, interpreted through the registry.
 - `tests/diagnostics.rs`: mistakes in interpreted views are diagnostics with near-miss hints, at the right line, and never panic.
 - `tests/known_names.rs`: every name the bridge reports is one it dispatches.
-- `tests/state.rs`: `hot_state` and `set_hot_state` in every build.
-
-Two tests in `tests/writing.rs` are ignored until the engine supports what they use: a float range (`Slider::new(&mut f, 0.0..=1.0)`) and a bare `&mut` parameter handed to a widget (`ui.checkbox(open, ..)`).
+- `tests/state.rs`: `hot_state` and `set_hot_state` in every build, a store per context, freed with it.
 
 ## Timing
 
@@ -56,4 +57,4 @@ Two tests in `tests/writing.rs` are ignored until the engine supports what they 
 cargo test --release --test timing -- --ignored --nocapture --test-threads=1
 ```
 
-It prints the median frame time, and the time spent in the view, over 400 headless 800×600 frames after a warm-up, compiled and interpreted, for three views: 104 display widgets in a grid, 96 widgets with one `ui.horizontal(|ui| ..)` closure per row, and 100 widgets writing through `&mut` (25 rows of a checkbox, a slider, a text edit and a drag value). The figures in the README were measured this way on 2026-12-21.
+It prints the median frame time, and the time spent in the view, over 400 headless 800×600 frames after a warm-up, compiled and interpreted, for three views: 104 display widgets in a grid, 96 widgets with one `ui.horizontal(|ui| ..)` closure per row, and 100 widgets writing through `&mut` (25 rows of a checkbox, a slider, a text edit and a drag value). The figures in the README were measured this way, once, on 2026-12-21.

@@ -59,15 +59,15 @@ Turn `dev` on only in development builds (for example through a `hot-ui` feature
 
 Interpreting all 14 views costs about 0.37 ms more per 1440×900 frame than the compiled build (2.85 ms against 2.49 ms; the first version of this VM cost 0.9 ms more, and the tree-walking interpreter it replaced 2.0 ms); release builds have no interpreter at all. On a generated 1,000-line module of 96 functions, re-upserting after a one-function edit takes about 0.13 ms in a release build (measured 2026-12-13) (`crates/hot-ui/tests/vm_bench.rs`). The cargo timings are from the run of 2026-12-11. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
 
-[`examples/egui-demo`](https://github.com/Jccorzo/hot-ui/blob/main/examples/egui-demo) holds egui views that are compiled as Rust and run on the engine from the same source, with headless tests that compare what egui paints both ways, frame by frame, and the state each leaves. Per headless 800×600 frame, in a release build (median of 400 frames, Linux container, 2026-12-21, `cargo test --release --test timing -- --ignored --nocapture`):
+[`examples/egui-demo`](https://github.com/Jccorzo/hot-ui/blob/main/examples/egui-demo) holds egui views that are compiled as Rust and run on the engine from the same source, with headless tests that compare what egui paints both ways, frame by frame, and the state each leaves. Per headless 800×600 frame, in a release build (median of 400 frames, one run, Linux container, 2026-12-21, `cargo test --release --test timing -- --ignored --nocapture --test-threads=1`):
 
 | View | Compiled | Interpreted |
 |---|---:|---:|
-| 104 display widgets (labels, small buttons, a grid) | 104 µs | 266 µs |
-| 96 widgets, one `ui.horizontal(\|ui\| ..)` closure per row | 116 µs | 288 µs |
-| 100 widgets writing through `&mut` (checkbox, slider, text edit, drag value per row) | 219 µs | 391 µs |
+| 104 display widgets (labels, small buttons, a grid) | 140 µs | 213 µs |
+| 96 widgets, one `ui.horizontal(\|ui\| ..)` closure per row | 116 µs | 237 µs |
+| 100 widgets writing through `&mut` (checkbox, slider, text edit, drag value per row) | 243 µs | 398 µs |
 
-The medians moved by about 10% between runs of the same build.
+Earlier runs of the same views moved by about 10% from run to run.
 
 ## Quickstart: GPUI
 
@@ -281,10 +281,12 @@ Run it with `cargo run --features hot-ui`, edit `counter` and save: the watcher 
 ## Supported Rust Subset in Interpreted Mode
 
 - `let` / `let mut`, tuple & struct destructuring, `*n += 1`, `*open = !*open`
-- Assignment to a local, to a field of a local or of a `&mut` parameter (`state.count = 0`), and through `*`. Assigning to a nested field or to a list element (`o.inner.x = 1`, `v[i] = x`, `rows[i].on = true`) is a diagnostic at the assignment; pass `&mut rows[i].on` to a widget or a helper instead
+- Assignment, plain and compound (`+=`, ..), to a local, a field, a nested field, a list element or a field of one (`o.inner.x = 1`, `v[i] += x`, `rows[i].on = true`), of a local or of a `&mut` parameter, and through `*`
 - `if` / `else if` / `else`, `if let`, `match` (guards, OR-patterns `A | B`, struct/tuple/unit variants, `Some`/`None`, ranges, `_`)
-- `for`, `while`, `loop`, `break`, `continue`, `return`, `?` on `Option`
+- `for`, `while`, `loop`, `break`, `continue`, `return`, `?` on `Option`. `for x in &mut v`, `for x in v.iter_mut()` (also with `.enumerate()`) and `for x in v` over a `&mut Vec` change the elements in place
+- Ranges are values (`0..n`, `a..=b`, float ranges such as `0.0..=1.0`, reversed and empty ranges): a range handed to a widget or kept in a variable is not built as a list, and `for` goes through an integer range number by number
 - Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.for_each()`, `.collect()` into a `Vec<..>` or a `String`, named by a turbofish, the `let`'s type or the function's return type, through type aliases; another target, such as `Option<Vec<_>>` or a set, is a compile error)
+- Methods that change a list or a string where it is (a local, a field or element below one, a `&mut` parameter): `push`, `pop`, `extend`, `retain`, `sort_by_key`, `remove`, `insert`, `clear`, `truncate`, `swap`, `drain`, `dedup`, `sort`, `sort_by`, `reverse`; on a string `push`, `push_str`, `pop`, `clear`, `truncate`, `insert`, `insert_str`, `remove`. `cmp` and `partial_cmp`, with `std::cmp::Ordering`
 - Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
@@ -294,8 +296,8 @@ Run it with `cargo run --features hot-ui`, edit `counter` and save: the watcher 
 - Integers from `i64::MIN` to `u64::MAX`, so every `u64` and `usize` value is exact; a literal that does not fit its type is a diagnostic at the literal
 - In an embedded engine, paths across modules as Rust resolves them: `crate::`, `self::`, `super::`, every form of `use` (groups, renames, `pub use`, globs), for functions, consts, types, enum variants and associated items
 - Closure parameters by reference: `|checked, window, cx| .. *checked ..`, `|&checked, window, cx|`, `|ixs: &Vec<usize>, window, cx|`
-- Closures without `move` share the variables they change with the function that made them, as in Rust: `ui.horizontal(|ui| if ui.button("+").clicked() { n += 1 })` changes the function's `n`. A `move` closure keeps a copy
-- `&mut` arguments to the host: a widget or host function given `&mut place` (`ui.checkbox(&mut s.on, ..)`, a `HostTable` function) receives the place itself (`RtVal::MutRef`) and its writes land in the interpreted variable, field or list element. Interpreted callees take `&mut` arguments as before and write them back when they return
+- Closures without `move` share the variables they change with the function that made them, as in Rust: `ui.horizontal(|ui| if ui.button("+").clicked() { n += 1 })` changes the function's `n`. A `move` closure keeps a copy of a plain variable, and shares the `&mut` parameters and `&mut` bindings it captures. A closure parameter typed `&mut T` writes back
+- `&mut` places, as Rust has them: `&mut place` arguments, a `&mut` parameter passed on as it is (`ui.checkbox(open, ..)`, `helper(state)`), `let r = &mut place` (and aliases of aliases), patterns over a `&mut` place in `if let`, `while let`, `match`, `let` and `let .. else` (with `ref mut`, nested patterns and slice elements), `get_mut(i)`, `first_mut()`, `last_mut()` and `Option::as_mut()` matched or unwrapped, and `std::mem::swap`, `replace` and `take`. A widget or host function given a place (`ui.checkbox(&mut s.on, ..)`, a `HostTable` function) receives the place itself (`RtVal::MutRef`), also when the widget was built in a helper or a closure and added later. Every `&mut` form either writes through to its place or is a diagnostic at its place (see [egui limits](#egui-limits) for the ones refused)
 
 ## Supported `gpui-kit` widgets
 
@@ -312,7 +314,7 @@ Element ids take the same forms as `impl Into<ElementId>`: a string literal, a r
 
 ## Supported egui surface
 
-`bind_egui!` answers the names below, and only these: they are the name tables in [`template/names.rs`](https://github.com/Jccorzo/hot-ui/blob/main/crates/hot-ui-macros/src/bind_egui/template/names.rs), from which the backend's `known_methods` and `known_fns` are read, and `examples/egui-demo/tests/known_names.rs` checks that each one is dispatched. Anything else is a diagnostic with a near-miss hint ("unknown method `.lable()` on Window (Did you mean '.label()'?)"). A path is matched by its last two segments, so `egui::Button::new` and `Button::new` after `use egui::Button;` are the same function.
+`bind_egui!` answers the names below, and only these: they are the name tables in [`template/names.rs`](https://github.com/Jccorzo/hot-ui/blob/main/crates/hot-ui-macros/src/bind_egui/template/names.rs), from which the backend's `known_methods` and `known_fns` are read, and `examples/egui-demo/tests/known_names.rs` checks that each one is dispatched. Anything else is a diagnostic with a near-miss hint ("unknown method `.lable()` on Ui (Did you mean '.label()'?)", "unknown function `egui::Buton::new` (Did you mean `Button::new(...)`?)"); a painting call (`ui.painter()`) gets a message that says to keep painting in compiled code. A path is matched by its last two segments, so `egui::Button::new` and `Button::new` after `use egui::Button;` are the same function.
 
 **`ui` methods**
 
@@ -326,7 +328,7 @@ Element ids take the same forms as `impl Into<ElementId>`: a string literal, a r
 | Spacing and grid rows | `add_space`, `end_row`, `set_row_height` |
 | Sizes | `set_min_width`, `set_max_width`, `set_width`, `set_min_height`, `set_max_height`, `set_height`, `set_min_size`, `set_max_size`, `take_available_width`, `take_available_height`, `take_available_space`, `shrink_width_to_current`, `shrink_height_to_current` |
 | Enabled, visible, opacity | `disable`, `set_invisible`, `set_opacity`, `multiply_opacity`, `opacity`, `is_enabled`, `is_visible`, `is_sizing_pass` |
-| Queries | `available_width`, `available_height`, `available_size`, `available_size_before_wrap`, `min_rect`, `max_rect`, `min_size`, `pixels_per_point`, `ctx`, `visuals`, `style`, `id`, `make_persistent_id`, `text_style_height` |
+| Queries | `available_width`, `available_height`, `available_size`, `available_size_before_wrap`, `min_rect`, `max_rect`, `min_size`, `pixels_per_point`, `ctx`, `visuals`, `style`, `id`, `scope_id`, `make_persistent_id`, `text_style_height` |
 | Allocating space | `allocate_space`, `allocate_exact_size`, `allocate_response` |
 | Menus and popups | `close` |
 
@@ -341,7 +343,9 @@ Element ids take the same forms as `impl Into<ElementId>`: a string literal, a r
 | Keyed state | `hot_state`, `set_hot_state` |
 | Values | `RichText::new`, `WidgetText::from`, `Color32::from_rgb`, `Color32::from_rgba_unmultiplied`, `Color32::from_rgba_premultiplied`, `Color32::from_gray`, `Color32::from_black_alpha`, `Color32::from_white_alpha`, `Color32::from_hex`, `Vec2::new`, `Vec2::splat`, `vec2`, `Pos2::new`, `pos2`, `Rect::from_min_max`, `Rect::from_min_size`, `Rect::from_center_size`, `Stroke::new`, `Margin::same`, `Margin::symmetric`, `CornerRadius::same`, `Layout::left_to_right`, `Layout::right_to_left`, `Layout::top_down`, `Layout::top_down_justified`, `Layout::bottom_up`, `Layout::centered_and_justified`, `Sense::hover`, `Sense::click`, `Sense::drag`, `Sense::click_and_drag`, `Id::new`, `FontId::new`, `FontId::proportional`, `FontId::monospace` |
 
-`Window`, `Area` and `Modal` show on the `Context` (`.show(ui.ctx(), |ui| ..)`, or a `&egui::Context` parameter); the other windows, panels and containers show on a `ui`. Widgets are shown with `ui.add(w)`, `ui.add_sized(..)` or `w.ui(ui)`; a container given to `ui.add` is a diagnostic that says to call `.show(ui, |ui| ..)`.
+`Window`, `Area` and `Modal` show on the `Context` (`.show(ui.ctx(), |ui| ..)`, or a `&egui::Context` parameter); the other windows, panels and containers show on a `ui`. Widgets are shown with `ui.add(w)`, `ui.add_sized(..)` or `w.ui(ui)`; a container given to `ui.add` is a diagnostic that says to call `.show(ui, |ui| ..)`. `Slider::new` and `DragValue::range` take an inclusive range (`0..=10`, `0.0..=1.0`), as their compiled types do.
+
+Arguments egui would assert on are diagnostics at the call instead of a panic: a negative width, height or size, 100 or more decimals, a text size outside (0, 2048], and a grid row or column number above 65,536. egui values print in `format!` and `{:?}` as compiled code prints them (`Vec2`, `Pos2`, `Rect`, `Color32`, `Align`, ..).
 
 **Builder methods.** One table for every builder; a method applies to the builders egui defines it on, and called on another one (`Button::new("x").striped(true)`) it is a diagnostic naming the builder.
 
@@ -392,17 +396,15 @@ Your own items (theme getters, helpers, custom widgets) are registered with `reg
 
 What does not work yet. Unless marked silent, each is a diagnostic at its line, and the view falls back to its last good version or to the compiled function; a silent one runs and differs from the compiled function.
 
-- A float range: `Slider::new(&mut f, 0.0..=1.0)` is a diagnostic ("range start must be an integer"). Integer ranges work.
-- An integer range handed to a host call is built as the list of its numbers first: `0..=100` is 101 items, and a range of more than `EvalLimits::max_collection_len` (16,384 by default) items is a diagnostic.
-- A `&mut` parameter passed on bare: `ui.checkbox(open, "Open")` with `open: &mut bool` is a diagnostic ("write `&mut` before it"); write `ui.checkbox(&mut *open, "Open")`.
-- Silent: a widget made in a helper over the helper's `&mut` parameter and shown by the caller (`fn knob(v: &mut i64) -> Slider { Slider::new(&mut *v, 0..=100) }`, then `ui.add(knob(&mut n))`) never writes `n`. A widget made and shown in the same function writes its place, also when it is held in a local first (`let s = Slider::new(&mut n, 0..=10); ui.add(s);`).
-- Silent: `Some(&mut x)` holds a copy; writing through it does not change `x`.
-- Silent: `for row in rows { row.on = true }` over a `&mut Vec` writes nothing back. `iter_mut()` and `Vec::remove` are diagnostics. Index instead (`for i in 0..rows.len()`, with `&mut rows[i].on` handed to a widget or a helper), and rebuild a list without an item with `filter` and `collect` (`examples/egui-demo/src/views/list.rs`).
-- Assigning to a nested field or a list element (`rows[i].on = true`, `v[i] = x`) is a diagnostic (see [Supported Rust Subset](#supported-rust-subset-in-interpreted-mode)).
-- Silent: a `move` closure that changes a variable it captured starts again from the captured copy on each call (`let mut f = move || { c += 1; c };` returns 1 every time), and a `move` closure that writes through a captured `&mut` parameter does not change the parameter.
-- A `&mut` state struct with an array field (`[u8; 3]`, `[f32; 4]`): `HotValue` does not convert arrays back, so every interpreted run of the view fails with "does not convert back" and the compiled function runs. Use separate fields, as `examples/egui-demo/src/views/form.rs` does.
-- `ui.columns`, `ui.data_mut` and `ctx.data_mut` (use `hot_state`), `ui.painter()`, and `Tooltip::for_widget` are not bound.
-- Messages name the `ui` "Window" ("unknown method `.lable()` on Window").
+- `&mut` forms the engine refuses, each with a message that says what to write instead: a `&mut` kept in a tuple, list, struct, `Some`, `Ok` or `Err`, or returned from a function (a function returning `&mut`, `&mut Self` included); reassigning a reference itself (`r = &mut other`); `get_mut`, `first_mut`, `last_mut` or `as_mut` kept as an `Option` or mapped (match or unwrap it instead); `iter_mut()` outside a `for` loop; `&mut v[a..b]`; `rest @ ..` under `&mut`; a `&mut` name used in an `async` block; `std::mem::take` of a host value (use `std::mem::replace`).
+- Silent: a closure called through a value expression (`(fs[0])(&mut x)`) does not write its `&mut` parameter back. A closure called by its name does.
+- Silent: a `move` closure that changes a plain variable it captured starts again from the captured value on each call (`let mut f = move || { c += 1; c };` returns 1 every time).
+- Iterator methods and `collect` on an integer range build its numbers as a list: `(0..1_000_000_000).take(3)` is a diagnostic past `EvalLimits::max_collection_len` (16,384 by default). `for` over a range, and a range kept or handed to a widget, are not built.
+- List methods other than those under [Supported Rust Subset](#supported-rust-subset-in-interpreted-mode) (`sort_unstable`, `append`, `split_off`, ..) are unknown methods.
+- Nesting is bounded by `EvalLimits::max_call_depth` (64): each helper call and each container closure counts, so a helper that nests itself through `ui.scope(|ui| ..)` ran 8 levels deep and stopped at 10 with the default limits.
+- Silent: a negative integer id salt (`ui.push_id(-1, ..)`, `Grid::new(n)`) is hashed as an `i32`, the type of an unsuffixed literal; a negative `i8`, `i16`, `i64` or `isize` salt gets another id than compiled. The bridge prints a note the first time it sees one.
+- Integer and float places are edited at `i64` and `f64`: a widget over a `u8` or `f32` field can reach values the field cannot hold (see [Numbers in places](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#numbers-in-places)).
+- `ui.columns`, `ui.data_mut` and `ctx.data_mut` (use `hot_state`), `Tooltip::for_widget` and painting (`ui.painter()`, `Painter`, `Shape`) are not bound.
 
 ## What Not to Annotate
 
