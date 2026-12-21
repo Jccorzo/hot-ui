@@ -1381,7 +1381,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                     Op::Path => {
                         let span = proto.span_at(pc - 1);
-                        match self.path_value(&module, &proto.paths[bx], span)? {
+                        match self.path_value(
+                            &module,
+                            &proto.paths[bx],
+                            &proto.path_routes[bx],
+                            span,
+                        )? {
                             PathOut::Value(v) => self.push(v),
                             PathOut::Frame(m, p) => {
                                 self.frames[fi].pc = pc;
@@ -2669,33 +2674,81 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         &mut self,
         module: &Rc<VmModule>,
         segs: &[String],
+        routes: &crate::compiler::RouteCache,
         span: Span,
     ) -> EResult<PathOut<B>> {
+        let key = self.route_key(module);
+        if let Some(route) = key.and_then(|k| routes.get(k)) {
+            match route.downcast_ref::<ValueRoute>() {
+                Some(ValueRoute::Value(v)) => return Ok(PathOut::Value(RtVal::Data(v.clone()))),
+                Some(ValueRoute::Backend(path)) => {
+                    if let Some(v) = self.backend.path_value(path) {
+                        return Ok(PathOut::Value(v));
+                    }
+                }
+                None => {}
+            }
+        }
+        let (out, route) = self.path_value_slow(module, segs, span)?;
+        if let (Some(k), Some(route)) = (key, route) {
+            routes.set(k, Rc::new(route));
+        }
+        Ok(out)
+    }
+
+    /// What a link epoch, host table, outside filter and backend type keep the host's answer
+    /// for (see [`crate::compiler::RouteCache`]); `None` for a watched file, whose names the
+    /// registry resolves.
+    #[inline]
+    fn route_key(&self, module: &VmModule) -> Option<crate::compiler::RouteKey> {
+        let shared = module.engine();
+        #[cfg(feature = "dev")]
+        if shared.as_ref().is_some_and(|s| s.is_registry()) {
+            return None;
+        }
+        Some((
+            shared.map_or(0, |s| s.link_epoch.get()) + 1,
+            self.backend.host().stamp(),
+            module.outside.gen(),
+            std::any::TypeId::of::<B>(),
+        ))
+    }
+
+    /// [`Vm::path_value`], and how the host answered it when nothing in the engine did.
+    fn path_value_slow(
+        &mut self,
+        module: &Rc<VmModule>,
+        segs: &[String],
+        span: Span,
+    ) -> EResult<(PathOut<B>, Option<ValueRoute>)> {
         if (segs.len() == 1 && segs[0] == "None")
             || (segs.len() == 2 && segs[0] == "Option" && segs[1] == "None")
         {
-            return Ok(PathOut::Value(RtVal::Data(HotVal::none())));
+            return Ok((PathOut::Value(RtVal::Data(HotVal::none())), None));
         }
         if let Some(out) = self.scope_const(module, segs, span)? {
-            return Ok(out);
+            return Ok((out, None));
         }
         if let Some(v) = rt::int_type_const(segs) {
             return match v {
-                Ok(v) => Ok(PathOut::Value(RtVal::Data(v))),
+                Ok(v) => Ok((PathOut::Value(RtVal::Data(v)), None)),
                 Err(m) => self.fail(span, m),
             };
         }
         // As for calls: what the engine names first, then the host, for a path nothing in the
         // engine names, at a registered path that agrees with it (see `HostTable::register_fn`).
         let (outside, failed) = match self.linked_const(module, segs, span)? {
-            ConstOut::Found(out) => return Ok(out),
+            ConstOut::Found(out) => return Ok((out, None)),
             ConstOut::Failed(why) => (None, Some(why)),
             ConstOut::Unknown(out) => (Some(out), None),
         };
         let allow = module.outside.host_consts();
         let vis = visible(&allow);
         if let Some(v) = self.backend.host().exact_const(segs, vis) {
-            return Ok(PathOut::Value(RtVal::Data(v)));
+            return Ok((
+                PathOut::Value(RtVal::Data(v.clone())),
+                Some(ValueRoute::Value(v)),
+            ));
         }
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
@@ -2707,7 +2760,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             .host()
             .lookup_const(&outside.path, import.is_none(), vis)
         {
-            HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+            HostLookup::Found(v) => {
+                return Ok((
+                    PathOut::Value(RtVal::Data(v.clone())),
+                    Some(ValueRoute::Value(v)),
+                ))
+            }
             HostLookup::Ambiguous(paths) => {
                 return self.fail(span, ambiguous_host("const", &outside.path, &paths))
             }
@@ -2716,7 +2774,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         #[cfg(feature = "dev")]
         if let Some(path) = self.reexported(module, segs, &outside) {
             match self.backend.host().lookup_const(&path, false, vis) {
-                HostLookup::Found(v) => return Ok(PathOut::Value(RtVal::Data(v))),
+                HostLookup::Found(v) => return Ok((PathOut::Value(RtVal::Data(v)), None)),
                 HostLookup::Ambiguous(paths) => {
                     return self.fail(span, ambiguous_host("const", &path, &paths))
                 }
@@ -2725,7 +2783,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         if import.is_none() && Self::backend_value_allowed(&module.outside, segs) {
             if let Some(v) = self.backend.path_value(segs) {
-                return Ok(PathOut::Value(v));
+                return Ok((PathOut::Value(v), Some(ValueRoute::Backend(Rc::from(segs)))));
             }
         }
         // An imported name: the backend's own paths, at the path it stands for, then without its
@@ -2734,28 +2792,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             for cand in backend_candidates(module, &outside.path, segs.len()) {
                 if Self::backend_value_allowed(&module.outside, cand) {
                     if let Some(v) = self.backend.path_value(cand) {
-                        return Ok(PathOut::Value(v));
+                        return Ok((PathOut::Value(v), Some(ValueRoute::Backend(Rc::from(cand)))));
                     }
                 }
             }
         }
         if let Some(out) = self.scope_const_by_suffix(module, segs, span)? {
-            return Ok(out);
+            return Ok((out, None));
         }
         let upper = |s: &str| s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
         // A capitalized name read as a unit variant of a type the engine does not know, unless
         // a `use` says where it comes from.
         if import.is_none() {
-            if segs.len() >= 2 && upper(&segs[segs.len() - 1]) {
-                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                    &segs[segs.len() - 2],
-                    &segs[segs.len() - 1],
-                ))));
-            }
-            if segs.len() == 1 && upper(&segs[0]) {
-                return Ok(PathOut::Value(RtVal::Data(HotVal::unit_variant(
-                    "", &segs[0],
-                ))));
+            let ty = match segs {
+                [.., ty, v] if upper(v) => Some(ty.as_str()),
+                [v] if upper(v) => Some(""),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                let v = HotVal::unit_variant(ty, &segs[segs.len() - 1]);
+                return Ok((
+                    PathOut::Value(RtVal::Data(v.clone())),
+                    Some(ValueRoute::Value(v)),
+                ));
             }
         }
         let shown = segs.join("::");
@@ -2833,6 +2892,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 return Ok(CallOut::Closure(c, args));
             }
         }
+        // Where the host answered this call last, while nothing it depends on changed.
+        let key = self.route_key(module);
+        if let Some(route) = key.and_then(|k| desc.route.get(k)) {
+            match route.downcast_ref::<CallRoute<B>>() {
+                Some(CallRoute::Host(f)) => {
+                    let f = f.clone();
+                    return self.call_host_fn(&f, args, span);
+                }
+                Some(CallRoute::Backend(path)) => {
+                    let path = path.clone();
+                    return rt::ctor_call(self, &path, args, span).map(CallOut::Value);
+                }
+                None => {}
+            }
+        }
         let is_core_ctor = crate::compiler::is_core_ctor(segs);
         let epoch = module.engine().map_or(0, |s| s.link_epoch.get()) + 1;
         let mut outside = None;
@@ -2882,12 +2956,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         if let Some(f) = self.backend.host().exact_function_in(segs, vis) {
-            let mut ctx = self.ctx_now();
-            let out = f(args, &mut ctx);
-            drop(ctx);
-            return out
-                .map(CallOut::Value)
-                .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+            if let Some(k) = key {
+                desc.route.set(k, Rc::new(CallRoute::Host(f.clone())));
+            }
+            return self.call_host_fn(&f, args, span);
         }
         if let Some(why) = failed {
             return self.fail(span, format!("cannot resolve `{}`: {why}", segs.join("::")));
@@ -2903,12 +2975,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             .lookup_fn(&outside.path, import.is_none(), vis)
         {
             HostLookup::Found(f) => {
-                let mut ctx = self.ctx_now();
-                let out = f(args, &mut ctx);
-                drop(ctx);
-                return out
-                    .map(CallOut::Value)
-                    .map_err(|m| Flow::Err(self.mk_diag(span, m, None)));
+                if let Some(k) = key {
+                    desc.route.set(k, Rc::new(CallRoute::Host(f.clone())));
+                }
+                return self.call_host_fn(&f, args, span);
             }
             HostLookup::Ambiguous(paths) => {
                 return self.fail(span, ambiguous_host("function", &outside.path, &paths))
@@ -2989,8 +3059,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             };
         }
-        let asked: &[String] = chosen.as_deref().unwrap_or(segs);
-        match rt::ctor_call(self, asked, args, span) {
+        let asked: Rc<[String]> = chosen.unwrap_or_else(|| desc.path.clone());
+        let res = rt::ctor_call(self, &asked, args, span);
+        if let (Some(k), Ok(_)) = (key, &res) {
+            desc.route.set(k, Rc::new(CallRoute::<B>::Backend(asked)));
+        }
+        match res {
             Err(Flow::Err(mut d)) if d.message.starts_with("unknown function") => {
                 let (message, hint) = unknown_item("function", &segs.join("::"), &near);
                 d.message = message;
@@ -3002,6 +3076,20 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
             other => other.map(CallOut::Value),
         }
+    }
+
+    /// Calls the host table function `f`.
+    fn call_host_fn(
+        &mut self,
+        f: &crate::backend::HostFn<B>,
+        args: Vec<RtVal<B>>,
+        span: Span,
+    ) -> EResult<CallOut<B>> {
+        let mut ctx = self.ctx_now();
+        let out = f(args, &mut ctx);
+        drop(ctx);
+        out.map(CallOut::Value)
+            .map_err(|m| Flow::Err(self.mk_diag(span, m, None)))
     }
 
     /// The calls at the start of `run` the backend folds, when there are at least two.
@@ -4667,6 +4755,23 @@ fn import_hint(written: &str, path: &str) -> String {
         "`{written}` {what} `{path}`, and no module `{root}` is loaded: upsert it (or register \
          the host item)"
     )
+}
+
+/// How the host answered a path ([`Vm::path_value`]), kept at the path's site.
+enum ValueRoute {
+    /// A host table const or a unit variant: the value itself.
+    Value(HotVal),
+    /// The backend's own path, asked again each time.
+    Backend(Rc<[String]>),
+}
+
+/// How the host answered a call nothing in the engine answers ([`Vm::resolve_call`]), kept at
+/// the call site.
+enum CallRoute<B: UiBackend> {
+    /// A host table function.
+    Host(crate::backend::HostFn<B>),
+    /// The backend's function (or an enum variant) at this path.
+    Backend(Rc<[String]>),
 }
 
 /// What a const path names (see `Vm::linked_const`).

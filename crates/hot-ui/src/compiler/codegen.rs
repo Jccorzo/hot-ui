@@ -227,6 +227,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             spans,
             consts: self.consts,
             strs: self.strs,
+            path_routes: self.paths.iter().map(|_| Default::default()).collect(),
             paths: self.paths,
             calls: self.calls,
             methods: self.methods,
