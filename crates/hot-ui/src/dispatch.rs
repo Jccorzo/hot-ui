@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use crate::backend::{Ctx, RtVal, UiBackend};
+use crate::backend::{Ctx, HotPlace, RtVal, UiBackend};
 use crate::callback::ErasedCallback;
 use crate::diag::HotDiagnostic;
 use crate::ir::HotFnIr;
@@ -94,6 +94,10 @@ pub enum HotArg<'a, E> {
     /// Named live child elements whose element type the caller does not know: a
     /// `&mut HotSlots<E>`, which the runner uses when `E` is its backend's element type.
     AnySlots(&'a mut (dyn Any + 'static)),
+    /// A `&mut T` value parameter whose final value is copied back: its value now, and where
+    /// the run's final value goes ([`HotOut`]). The run gets it as a place
+    /// ([`RtVal::MutRef`]).
+    Out(HotVal, &'a mut (dyn HotOutParam + 'a)),
     /// A type-erased [`crate::HotCallback`] (`Box<ErasedCallback<W, C>>`).
     Callback(Box<dyn Any>),
     /// Placeholder for the `&mut Window` parameter.
@@ -569,6 +573,81 @@ pub mod ret_spec {
     }
 }
 
+/// A `&mut T` value parameter of a `#[hot_ui]` function as the run sees it: the run's final
+/// value of the parameter, converted back to a `T`, waits here until the wrapper assigns it.
+#[doc(hidden)]
+pub trait HotOutParam {
+    /// Converts the run's final value of the parameter and keeps it; `false` when it does not
+    /// convert.
+    fn stage(&mut self, value: &HotVal) -> bool;
+    /// Forgets a value kept by [`HotOutParam::stage`] (the run that made it did not count).
+    fn discard(&mut self);
+    /// The parameter's name, for diagnostics.
+    fn param_name(&self) -> &'static str;
+    /// Its type's name, for diagnostics.
+    fn param_type_name(&self) -> &'static str;
+}
+
+/// The copy-out of one `&mut T` value parameter, made by the `#[hot_ui]` wrapper: it passes
+/// [`HotOut::arg`] to the run and, when the run returned a value, assigns [`HotOut::take`] to
+/// the parameter. A type with no conversion back (see [`ret_spec`]) is passed in as a value
+/// and never written back.
+#[doc(hidden)]
+pub struct HotOut<T> {
+    name: &'static str,
+    conv: RetConv<T>,
+    pending: Option<T>,
+}
+
+impl<T> HotOut<T> {
+    /// The copy-out of parameter `name`, converting back with `conv`.
+    pub fn new(name: &'static str, conv: RetConv<T>) -> Self {
+        HotOut {
+            name,
+            conv,
+            pending: None,
+        }
+    }
+
+    /// The argument for the run: the parameter's value `now` as a place, or as a plain value
+    /// when the type has no conversion back.
+    pub fn arg<'a, E>(&'a mut self, now: HotVal) -> HotArg<'a, E> {
+        if self.conv.is_some() {
+            HotArg::Out(now, self)
+        } else {
+            HotArg::Value(now)
+        }
+    }
+
+    /// The final value of the run that counted, when there is one.
+    pub fn take(&mut self) -> Option<T> {
+        self.pending.take()
+    }
+}
+
+impl<T> HotOutParam for HotOut<T> {
+    fn stage(&mut self, value: &HotVal) -> bool {
+        self.pending = self.conv.and_then(|conv| conv(value));
+        self.pending.is_some()
+    }
+
+    fn discard(&mut self) {
+        self.pending = None;
+    }
+
+    fn param_name(&self) -> &'static str {
+        self.name
+    }
+
+    fn param_type_name(&self) -> &'static str {
+        std::any::type_name::<T>()
+    }
+}
+
+/// The copied-out parameters of one run: each one's copy-out, the place the run writes, and
+/// the value it had when the call began.
+type Outs<'o, 'a> = Vec<(&'o mut (dyn HotOutParam + 'a), HotPlace, HotVal)>;
+
 /// Executes a `#[hot_ui]` function through `backend` with Last-Known-Good fault recovery.
 pub fn run_with_backend<B: UiBackend>(
     backend: &B,
@@ -628,9 +707,15 @@ fn run_entry<B: UiBackend, X: 'static>(
 
     let mut slots_ref: Option<&mut HotSlots<B::Element>> = None;
     let mut rt_args: Vec<RtVal<B>> = Vec::with_capacity(args.len());
+    let mut outs: Outs<'_, '_> = Vec::new();
     for arg in args {
         match arg {
             HotArg::Value(v) => rt_args.push(RtVal::Data(v)),
+            HotArg::Out(v, out) => {
+                let place = HotPlace::new(v.clone());
+                rt_args.push(RtVal::MutRef(place.clone()));
+                outs.push((out, place, v));
+            }
             HotArg::Slots(s) => {
                 slots_ref = (s as &mut dyn Any).downcast_mut::<HotSlots<B::Element>>();
                 rt_args.push(RtVal::Slots);
@@ -669,6 +754,7 @@ fn run_entry<B: UiBackend, X: 'static>(
         slots_ref.as_deref_mut(),
         window.as_deref_mut(),
         cx,
+        &mut outs,
         ret,
     ) {
         Ok(()) => {
@@ -686,6 +772,9 @@ fn run_entry<B: UiBackend, X: 'static>(
             // once per version of the function), tell the backend, then show the last version
             // that rendered, or the compiled function if none did.
             let first = reg.record_quietly(&file, &name, diag.clone());
+            // Nothing the failed run left in a `&mut` parameter is kept: the fallback starts
+            // from the values the call began with.
+            reset_outs(&mut outs);
             let retry = backend.retry_failed_version();
             failed_run(backend, &diag, window.as_deref_mut(), cx);
             if !retry {
@@ -704,10 +793,12 @@ fn run_entry<B: UiBackend, X: 'static>(
                     slots_ref,
                     window.as_deref_mut(),
                     cx,
+                    &mut outs,
                     ret,
                 ) {
                     Ok(()) => shown = true,
                     Err(lkg_diag) => {
+                        reset_outs(&mut outs);
                         failed_run(backend, &lkg_diag, window.as_deref_mut(), cx);
                         if !retry {
                             reg.mark_failed(&lkg_scope, &name);
@@ -744,6 +835,15 @@ fn run_entry<B: UiBackend, X: 'static>(
     }
 }
 
+/// Puts every copied-out parameter back to the value the call began with, forgetting what a
+/// failed run left.
+fn reset_outs(outs: &mut Outs<'_, '_>) {
+    for (out, place, now) in outs.iter_mut() {
+        out.discard();
+        place.set(now.clone());
+    }
+}
+
 /// Tells `backend` an interpreted run failed with `diag` ([`UiBackend::run_failed`]).
 fn failed_run<B: UiBackend>(
     backend: &B,
@@ -770,6 +870,7 @@ fn eval_entry<B: UiBackend>(
     slots: Option<&mut HotSlots<B::Element>>,
     mut window: Option<&mut B::Window>,
     cx: &mut B::Cx,
+    outs: &mut Outs<'_, '_>,
     ret: &mut dyn HotReturn,
 ) -> Result<(), HotDiagnostic> {
     let mut slots = slots;
@@ -797,6 +898,19 @@ fn eval_entry<B: UiBackend>(
         message,
         hint: None,
     };
+    // The `&mut` parameters convert back first: one that does not fails the run.
+    for (out, place, _) in outs.iter_mut() {
+        let value = place.get();
+        if !out.stage(&value) {
+            return Err(diag(format!(
+                "`{}` left `{}` as {}, which does not convert back to `{}`",
+                ir.name,
+                out.param_name(),
+                describe(&value),
+                out.param_type_name()
+            )));
+        }
+    }
     if ret.return_type() == TypeId::of::<B::Element>() {
         let mut ctx = crate::backend::Ctx {
             window,
@@ -812,10 +926,7 @@ fn eval_entry<B: UiBackend>(
             if ret.put_hot(&v) {
                 return Ok(());
             }
-            match &v {
-                HotVal::Opaque(o) => format!("a host value of type `{}`", o.type_name()),
-                other => format!("a value of type `{}`", other.type_name()),
-            }
+            describe(&v)
         }
         Err(v) => format!("a value of kind `{}`", v.kind_name()),
     };
@@ -827,3 +938,12 @@ fn eval_entry<B: UiBackend>(
 }
 
 pub use crate::backend::invoke_event_closure;
+
+/// A value as a diagnostic names it.
+fn describe(v: &HotVal) -> String {
+    match v {
+        HotVal::Opaque(o) => format!("a host value of type `{}`", o.type_name()),
+        HotVal::Struct(s) => format!("a value of struct `{}`", s.name),
+        other => format!("a value of type `{}`", other.type_name()),
+    }
+}

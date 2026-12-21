@@ -40,6 +40,11 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
         syn::ReturnType::Type(_, ty) => nameable_return(ty).then(|| quote!(#ty)),
     };
     let named_ret = ret_ty.is_some();
+    // Whether the window parameter is a `&mut Ui` (which may come without a context).
+    let mut window_is_ui = false;
+    // The copy-outs of `&mut T` value parameters: their declarations, and their write-backs.
+    let mut out_decls = Vec::new();
+    let mut out_writes = Vec::new();
 
     for (idx, input) in wrapper_sig.inputs.iter_mut().enumerate() {
         match input {
@@ -82,6 +87,7 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                         hot_ui::callback::erase_callback_any(&#param_ident)
                     )));
                 } else if is_ref_mut && (ty_name.ends_with("Window") || ty_name == "Ui") {
+                    window_is_ui = ty_name == "Ui";
                     window_ident = Some(param_ident);
                     hot_arg_exprs.push(quote!(hot_ui::HotArg::Window));
                 } else if is_ref_mut
@@ -97,10 +103,44 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                         RefKind::Shared => quote!(hot_ui::value::spec::HotWrap(#param_ident)),
                         RefKind::Mut => quote!(hot_ui::value::spec::HotWrap(&*#param_ident)),
                     };
-                    hot_arg_exprs.push(quote!(hot_ui::HotArg::Value((&&&#wrap_expr).__hot_to())));
+                    let now = quote!((&&&#wrap_expr).__hot_to());
+                    match mut_target(&pat_type.ty) {
+                        // `&mut T` of a type the wrapper can name: copied in, and the run's final
+                        // value copied back out when the type converts back.
+                        Some(target) => {
+                            let out = format_ident!("__hot_out_{}", idx);
+                            let name = param_ident.to_string();
+                            out_decls.push(quote! {
+                                let mut #out = hot_ui::dispatch::HotOut::<#target>::new(
+                                    #name,
+                                    (&&&&hot_ui::dispatch::HotRetTy::<#target>::new()).__hot_ret(),
+                                );
+                            });
+                            out_writes.push(quote! {
+                                if let ::std::option::Option::Some(__hot_v) = #out.take() {
+                                    *#param_ident = __hot_v;
+                                }
+                            });
+                            hot_arg_exprs.push(quote!(#out.arg(#now)));
+                        }
+                        None => hot_arg_exprs.push(quote!(hot_ui::HotArg::Value(#now))),
+                    }
                 }
             }
         }
+    }
+
+    if window_ident.is_some() && cx_ident.is_none() && !(named_ret && window_is_ui) {
+        let message = if window_is_ui {
+            "#[hot_ui] function returning `impl Trait` (or a type with a lifetime) and taking \
+             `&mut Ui` must also take a context parameter"
+        } else {
+            "#[hot_ui] function taking `&mut Window` must also take `&mut App` (or `&mut Cx`); \
+             only a `&mut Ui` may come without a context"
+        };
+        return syn::Error::new_spanned(sig, message)
+            .to_compile_error()
+            .into();
     }
 
     let dispatch_call = if let Some(ret_ty) = &ret_ty {
@@ -133,15 +173,7 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
             (None, None) => quote! {
                 hot_ui::dispatch::try_eval_pure_cached(&__HOT_META, __hot_entry, __hot_args)
             },
-            (Some(_), None) => {
-                return syn::Error::new_spanned(
-                    sig,
-                    "#[hot_ui] function returning `impl Trait` (or a type with a lifetime) and \
-                     taking `&mut Window` must also take `&mut App` (or `&mut Cx`)",
-                )
-                .to_compile_error()
-                .into();
-            }
+            (Some(_), None) => unreachable!("refused above"),
         }
     };
     let args_ty = if named_ret {
@@ -149,16 +181,12 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
     } else {
         quote!()
     };
-    let ret_imports = if named_ret {
-        quote! {
-            #[allow(unused_imports)]
-            use hot_ui::dispatch::ret_spec::{
-                RetViaHotValue as _, RetViaNothing as _, RetViaOpaque as _,
-                RetViaOptionOpaque as _,
-            };
-        }
-    } else {
-        quote!()
+    let ret_imports = quote! {
+        #[allow(unused_imports)]
+        use hot_ui::dispatch::ret_spec::{
+            RetViaHotValue as _, RetViaNothing as _, RetViaOpaque as _,
+            RetViaOptionOpaque as _,
+        };
     };
 
     // Strip any `mut` on pattern bindings inside the wrapper signature (the cold fn keeps its own).
@@ -200,8 +228,10 @@ pub fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 #[allow(unused_imports)]
                 use hot_ui::value::spec::{ViaAsRefStr as _, ViaHotValue as _, ViaOpaque as _};
                 #ret_imports
+                #(#out_decls)*
                 let __hot_args #args_ty = vec![ #(#hot_arg_exprs),* ];
                 if let ::std::option::Option::Some(__hot_el) = #dispatch_call {
+                    #(#out_writes)*
                     return __hot_el;
                 }
             }
@@ -262,4 +292,18 @@ fn nameable_return(ty: &syn::Type) -> bool {
         })
     }
     !matches!(ty, syn::Type::Never(_)) && plain(ty.to_token_stream())
+}
+
+/// The `T` of a `&mut T` parameter, when the wrapper can name it (see [`nameable_return`]):
+/// the type its final value is copied back as.
+#[cfg(feature = "dev")]
+fn mut_target(ty: &syn::Type) -> Option<&syn::Type> {
+    match ty {
+        syn::Type::Reference(r) if r.mutability.is_some() => {
+            nameable_return(&r.elem).then_some(&*r.elem)
+        }
+        syn::Type::Paren(p) => mut_target(&p.elem),
+        syn::Type::Group(g) => mut_target(&g.elem),
+        _ => None,
+    }
 }
