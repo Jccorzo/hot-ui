@@ -2152,8 +2152,8 @@ fn root_var(e: &ExprIr) -> Option<&str> {
 }
 
 /// The names of the locals of `body` that a closure without `move` captures and that something
-/// changes (an assignment, `&mut`, a method that changes its receiver), in the closure or out
-/// of it: those are shared between the function and its closures, in a cell each. By name, over
+/// may change (an assignment, `&mut`, a method that changes its receiver, a call it is handed
+/// to as it is, which may take it as `&mut`), in the closure or out of it: those are shared between the function and its closures, in a cell each. By name, over
 /// every function and closure in `body`, so it may name more locals than need a cell (a shadowed
 /// name, a local of another closure), never fewer.
 fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
@@ -2170,21 +2170,32 @@ fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
             changed.extend(root_var(target).map(str::to_string));
         }
         ExprKind::RefMut(inner) => changed.extend(root_var(inner).map(str::to_string)),
-        ExprKind::MethodCall { recv, method, .. } => {
+        ExprKind::MethodCall {
+            recv, method, args, ..
+        } => {
             let bare = unwrap_deref_var(recv).is_some();
             if MUT_METHODS.contains(&method.as_str())
                 || (bare && !crate::rt::BUILTIN_METHODS.contains(&method.as_str()))
             {
                 changed.extend(root_var(recv).map(str::to_string));
             }
+            changed.extend(passed_bare(args));
         }
+        // A variable handed to a call as it is may be a `&mut` the callee writes through
+        // (`inc(state)` with `state: &mut State`).
+        ExprKind::Call { args, .. } => changed.extend(passed_bare(args)),
         _ => {}
     });
     captured.retain(|n| changed.contains(n));
     captured
 }
 
-/// Whether `body` passes `&mut` anywhere: its calls are then followed by [`Op::Flush`].
+/// The variables among `args` passed as they are (`f(x)`, `f(*x)`).
+fn passed_bare(args: &[ExprIr]) -> impl Iterator<Item = String> + '_ {
+    args.iter()
+        .filter_map(|a| unwrap_deref_var(a).map(str::to_string))
+}
+
 /// Whether `body` passes one of `names` as it is, as the argument of a call.
 fn passes_on(body: &ExprIr, names: &[&str]) -> bool {
     if names.is_empty() {

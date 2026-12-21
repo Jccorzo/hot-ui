@@ -50,6 +50,9 @@ fn fixing_the_callee_file_retries_the_caller() {
     let out = outer(&mut ui);
     assert_eq!(
         (out, ui.log.clone()),
-        (7, vec!["label:hot outer".to_string(), "label:hot inner".to_string()])
+        (
+            7,
+            vec!["label:hot outer".to_string(), "label:hot inner".to_string()]
+        )
     );
 }

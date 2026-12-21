@@ -431,3 +431,29 @@ pub fn f(ui: &mut Ui, state: &mut State) {
     assert_eq!(log, vec!["edited 3", "edited 2"]);
     assert_eq!(field(&state, "count"), &HotVal::Int(4));
 }
+
+#[test]
+fn a_mut_parameter_through_closures_and_helpers_reaches_a_host_widget() {
+    let e = engine(
+        r#"
+fn row(ui: &mut Ui, s: &mut State) { ui.checkbox(&mut s.on, "on"); }
+fn rename(ui: &mut Ui, name: &mut String) { ui.text(name); }
+fn count(n: &mut i64) { bump(n); }
+fn panel(ui: &mut Ui, s: &mut State) {
+    ui.group(|ui| row(ui, s));
+    ui.group(|ui| ui.group(|ui| rename(ui, &mut s.name)));
+    let mut again = || count(&mut s.count);
+    again();
+    again();
+}
+pub fn view(ui: &mut Ui, state: &mut State) -> (bool, i64) {
+    ui.group(|ui| panel(ui, state));
+    (state.on, state.count)
+}
+"#,
+    );
+    let (out, state, log) = run(&e, "view");
+    assert_eq!(out, HotVal::tuple(vec![HotVal::Bool(true), HotVal::Int(2)]));
+    assert_eq!(field(&state, "name"), &HotVal::str("a+"));
+    assert_eq!(log, vec!["checkbox on"]);
+}

@@ -64,11 +64,11 @@ fn run(e: &HotEngine, f: &str) -> (HotVal, HotVal, Vec<String>) {
 }
 
 fn field<'a>(v: &'a HotVal, name: &str) -> &'a HotVal {
-    v.field(name).unwrap_or_else(|| panic!("no field {name} in {v:?}"))
+    v.field(name)
+        .unwrap_or_else(|| panic!("no field {name} in {v:?}"))
 }
 
 #[test]
-#[ignore = "review: a `&mut` variable passed bare to a helper inside a non-move closure gets no cell; the change is lost"]
 fn a_mut_state_handed_to_a_helper_inside_a_host_closure_is_written() {
     let e = engine(
         r#"
@@ -85,7 +85,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: a `&mut` variable passed bare to a helper inside a local closure gets no cell; the change is lost"]
 fn a_mut_state_handed_to_a_helper_inside_a_local_closure_is_written() {
     let e = engine(
         r#"
