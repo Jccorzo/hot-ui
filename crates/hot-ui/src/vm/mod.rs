@@ -2728,6 +2728,17 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 return Ok(PathOut::Value(v));
             }
         }
+        // An imported name: the backend's own paths, at the path it stands for, then without its
+        // leading segments, down to as many as were written.
+        if import.is_some() {
+            for cand in backend_candidates(module, &outside.path, segs.len()) {
+                if Self::backend_value_allowed(&module.outside, cand) {
+                    if let Some(v) = self.backend.path_value(cand) {
+                        return Ok(PathOut::Value(v));
+                    }
+                }
+            }
+        }
         if let Some(out) = self.scope_const_by_suffix(module, segs, span)? {
             return Ok(out);
         }
@@ -2750,10 +2761,41 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let shown = segs.join("::");
         let (message, hint) = unknown_item("variable or path", &shown, &near);
         let hint = match import {
-            Some((written, path)) => Some(import_hint(&written, &path)),
+            Some((written, path)) => Some(self.import_hint(module, &written, &path, false)),
             None => join_hints(hint, link::glob_note(module, segs)),
         };
         Err(Flow::Err(self.mk_diag(span, message, hint)))
+    }
+
+    /// The hint for an imported name that nothing answers: when the backend or the host has
+    /// other items under the import's first segment (a host crate, not a module to upsert), the
+    /// nearest of them (`function`: among functions), else that the module is not loaded.
+    fn import_hint(&self, module: &VmModule, written: &str, path: &str, function: bool) -> String {
+        let root = path.split("::").next().unwrap_or(path);
+        let under = format!("{root}::");
+        let host_crate = !engine_root(module, root)
+            && (self
+                .backend
+                .known_fns()
+                .iter()
+                .any(|p| p.starts_with(&under))
+                || self
+                    .backend
+                    .host()
+                    .function_names()
+                    .iter()
+                    .any(|p| p.starts_with(&under)));
+        if !host_crate {
+            return import_hint(written, path);
+        }
+        let near = if function {
+            rt::fn_hint(self, path)
+        } else {
+            None
+        };
+        near.unwrap_or_else(|| {
+            format!("`{written}` stands for `{path}`, which the host does not have")
+        })
     }
 
     /// For a watched file (whose names the registry resolves, not the engine's names): the
@@ -2926,12 +2968,23 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 }
             }
         }
-        match rt::ctor_call(self, segs, args, span) {
+        // An imported name: the backend's function at the path it stands for, or without its
+        // leading segments (down to as many as were written), the first the backend lists.
+        let mut asked: &[String] = segs;
+        if import.is_some() {
+            let known = self.backend.known_fns();
+            if let Some(cand) = backend_candidates(module, &outside.path, segs.len())
+                .find(|c| known.iter().any(|k| path_is(k, c)))
+            {
+                asked = cand;
+            }
+        }
+        match rt::ctor_call(self, asked, args, span) {
             Err(Flow::Err(mut d)) if d.message.starts_with("unknown function") => {
                 let (message, hint) = unknown_item("function", &segs.join("::"), &near);
                 d.message = message;
                 d.hint = match import {
-                    Some((written, path)) => Some(import_hint(&written, &path)),
+                    Some((written, path)) => Some(self.import_hint(module, &written, &path, true)),
                     None => join_hints(hint.or(d.hint), link::glob_note(module, segs)),
                 };
                 Err(Flow::Err(d))
@@ -4560,6 +4613,38 @@ fn join_hints(a: Option<String>, b: Option<String>) -> Option<String> {
 /// The hint for a path that stands for `path` outside the engine (`written` is the part of
 /// the path as written that a `use` brought in: a name the module imports, or a path through a
 /// module that re-exports it).
+/// The paths the backend is asked for an imported name that stands for `path` (written with
+/// `written` segments): `path`, then without its leading segments, down to `written` segments.
+/// For a path into an engine module (one that is loaded, or `crate`, `self`, `super`), `path`
+/// alone.
+fn backend_candidates<'p>(
+    module: &VmModule,
+    path: &'p [String],
+    written: usize,
+) -> impl Iterator<Item = &'p [String]> {
+    let into_engine = path.first().is_some_and(|root| engine_root(module, root));
+    let shortest = if into_engine {
+        path.len()
+    } else {
+        written.clamp(1, path.len().max(1))
+    };
+    (0..=path.len().saturating_sub(shortest)).map(move |skip| &path[skip..])
+}
+
+/// Whether `root` names a module of the engine (loaded now), or is `crate`, `self` or `super`.
+fn engine_root(module: &VmModule, root: &str) -> bool {
+    matches!(root, "crate" | "self" | "super")
+        || module
+            .engine()
+            .is_some_and(|s| s.modules.borrow().contains_key(root))
+}
+
+/// Whether the `::`-joined `joined` is `segs`.
+fn path_is(joined: &str, segs: &[String]) -> bool {
+    let mut parts = joined.split("::");
+    segs.iter().all(|s| parts.next() == Some(s.as_str())) && parts.next().is_none()
+}
+
 fn import_hint(written: &str, path: &str) -> String {
     let root = path.split("::").next().unwrap_or(path);
     let what = if written.contains("::") {

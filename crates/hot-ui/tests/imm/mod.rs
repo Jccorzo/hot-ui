@@ -16,6 +16,9 @@
 //! - `ui.scope(|ui| ..)`: runs the closure at once as part of the run
 //!   (`Ctx::call_closure_in_run`) and passes its error on; `ui.scope_quiet(|ui| ..)` does the
 //!   same but drops the error and returns `()`.
+//! - Backend paths: `kit::Color::RED` and `Color::RED` (the text `"red"`), and the function
+//!   `kit::scale(f64)` (twice its argument), which `known_fns` lists; `kit::Knob::new` is
+//!   `Knob::new`.
 //! - `bounds(range)` (a host table function) and `ui.bounds(range)`: the range's bounds as
 //!   text, `start end inclusive`.
 
@@ -93,7 +96,13 @@ impl UiBackend for Imm {
         _ctx: &mut Ctx<'_, Self>,
     ) -> Result<Option<RtVal<Self>>, String> {
         match path {
-            [k, n] if k == "Knob" && n == "new" => Ok(Some(RtVal::Node(Knob {
+            [kit, f] if kit == "kit" && f == "scale" => Ok(Some(RtVal::Data(HotVal::Float(
+                2.0 * args
+                    .first()
+                    .and_then(RtVal::as_f64)
+                    .ok_or("`scale` expects f64")?,
+            )))),
+            [k, n] | [_, k, n] if k == "Knob" && n == "new" => Ok(Some(RtVal::Node(Knob {
                 place: place(&args, 0, "`Knob::new`")?,
                 step: 1.0,
             }))),
@@ -236,6 +245,18 @@ impl UiBackend for Imm {
 
     fn error_element(&self, d: &HotDiagnostic, _: &mut Ctx<'_, Self>) -> String {
         d.one_line()
+    }
+
+    fn path_value(&self, path: &[String]) -> Option<RtVal<Self>> {
+        let p: Vec<&str> = path.iter().map(String::as_str).collect();
+        match p.as_slice() {
+            ["kit", "Color", "RED"] | ["Color", "RED"] => Some(RtVal::Data(HotVal::str("red"))),
+            _ => None,
+        }
+    }
+
+    fn known_fns(&self) -> Vec<&'static str> {
+        vec!["kit::scale", "Knob::new", "kit::Knob::new"]
     }
 
     fn known_methods(&self) -> Vec<&'static str> {
