@@ -528,8 +528,9 @@ impl HotVal {
             HotVal::Tuple(items) => name.parse::<usize>().ok().and_then(|i| items.get(i)),
             HotVal::Enum {
                 fields: EnumFields::Tuple(items),
+                variant,
                 ..
-            } => name.parse::<usize>().ok().and_then(|i| items.get(i)),
+            } => tuple_index(variant, name).and_then(|i| items.get(i)),
             // The value in a `Some`, for the engine's own places (guest code cannot write this
             // name, so `opt.0` stays an error as in Rust).
             HotVal::Opt(Some(v)) if name == SOME_PAYLOAD => Some(v),
@@ -564,8 +565,9 @@ impl HotVal {
             }
             HotVal::Enum {
                 fields: EnumFields::Tuple(items),
+                variant,
                 ..
-            } => name.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
+            } => tuple_index(variant, name).and_then(|i| items.get_mut(i)),
             HotVal::Opt(Some(v)) if name == SOME_PAYLOAD => Some(v),
             _ => None,
         }
@@ -839,6 +841,15 @@ impl OpaqueVal {
 /// The member name the engine reads the value in a `Some` by (`HotVal::field`); not one
 /// guest code can write.
 pub(crate) const SOME_PAYLOAD: &str = "Some.0";
+
+/// The element `name` reads of a tuple variant: a position, or [`SOME_PAYLOAD`] on a variant
+/// named `Some` (a `Some(x)` pattern of the engine's reads it so, whatever enum it is of).
+fn tuple_index(variant: &str, name: &str) -> Option<usize> {
+    if name == SOME_PAYLOAD {
+        return (variant == "Some").then_some(0);
+    }
+    name.parse().ok()
+}
 
 /// A Rust value an interpreted view can read: props structs, their fields, keyed state.
 ///

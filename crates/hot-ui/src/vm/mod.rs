@@ -4708,8 +4708,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 false
             }
             Pat::TupleStruct(path, elems) => {
-                let last = path.last().map(String::as_str).unwrap_or("");
-                if last == "Some" {
+                if is_option_some(path) {
                     return Ok(match rt::into_rt_opt(val) {
                         Some(Some(inner)) if elems.len() == 1 => {
                             self.bind_pat(span, module, base, &elems[0], inner)?
@@ -5124,10 +5123,20 @@ fn rt_ok<B: UiBackend>(v: RtVal<B>) -> RtVal<B> {
     }
 }
 
+/// Whether a pattern's path is `Option`'s `Some` (`Some`, `Option::Some`,
+/// `std::option::Option::Some`), not a variant of the module's own enum named so (`E::Some`).
+fn is_option_some(path: &[String]) -> bool {
+    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        p.as_slice(),
+        ["Some"] | ["Option", "Some"] | ["std" | "core", "option", "Option", "Some"]
+    )
+}
+
 fn pat_matches_ref<B: UiBackend>(pat: &Pat, val: &RtVal<B>) -> bool {
     match pat {
         Pat::Wild | Pat::Rest | Pat::Bind(_, None) => true,
-        Pat::TupleStruct(path, _) if path.last().map(String::as_str) == Some("Some") => {
+        Pat::TupleStruct(path, _) if is_option_some(path) => {
             matches!(val, RtVal::Opt(Some(_)) | RtVal::Data(HotVal::Opt(Some(_))))
         }
         Pat::Path(segs)

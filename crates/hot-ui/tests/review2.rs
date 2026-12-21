@@ -370,3 +370,22 @@ pub fn each(U) -> i64 { let mk = |start: i64| move || { let mut s = start; s += 
         &[("counter", 30), ("two", 306), ("each", 220)],
     );
 }
+
+/// A variant of the module's own enum named `Some`, written with its type (`E::Some`), is that
+/// variant in calls, patterns and `&mut` bindings below it; a bare `Some` is `Option`'s (a
+/// `use E::*` does not make it the enum's, as it does in Rust).
+#[test]
+fn a_user_variant_named_some_is_the_enums() {
+    rust_ints(
+        r#"
+#[derive(Clone, Debug)]
+pub enum E { Some(i64), Nothing }
+pub fn g(U) -> i64 { let mut e = E::Some(1); if let E::Some(x) = &mut e { *x += 5; } match &mut e { E::Some(y) => { *y *= 2; } E::Nothing => {} } match e { E::Some(v) => v, E::Nothing => 0 } }
+pub fn k(U) -> i64 { let e = E::Some(1); match e { E::Some(v) => v, E::Nothing => 0 } }
+pub fn k2(U) -> i64 { let e = E::Some(1); if let E::Some(v) = e { v } else { 7 } }
+pub fn k3(U) -> i64 { let e = E::Nothing; match e { E::Some(v) => v, E::Nothing => 1 } }
+pub fn o(U) -> i64 { let mut o = Some(3); if let Option::Some(z) = &mut o { *z += 1; } if let Some(w) = &mut o { *w += 1; } o.unwrap() }
+"#,
+        &[("g", 12), ("k", 1), ("k2", 1), ("k3", 1), ("o", 5)],
+    );
+}
