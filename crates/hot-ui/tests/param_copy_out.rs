@@ -247,16 +247,17 @@ fn counter(n: &mut i64, text: &mut String) -> i64 {
     let diags = diagnostics();
     assert_eq!(diags.len(), 2, "{diags:?}");
     assert!(
-        diags.iter().any(
-            |d| d.contains("`form` left `state` as a value of struct `State`")
-                && d.contains("does not convert back")
-        ),
+        diags.iter().any(|d| {
+            d.starts_with(
+            "`form` left a value in `state` that does not convert back to `param_copy_out::State`: \
+             `state.items[0]` is a value of type `integer` where it was a value of struct `Item`"
+        )
+        }),
         "{diags:?}"
     );
     assert!(
-        diags
-            .iter()
-            .any(|d| d.contains("`counter` left `text` as a value of type `integer`")),
+        diags.iter().any(|d| d
+            .contains("`text` is a value of type `integer` where it was a value of type `string`")),
         "{diags:?}"
     );
 }
@@ -284,4 +285,47 @@ fn the_impl_trait_path_copies_out_too() {
         Some("Some(\"hot\")")
     );
     assert_eq!(n, 2);
+}
+
+/// A type with `HotValue` but no conversion back (`from_hot` left at its default).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Locked {
+    pub n: i64,
+}
+
+impl HotValue for Locked {
+    fn to_hot(&self) -> hot_ui::HotVal {
+        hot_ui::HotVal::new_struct("Locked", vec![("n".into(), hot_ui::HotVal::Int(self.n))])
+    }
+}
+
+#[hot_ui::hot_ui]
+fn locked(ui: &mut Ui, state: &mut Locked) {
+    ui.log.push("compiled".to_string());
+    state.n += 1000;
+}
+
+#[test]
+fn a_type_that_never_converts_back_falls_back_with_one_diagnostic_per_version() {
+    let _g = setup();
+    reload(
+        "pub struct Locked { pub n: i64 }\n#[hot_ui::hot_ui]\nfn locked(ui: &mut Ui, state: &mut Locked) {\n    ui.label(\"hot\");\n    state.n += 1;\n}\n",
+    );
+    let mut ui = Ui::default();
+    let mut s = Locked { n: 0 };
+    for _ in 0..3 {
+        locked(&mut ui, &mut s);
+    }
+    assert_eq!(s.n, 3000);
+    assert_eq!(
+        ui.log,
+        ["hot", "compiled", "hot", "compiled", "hot", "compiled"]
+    );
+    let diags = diagnostics();
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(
+        diags[0].contains("has no conversion back from an interpreted value")
+            && diags[0].contains("Locked"),
+        "{diags:?}"
+    );
 }
