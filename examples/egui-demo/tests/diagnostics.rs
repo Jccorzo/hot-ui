@@ -167,3 +167,27 @@ fn error_in_a_frame_body() {
         d.message
     );
 }
+
+#[test]
+fn unbounded_nesting_is_a_diagnostic_not_a_stack_overflow() {
+    let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
+    let src = "pub fn v(ui: &mut egui::Ui, d: i64) {\n if d > 0 { ui.scope(|ui| { v(ui, d - 1); }); } else { ui.label(\"leaf\"); }\n}\n";
+    engine.upsert_module("m", src).unwrap();
+    let backend = EguiBackend::current();
+    let ctx = egui::Context::default();
+    let mut results = Vec::new();
+    let out = ctx.run_ui(common::input(0, vec![]), |ui| {
+        for depth in [3, 1000] {
+            results.push(backend.run_view(&engine, "m", "v", ui, vec![hot_ui::HotVal::Int(depth)]));
+        }
+    });
+    common::frame_text(out);
+    assert!(results[0].is_ok(), "{:?}", results[0]);
+    let d = results[1].as_ref().unwrap_err();
+    assert!(
+        d.message.contains("closures nest too deep"),
+        "{}",
+        d.message
+    );
+    assert_eq!(d.message.matches("m.rs:").count(), 1, "{}", d.message);
+}

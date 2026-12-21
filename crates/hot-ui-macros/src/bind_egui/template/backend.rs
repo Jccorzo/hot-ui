@@ -133,6 +133,13 @@ pub fn hot_run_ui_closure(
     if err.is_some() {
         return hot_ui::HotVal::Unit;
     }
+    let _nest = match HotNestGuard::enter() {
+        ::std::result::Result::Ok(g) => g,
+        ::std::result::Result::Err(e) => {
+            *err = ::std::option::Option::Some(e);
+            return hot_ui::HotVal::Unit;
+        }
+    };
     let args = if closure.arity() == 0 {
         ::std::vec::Vec::new()
     } else {
@@ -151,9 +158,72 @@ pub fn hot_run_ui_closure(
             }
         },
         ::std::result::Result::Err(e) => {
-            *err = ::std::option::Option::Some(e);
+            // A closure nested in this one failed first: its message, with its location, is the
+            // one to report, not the chain of the calls it failed through.
+            let msg = HOT_INNER_ERR.with(|m| m.take()).unwrap_or(e);
+            if _nest.0 > 0 {
+                HOT_INNER_ERR.with(|m| m.replace(::std::option::Option::Some(msg.clone())));
+            }
+            *err = ::std::option::Option::Some(msg);
             hot_ui::HotVal::Unit
         }
+    }
+}
+
+/// The native stack nested `|ui| ..` closures may use, from the first one's entry, in bytes.
+///
+/// Each closure runs on a fresh interpreter run, and the engine bounds the stack of each run on
+/// its own, so a view that nests closures deeply (a recursive tree of `ui.collapsing`) would
+/// otherwise overflow the thread's stack. Past this, the closure fails with a diagnostic.
+pub const HOT_CLOSURE_STACK_BYTES: usize = 1024 * 1024;
+
+::std::thread_local! {
+    /// (closures entered and not left, the stack address at the outermost one's entry).
+    static HOT_NEST: ::std::cell::Cell<(usize, usize)> = const { ::std::cell::Cell::new((0, 0)) };
+}
+
+::std::thread_local! {
+    /// The message of the innermost nested closure that failed, while the closures around it
+    /// unwind.
+    static HOT_INNER_ERR: ::std::cell::RefCell<::std::option::Option<::std::string::String>> =
+        const { ::std::cell::RefCell::new(::std::option::Option::None) };
+}
+
+/// The address of a local of the caller's frame: where the stack is now.
+#[inline(never)]
+fn hot_stack_here() -> usize {
+    let marker = 0u8;
+    ::std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// One `|ui| ..` closure entered: counts the nesting, and refuses past
+/// [`HOT_CLOSURE_STACK_BYTES`].
+pub struct HotNestGuard(usize, usize);
+
+impl HotNestGuard {
+    /// Enters one closure, or explains why it cannot.
+    pub fn enter() -> ::std::result::Result<Self, ::std::string::String> {
+        let (depth, base) = HOT_NEST.with(::std::cell::Cell::get);
+        let here = hot_stack_here();
+        let start = if depth == 0 { here } else { base };
+        let used = start.abs_diff(here);
+        if used > HOT_CLOSURE_STACK_BYTES {
+            return ::std::result::Result::Err(format!(
+                "`|ui| ..` closures nest too deep: {depth} levels use {} KiB of stack, past \
+                 the egui bridge's {} KiB (an unbounded recursion through `ui.scope`, \
+                 `ui.collapsing` and the like?)",
+                used / 1024,
+                HOT_CLOSURE_STACK_BYTES / 1024
+            ));
+        }
+        HOT_NEST.with(|n| n.set((depth + 1, start)));
+        ::std::result::Result::Ok(HotNestGuard(depth, base))
+    }
+}
+
+impl ::std::ops::Drop for HotNestGuard {
+    fn drop(&mut self) {
+        HOT_NEST.with(|n| n.set((self.0, self.1)));
     }
 }
 
