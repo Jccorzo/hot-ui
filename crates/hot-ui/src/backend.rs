@@ -488,6 +488,9 @@ pub struct HotPlace {
     inner: Rc<PlaceCell>,
 }
 
+/// Where a write to a place also goes (see `PlaceCell::forward`).
+type PlaceForward = Box<dyn Fn(&HotVal)>;
+
 struct PlaceCell {
     /// The value when the place was made: what the accessors that lend plain data
     /// ([`RtVal::as_hot`], [`Args::hot`]) read.
@@ -495,6 +498,9 @@ struct PlaceCell {
     value: std::cell::RefCell<HotVal>,
     /// Written by [`HotPlace::set`] since the interpreter last took the value.
     dirty: std::cell::Cell<bool>,
+    /// Where a write goes once the frame that handed the place out has returned while a host
+    /// still holds it (a widget built in a helper or a closure, added later).
+    forward: std::cell::RefCell<Option<PlaceForward>>,
 }
 
 impl HotPlace {
@@ -504,6 +510,7 @@ impl HotPlace {
             inner: Rc::new(PlaceCell {
                 value: std::cell::RefCell::new(value.clone()),
                 dirty: std::cell::Cell::new(false),
+                forward: std::cell::RefCell::new(None),
                 seen: value,
             }),
         }
@@ -516,8 +523,16 @@ impl HotPlace {
 
     /// Writes `value` to the place.
     pub fn set(&self, value: HotVal) {
+        if let Some(f) = &*self.inner.forward.borrow() {
+            f(&value);
+        }
         *self.inner.value.borrow_mut() = value;
         self.inner.dirty.set(true);
+    }
+
+    /// From now on a write also goes to `to` (see `PlaceCell::forward`).
+    pub(crate) fn forward(&self, to: PlaceForward) {
+        *self.inner.forward.borrow_mut() = Some(to);
     }
 
     /// The value when the place was made (what [`RtVal::as_hot`] lends).

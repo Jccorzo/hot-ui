@@ -457,3 +457,36 @@ pub fn view(ui: &mut Ui, state: &mut State) -> (bool, i64) {
     assert_eq!(field(&state, "name"), &HotVal::str("a+"));
     assert_eq!(log, vec!["checkbox on"]);
 }
+
+#[test]
+fn a_widget_outlives_the_frames_that_built_it() {
+    let e = engine(
+        r#"
+fn knob(v: &mut f64) -> Knob { Knob::new(v).step(2.0) }
+fn knob_of(s: &mut State) -> Knob { knob(&mut s.v) }
+fn local_knob() -> Knob { let mut gone = 0.0; Knob::new(&mut gone) }
+pub fn view(ui: &mut Ui, state: &mut State) -> (f64, f64, f64) {
+    ui.add(knob_of(state));
+    let mut mine = init();
+    let k = knob_of(&mut mine);
+    ui.add(k);
+    let mut x = 0.5;
+    let make = || Knob::new(&mut x);
+    let k = make();
+    ui.add(k);
+    ui.add(local_knob());
+    (state.v, mine.v, x)
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![
+            HotVal::Float(3.0),
+            HotVal::Float(3.0),
+            HotVal::Float(1.5)
+        ])
+    );
+    assert_eq!(field(&state, "v"), &HotVal::Float(3.0));
+}

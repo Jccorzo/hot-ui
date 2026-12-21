@@ -2341,6 +2341,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let Some(extra) = self.frames[fi].extra.as_mut() else {
             return Ok(());
         };
+        let held = std::mem::take(&mut extra.pending);
+        if !held.is_empty() {
+            self.outlive_frame(fi, held);
+        }
+        let Some(extra) = self.frames[fi].extra.as_mut() else {
+            return Ok(());
+        };
         for (slot, place) in std::mem::take(&mut extra.params) {
             let v = match &self.stack[base + slot as usize] {
                 Slot::Cell(c) => c.borrow().try_clone(),
@@ -2351,6 +2358,69 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             }
         }
         Ok(())
+    }
+
+    /// Places frame `fi` handed out that a host still holds as the frame returns (a widget built
+    /// in a helper, `Knob::new(&mut s.v)`, added by the caller): a later write goes where the
+    /// place is still there. Below a `&mut` parameter the caller passed a local for, the place
+    /// moves to the caller's frame, on that local; below a parameter passed as a place, or a
+    /// variable shared with a closure (a cell), a write goes to that place or cell when the host
+    /// makes it. Below a local of the frame alone, the place is gone with it (in Rust it could
+    /// not outlive the frame), and a write goes nowhere.
+    #[cold]
+    fn outlive_frame(&mut self, fi: usize, held: Vec<Pending>) {
+        let base = self.frames[fi].base;
+        for p in held {
+            if let Some(&(c, _)) = self.frames[fi].writeback.iter().find(|(_, s)| *s == p.root) {
+                if fi > 0 {
+                    // The caller passed a place below one of its locals (`knob(&mut s.v)`)
+                    // through a slot that holds it for the call: the place is that one.
+                    let caller = &self.frames[fi - 1];
+                    let proto = caller.proto.clone();
+                    let moved = match proto.places.iter().find(|pd| pd.held == c) {
+                        Some(pd) => Pending {
+                            root: pd.root,
+                            steps: self.place_steps(pd, caller.base, p.steps.into_vec()),
+                            place: p.place,
+                        },
+                        None => Pending { root: c, ..p },
+                    };
+                    self.frames[fi - 1]
+                        .extra
+                        .get_or_insert_with(Box::default)
+                        .pending
+                        .push(moved);
+                }
+                continue;
+            }
+            let param = self.frames[fi].extra.as_ref().and_then(|e| {
+                e.params
+                    .iter()
+                    .find(|(s, _)| *s == p.root)
+                    .map(|(_, place)| place.clone())
+            });
+            let steps: Rc<[Step]> = Rc::from(p.steps);
+            if let Some(outer) = param {
+                p.place.forward(Box::new(move |v: &HotVal| {
+                    let mut at: Slot<B> = Slot::Data(outer.get());
+                    if write_local(&mut at, &steps, v.clone()).is_ok() {
+                        if let Ok(h) = at.into_rt().into_hot() {
+                            outer.set(h);
+                        }
+                    }
+                }));
+                continue;
+            }
+            if let Slot::Cell(c) = &self.stack[base + p.root as usize] {
+                let c = c.clone();
+                p.place.forward(Box::new(move |v: &HotVal| {
+                    // A cell the run is changing right now is left as it is.
+                    if c.try_borrow_mut().is_ok() {
+                        let _ = write_local(&mut Slot::<B>::Cell(c.clone()), &steps, v.clone());
+                    }
+                }));
+            }
+        }
     }
 
     /// [`Op::Flush`]: what host calls wrote through the places the top frame handed over goes to
@@ -2479,23 +2549,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 MutTo::Local(s) | MutTo::IfPlace(s) => (*s, Box::default()),
                 MutTo::Place(ix) => {
                     let pd = &proto.places[*ix as usize];
-                    let mut steps = Vec::with_capacity(pd.steps.len());
-                    for step in pd.steps.iter() {
-                        steps.push(match step {
-                            PlaceStep::Field(name, _) => Step::Field(name.clone()),
-                            PlaceStep::Index(s) => {
-                                let ix = match &self.stack[base + *s as usize] {
-                                    Slot::Data(h) => h.int_value(),
-                                    _ => None,
-                                };
-                                Step::Index(
-                                    ix.and_then(|i| usize::try_from(i).ok())
-                                        .unwrap_or(usize::MAX),
-                                )
-                            }
-                        });
-                    }
-                    (pd.root, steps.into_boxed_slice())
+                    (pd.root, self.place_steps(pd, base, Vec::new()))
                 }
                 MutTo::Temp => continue,
             };
@@ -2507,6 +2561,29 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 .push(Pending { place, root, steps });
         }
         self.arg_places = ArgPlaces::Adopt;
+    }
+
+    /// The steps of place `pd` of the frame at `base` as they are now (its indexes read from
+    /// their slots), then `then`.
+    fn place_steps(&self, pd: &PlaceDesc, base: usize, then: Vec<Step>) -> Box<[Step]> {
+        let mut steps = Vec::with_capacity(pd.steps.len() + then.len());
+        for step in pd.steps.iter() {
+            steps.push(match step {
+                PlaceStep::Field(name, _) => Step::Field(name.clone()),
+                PlaceStep::Index(s) => {
+                    let ix = match &self.stack[base + *s as usize] {
+                        Slot::Data(h) => h.int_value(),
+                        _ => None,
+                    };
+                    Step::Index(
+                        ix.and_then(|i| usize::try_from(i).ok())
+                            .unwrap_or(usize::MAX),
+                    )
+                }
+            });
+        }
+        steps.extend(then);
+        steps.into_boxed_slice()
     }
 
     #[inline]

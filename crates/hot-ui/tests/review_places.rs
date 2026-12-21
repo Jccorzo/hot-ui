@@ -129,7 +129,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: a place handed to a host value in a callee frame is dropped when that frame returns"]
 fn a_widget_built_in_a_helper_writes_its_place_when_the_caller_adds_it() {
     let e = engine(
         r#"
@@ -146,7 +145,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> f64 {
 }
 
 #[test]
-#[ignore = "review: a place handed to a host value inside a host closure is dropped when the closure returns"]
 fn a_widget_built_in_a_closure_writes_its_place_when_added_after_it() {
     let e = engine(
         r#"
