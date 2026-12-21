@@ -1,15 +1,20 @@
-//! **hot-ui**: Bring-Your-Own-GPUI dual-mode Rust UI interpreter.
+//! **hot-ui**: Bring-Your-Own-Toolkit dual-mode Rust UI interpreter, for GPUI and egui.
 //!
-//! Mark any declarative GPUI view function with `#[hot_ui::hot_ui]`:
+//! Mark a view function with `#[hot_ui::hot_ui]`, a declarative GPUI view or an immediate-mode
+//! egui view (`fn view(ui: &mut egui::Ui, state: &mut State) -> R`):
 //! - In **release / non-dev builds** (`not(feature = "dev")`), the macro expands to the original
 //!   compiled Rust function untouched (zero runtime overhead).
 //! - In **dev builds** (`feature = "dev"`), saving the `.rs` file reparses the function body
-//!   with `syn` in `< 5 ms`, updates the global [`HotRegistry`], wakes unfocused GPUI windows,
-//!   and evaluates the updated UI tree live while preserving stateful child entities
-//!   ([`HotSlots`]) and keyed local state (`window.use_keyed_state`).
+//!   with `syn` in `< 5 ms`, updates the global [`HotRegistry`], wakes the app (unfocused GPUI
+//!   windows; an egui repaint), and runs the updated function live. GPUI views keep their
+//!   stateful child entities ([`HotSlots`]) and keyed local state (`window.use_keyed_state`);
+//!   egui views get their `&mut` state copied back after each successful run and keep keyed
+//!   state (`hot_state`); when a reloaded egui view fails partway, the bridge asks egui to
+//!   discard the pass, which is then drawn by the last good version.
 //!
-//! This crate has **zero GPUI dependencies**. Consumer crates bind their own `gpui` or
-//! `gpui-kit` crate once via `hot_ui::bind_gpui!(gpui);`.
+//! This crate has **zero GPUI and egui dependencies**. Consumer crates bind their own toolkit
+//! crate once: `hot_ui::bind_gpui!(gpui);` (plus `hot_ui::bind_gpui_kit!(gpui_kit);` for the
+//! kit's widgets), or `hot_ui::bind_egui!(egui);`.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

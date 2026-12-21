@@ -4,11 +4,11 @@ version = "0.2.5"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-description = "Hot-reloadable Rust UI functions for GPUI apps: edit a #[hot_ui] view and see it repaint without recompiling. Also an embeddable Rust-subset bytecode VM and a serde-compatible wire codec. Bring your own GPUI."
+description = "Hot-reloadable Rust UI functions for GPUI and egui apps: edit a #[hot_ui] view and see it repaint without recompiling. Also an embeddable Rust-subset bytecode VM and a serde-compatible wire codec. Bring your own GPUI or egui."
 repository = "https://github.com/Jccorzo/hot-ui"
 readme = "../../README.md"
 documentation = "https://docs.rs/hot-ui"
-keywords = ["gpui", "ui", "hot-reload", "interpreter", "bytecode"]
+keywords = ["gpui", "egui", "ui", "hot-reload", "interpreter"]
 categories = ["gui", "development-tools"]
 
 [features]

@@ -4,25 +4,33 @@
 [![docs.rs](https://docs.rs/hot-ui/badge.svg)](https://docs.rs/hot-ui)
 [![CI](https://github.com/Jccorzo/hot-ui/actions/workflows/ci.yml/badge.svg)](https://github.com/Jccorzo/hot-ui/actions/workflows/ci.yml)
 
-**Zero-GPUI-dependency, dual-mode Rust UI interpreter for GPUI applications.**
+**Hot-reloadable Rust UI functions for GPUI and egui apps, with no dependency on either toolkit.**
 
-Edit a `#[hot_ui]` view function in your Rust editor, hit Save, and watch your live GPUI window repaint in `< 5 ms` — without recompiling, without losing text-input focus, and without dropping ephemeral local UI state.
+Edit a `#[hot_ui]` view function in your Rust editor, hit Save, and the running app shows the edited view without recompiling:
+
+- in a **GPUI** app, the window repaints in `< 5 ms` without losing text-input focus or ephemeral local UI state;
+- in an **egui** app, the next frame runs the edited view over the same `&mut` state your `eframe::App` owns, and values kept by key carry over.
 
 In production builds (when `dev` is off), `#[hot_ui]` compiles away completely to the untouched native Rust function.
 
-## Why "Bring Your Own GPUI"?
+## Why bring your own toolkit?
 
-GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-fast`, `gpui-kit`). `hot-ui` and `hot-ui-macros` depend on **zero** GPUI crates. Instead, your application crate calls `hot_ui::bind_gpui!(gpui);` once to generate a local backend bound directly to your exact GPUI version.
+`hot-ui` and `hot-ui-macros` depend on **zero** UI crates. Your application crate generates the backend once, bound to the exact toolkit crate it already uses:
+
+- **GPUI** has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-fast`, `gpui-kit`). Call `hot_ui::bind_gpui!(gpui);` (and `hot_ui::bind_gpui_kit!(gpui_kit);` for the kit's widgets).
+- **egui** is on 0.x releases, and each app pins one. Call `hot_ui::bind_egui!(egui);`. The bridge is written against egui 0.38.1, the version [`examples/egui-demo`](https://github.com/Jccorzo/hot-ui/blob/main/examples/egui-demo) pins and tests.
 
 ## Features
 
 - **Dual-mode `#[hot_ui]`:** Native compiled code when `not(feature = "dev")` (and while `generation == 0`); after a save under `feature = "dev"`, compiled to bytecode and run on the VM, with a `#[cold]` shadow function keeping `rust-analyzer` autocomplete, hover types, and `rustc` checks 100% active.
-- **Stateful child preservation (`HotSlots`):** Pass live `Input`, `Editor`, or child `Entity<V>` views through named slots (`slots.take("url_input")` / `slots.try_take("url_input")`) so typed text and focus survive layout reloads.
-- **Zero-compile local state (`window.use_keyed_state`):** Store ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier — live counts survive hot reloads, and brand-new `use_keyed_state` variables work without recompiling.
-- **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid frame stays rendered while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions.
-- **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window and wakes GPUI's foreground event loop via an async wake channel so saving in an external editor repaints unfocused windows immediately.
+- **GPUI views:** functions that build and return an element (`-> AnyElement`), with props, actions, callbacks and slots.
+- **egui views:** `fn view(ui: &mut egui::Ui, state: &mut State) -> R`, immediate mode as egui writes it. The view returns its declared type (`()`, data, an `egui::Response`, an `Option` of one), and the final value of each `&mut` parameter is copied back to the caller after a successful interpreted run, so the state the app owns is the state the edited view changes. Widgets that write through `&mut` (`ui.checkbox(&mut s.on, ..)`, `ui.add(Slider::new(&mut s.level, 0..=100))`, text edits, combo boxes, windows with `.open(&mut open)`) write into interpreted variables, fields and list elements. See [Supported egui surface](#supported-egui-surface).
+- **Stateful child preservation (`HotSlots`, GPUI):** Pass live `Input`, `Editor`, or child `Entity<V>` views through named slots (`slots.take("url_input")` / `slots.try_take("url_input")`) so typed text and focus survive layout reloads.
+- **Zero-compile local state:** in GPUI, `window.use_keyed_state` stores ephemeral toggles and counters in GPUI's `Window` state table via a universal `Entity<HotVal>` carrier; in egui, `hot_state(ui, key, init)` and `set_hot_state(ui, key, value)` keep a value by key in one store that compiled and interpreted runs share. Live counts survive hot reloads, and brand-new keyed state works without recompiling.
+- **Last-Known-Good (LKG) fault recovery:** Half-typed syntax (`div().gap_2(`) or method typos (`.gap_22()`) never panic or flash blank; the previous valid version keeps running while stderr and `hot_ui::latest_diagnostic()` report the exact `file:line:col` with Levenshtein `"Did you mean '.gap_2()'?"` suggestions. In egui, a reloaded view that fails halfway through a frame has already drawn part of it: the bridge asks egui to discard that pass, and the pass egui runs again shows the last version that ran cleanly (see [What a failed frame looks like](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#what-a-failed-frame-looks-like)).
+- **Atomic-save watcher + unfocused window refresh:** Watches parent `src/` and `examples/` directories recursively with a 20 ms per-path debounce window, and on a reload wakes GPUI's foreground event loop through an async wake channel, so saving in an external editor repaints unfocused windows immediately. With egui, the watcher thread calls `Context::request_repaint` on the context you gave it.
 - **Embeddable bytecode engine (`vm` feature):** `HotEngine` compiles modules given as source text (structs, enums, `impl` blocks, consts, cross-module `use` and `crate::`/`super::` paths over a module tree named like a crate's) to bytecode and runs them on any backend under fuel, depth, size and heap limits, optionally sandboxed; it has no file, thread or clock access and builds for `wasm32-unknown-unknown`. The same engine runs `#[hot_ui]` views; a save re-parses only the items whose text changed. See [Embedding the engine](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#embedding-the-engine).
-- **Async callbacks:** `cx.spawn(async move |cx| ..).detach()` and `window.spawn(cx, ..)` in an interpreted callback, with `async fn`, `async` blocks and `.await` interpreted too. A task keeps the version of the file it started in, and every step gets its own fuel. See [Async callbacks](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#async-callbacks).
+- **Async callbacks (GPUI):** `cx.spawn(async move |cx| ..).detach()` and `window.spawn(cx, ..)` in an interpreted callback, with `async fn`, `async` blocks and `.await` interpreted too. A task keeps the version of the file it started in, and every step gets its own fuel. See [Async callbacks](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#async-callbacks).
 - **Wire codec (`wire` feature):** values of types declared in interpreted code to and from postcard bytes and JSON, byte for byte what a compiled `#[derive(Serialize, Deserialize)]` type produces, with bounded decoding of untrusted input. See [The wire codec](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#the-wire-codec-wire-feature).
 - **Values that outlive a reload:** keyed state whose struct changed is migrated field by field by name, or reset with a diagnostic when it cannot follow.
 - **Safe by construction:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`.
@@ -31,12 +39,12 @@ GPUI has multiple distributions and pinned versions (`gpui`, `gpui-pre`, `gpui-f
 
 | Feature | What it adds | Dependencies |
 |---|---|---|
-| default | `#[hot_ui]`, `HotValue`, `HotAction`, `HotSlots`, `HotCallback`; views are plain compiled Rust | `hot-ui-macros` only |
-| `vm` | the bytecode compiler and VM (`HotEngine`), run limits (`EvalLimits`), async tasks, the GPUI bridge macros `bind_gpui!` / `bind_gpui_kit!` and `#[derive(HotWidget)]`; no files, threads or clock, builds for `wasm32-unknown-unknown`, `aarch64-apple-ios` and `aarch64-linux-android` | `syn`, `proc-macro2`, `quote`, `rustc-hash` |
+| default | `#[hot_ui]`, `HotValue`, `HotAction`, `HotSlots`, `HotCallback`; views are plain compiled Rust. `bind_egui!` emits only `hot_state` / `set_hot_state` (over egui's own memory) and an empty `install_hot_ui_backend`, so views that use them compile in every build | `hot-ui-macros` only |
+| `vm` | the bytecode compiler and VM (`HotEngine`), run limits (`EvalLimits`), async tasks, the GPUI bridge macros `bind_gpui!` / `bind_gpui_kit!` and `#[derive(HotWidget)]`, and the whole egui backend from `bind_egui!` (`EguiBackend`, `EguiBackend::run_view`, `register_host_setup`); no files, threads or clock, builds for `wasm32-unknown-unknown`, `aarch64-apple-ios` and `aarch64-linux-android` | `syn`, `proc-macro2`, `quote`, `rustc-hash` |
 | `wire` | `vm` plus the postcard and JSON codec for declared types | adds `postcard`, `serde`, `serde_json` |
-| `dev` | `vm` plus the file watcher and `#[hot_ui]` dispatch to the reloaded source | adds `notify` |
+| `dev` | `vm` plus the file watcher and `#[hot_ui]` dispatch to the reloaded source; `bind_gpui!` and `bind_egui!` add `start_hot_ui_watcher` | adds `notify` |
 
-Turn `dev` on only in development builds (for example through a `hot-ui` feature of your app). `vm` alone embeds the engine in a release build without the watcher: modules given as source text, run on your backend under limits, optionally sandboxed ([Embedding the engine](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#embedding-the-engine)).
+Turn `dev` on only in development builds (for example through a `hot-ui` feature of your app). `vm` alone embeds the engine in a release build without the watcher: modules given as source text, run on your backend under limits, optionally sandboxed ([Embedding the engine](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#embedding-the-engine)). No feature makes `hot-ui` depend on `gpui` or `egui`: the bridges are generated in your crate, against the toolkit crate you name.
 
 ## Showcase and benchmarks
 
@@ -51,13 +59,23 @@ Turn `dev` on only in development builds (for example through a `hot-ui` feature
 
 Interpreting all 14 views costs about 0.37 ms more per 1440×900 frame than the compiled build (2.85 ms against 2.49 ms; the first version of this VM cost 0.9 ms more, and the tree-walking interpreter it replaced 2.0 ms); release builds have no interpreter at all. On a generated 1,000-line module of 96 functions, re-upserting after a one-function edit takes about 0.13 ms in a release build (measured 2026-12-13) (`crates/hot-ui/tests/vm_bench.rs`). The cargo timings are from the run of 2026-12-11. Full tables are in [`benchmarks/RESULTS.md`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/benchmarks/RESULTS.md), and [`scripts/run_benchmarks.sh`](https://github.com/Jccorzo/hot-ui/blob/main/examples/meridian/scripts/run_benchmarks.sh) reproduces them.
 
-## Quickstart
+[`examples/egui-demo`](https://github.com/Jccorzo/hot-ui/blob/main/examples/egui-demo) holds egui views that are compiled as Rust and run on the engine from the same source, with headless tests that compare what egui paints both ways, frame by frame, and the state each leaves. Per headless 800×600 frame, in a release build (median of 400 frames, Linux container, 2026-12-21, `cargo test --release --test timing -- --ignored --nocapture`):
+
+| View | Compiled | Interpreted |
+|---|---:|---:|
+| 104 display widgets (labels, small buttons, a grid) | 104 µs | 266 µs |
+| 96 widgets, one `ui.horizontal(\|ui\| ..)` closure per row | 116 µs | 288 µs |
+| 100 widgets writing through `&mut` (checkbox, slider, text edit, drag value per row) | 219 µs | 391 µs |
+
+The medians moved by about 10% between runs of the same build.
+
+## Quickstart: GPUI
 
 ### 1. Add `hot-ui` to `Cargo.toml`
 
 ```toml
 [dependencies]
-hot-ui = "0.2"
+hot-ui = "0.3"
 
 [features]
 hot-ui = ["hot-ui/dev"]
@@ -176,12 +194,97 @@ pub struct StatusPill {
 
 Register it inside `register_host_setup(|table| register_widget::<StatusPill>(table))`, then call `StatusPill::new("Ready").active()` inside any `#[hot_ui]` view.
 
+## Quickstart: egui
+
+`examples/egui-demo` is a complete app on `eframe`; the steps below are taken from it.
+
+### 1. Add `hot-ui` to `Cargo.toml`
+
+```toml
+[dependencies]
+egui = "0.38"
+eframe = "0.38"
+hot-ui = "0.3"
+
+[features]
+hot-ui = ["hot-ui/dev"]
+```
+
+### 2. Bind your egui crate once, and start the watcher
+
+```rust
+// src/main.rs (or src/lib.rs)
+hot_ui::bind_egui!(egui);
+```
+
+No `#[cfg]` is needed: without `vm` the macro emits only the keyed-state helpers `hot_state` / `set_hot_state` and an empty `install_hot_ui_backend`. With `dev` it also emits `start_hot_ui_watcher`, which registers the backend for `#[hot_ui]` functions, starts the file watcher, and asks the egui `Context` for a repaint after each reload:
+
+```rust
+fn main() -> eframe::Result {
+    eframe::run_native(
+        "my app",
+        eframe::NativeOptions::default(),
+        Box::new(|cc| {
+            #[cfg(feature = "hot-ui")]
+            start_hot_ui_watcher(
+                &cc.egui_ctx,
+                hot_ui::WatchConfig::for_crate(env!("CARGO_MANIFEST_DIR")),
+            );
+            #[cfg(not(feature = "hot-ui"))]
+            let _ = cc;
+            Ok(Box::new(App::default()))
+        }),
+    )
+}
+```
+
+### 3. Write a `#[hot_ui]` view with state
+
+```rust
+#[derive(Clone, Debug, Default, PartialEq, hot_ui::HotValue)]
+pub struct Counter {
+    pub name: String,
+    pub count: i64,
+}
+
+#[hot_ui::hot_ui]
+pub fn counter(ui: &mut egui::Ui, state: &mut Counter) {
+    ui.text_edit_singleline(&mut state.name);
+    if ui.button("Add one").clicked() {
+        state.count += 1;
+    }
+    ui.label(format!("{}: {}", state.name, state.count));
+}
+```
+
+`ui: &mut egui::Ui` is the `Ui` the view draws into; a view takes no context parameter. `state: &mut Counter` is copied into the interpreted run, and its final value is copied back when the run succeeds, which needs `HotValue` on the type. The view may return `()`, data, an `egui::Response` or an `Option` of one.
+
+### 4. Call it from `eframe::App`
+
+```rust
+#[derive(Default)]
+struct App {
+    counter: Counter,
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            counter(ui, &mut self.counter);
+        });
+    }
+}
+```
+
+Run it with `cargo run --features hot-ui`, edit `counter` and save: the watcher reloads the file and requests a repaint, and from then on `counter` runs the saved source over the same `self.counter`. Without the feature, `counter` is the plain compiled function. [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#egui-views) covers state, closures, keyed state and what happens when an edited view fails.
+
 ## Supported Rust Subset in Interpreted Mode
 
 - `let` / `let mut`, tuple & struct destructuring, `*n += 1`, `*open = !*open`
+- Assignment to a local, to a field of a local or of a `&mut` parameter (`state.count = 0`), and through `*`. Assigning to a nested field or to a list element (`o.inner.x = 1`, `v[i] = x`, `rows[i].on = true`) is a diagnostic at the assignment; pass `&mut rows[i].on` to a widget or a helper instead
 - `if` / `else if` / `else`, `if let`, `match` (guards, OR-patterns `A | B`, struct/tuple/unit variants, `Some`/`None`, ranges, `_`)
 - `for`, `while`, `loop`, `break`, `continue`, `return`, `?` on `Option`
-- Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.collect()` into a `Vec<..>` or a `String`, named by a turbofish, the `let`'s type or the function's return type, through type aliases; another target, such as `Option<Vec<_>>` or a set, is a compile error)
+- Iterator chains (`.iter()`, `.into_iter()`, `.enumerate()`, `.filter()`, `.filter_map()`, `.map()`, `.flat_map()`, `.take()`, `.skip()`, `.rev()`, `.zip()`, `.chain()`, `.any()`, `.all()`, `.find()`, `.fold()`, `.sum()`, `.for_each()`, `.collect()` into a `Vec<..>` or a `String`, named by a turbofish, the `let`'s type or the function's return type, through type aliases; another target, such as `Option<Vec<_>>` or a set, is a compile error)
 - Live macros: `format!`, `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `vec!`, `matches!`, `panic!`
 - Fluent GPUI builder chains (`.id(...)`, `.hover(|s| ...)`, `.active(|s| ...)`, `.when(...)`, `.when_some(...)`, `.map(...)`, `.on_click(...)`, `.on_mouse_down(...)`, `.child(...)`, `.children(...)`, `.role(...)`, `.aria_label(...)`)
 - Calling sibling `#[hot_ui]` functions dynamically through `HotRegistry`
@@ -191,6 +294,8 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 - Integers from `i64::MIN` to `u64::MAX`, so every `u64` and `usize` value is exact; a literal that does not fit its type is a diagnostic at the literal
 - In an embedded engine, paths across modules as Rust resolves them: `crate::`, `self::`, `super::`, every form of `use` (groups, renames, `pub use`, globs), for functions, consts, types, enum variants and associated items
 - Closure parameters by reference: `|checked, window, cx| .. *checked ..`, `|&checked, window, cx|`, `|ixs: &Vec<usize>, window, cx|`
+- Closures without `move` share the variables they change with the function that made them, as in Rust: `ui.horizontal(|ui| if ui.button("+").clicked() { n += 1 })` changes the function's `n`. A `move` closure keeps a copy
+- `&mut` arguments to the host: a widget or host function given `&mut place` (`ui.checkbox(&mut s.on, ..)`, a `HostTable` function) receives the place itself (`RtVal::MutRef`) and its writes land in the interpreted variable, field or list element. Interpreted callees take `&mut` arguments as before and write them back when they return
 
 ## Supported `gpui-kit` widgets
 
@@ -205,16 +310,110 @@ Register it inside `register_host_setup(|table| register_widget::<StatusPill>(ta
 
 Element ids take the same forms as `impl Into<ElementId>`: a string literal, a runtime `String` or `SharedString`, a `usize`, or a `(name, index)` pair. A negative index is a diagnostic, not a wrapped id. [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md#kit-widgets-in-interpreted-views) lists what interpreted views cannot do with them.
 
+## Supported egui surface
+
+`bind_egui!` answers the names below, and only these: they are the name tables in [`template/names.rs`](https://github.com/Jccorzo/hot-ui/blob/main/crates/hot-ui-macros/src/bind_egui/template/names.rs), from which the backend's `known_methods` and `known_fns` are read, and `examples/egui-demo/tests/known_names.rs` checks that each one is dispatched. Anything else is a diagnostic with a near-miss hint ("unknown method `.lable()` on Window (Did you mean '.label()'?)"). A path is matched by its last two segments, so `egui::Button::new` and `Button::new` after `use egui::Button;` are the same function.
+
+**`ui` methods**
+
+| Area | Methods |
+|---|---|
+| Text and links | `label`, `heading`, `strong`, `weak`, `small`, `monospace`, `code`, `colored_label`, `hyperlink`, `hyperlink_to`, `link` |
+| Buttons | `button`, `small_button`, `selectable_label`, `radio`, `separator`, `spinner` |
+| Adding widgets | `add`, `add_sized`, `add_enabled`, `add_visible` |
+| With a `\|ui\| ..` closure | `horizontal`, `horizontal_wrapped`, `horizontal_centered`, `horizontal_top`, `vertical`, `vertical_centered`, `vertical_centered_justified`, `centered_and_justified`, `group`, `scope`, `indent`, `collapsing`, `with_layout`, `push_id`, `add_enabled_ui`, `menu_button` |
+| Writing through `&mut` | `checkbox`, `toggle_value`, `radio_value`, `selectable_value`, `text_edit_singleline`, `text_edit_multiline`, `code_editor`, `drag_angle`, `drag_angle_tau`, `color_edit_button_srgba`, `color_edit_button_srgb`, `color_edit_button_rgb`, `color_edit_button_srgba_premultiplied`, `color_edit_button_srgba_unmultiplied`, `color_edit_button_rgba_premultiplied`, `color_edit_button_rgba_unmultiplied` |
+| Spacing and grid rows | `add_space`, `end_row`, `set_row_height` |
+| Sizes | `set_min_width`, `set_max_width`, `set_width`, `set_min_height`, `set_max_height`, `set_height`, `set_min_size`, `set_max_size`, `take_available_width`, `take_available_height`, `take_available_space`, `shrink_width_to_current`, `shrink_height_to_current` |
+| Enabled, visible, opacity | `disable`, `set_invisible`, `set_opacity`, `multiply_opacity`, `opacity`, `is_enabled`, `is_visible`, `is_sizing_pass` |
+| Queries | `available_width`, `available_height`, `available_size`, `available_size_before_wrap`, `min_rect`, `max_rect`, `min_size`, `pixels_per_point`, `ctx`, `visuals`, `style`, `id`, `make_persistent_id`, `text_style_height` |
+| Allocating space | `allocate_space`, `allocate_exact_size`, `allocate_response` |
+| Menus and popups | `close` |
+
+**Constructors**
+
+| Area | Functions |
+|---|---|
+| Widgets | `Button::new`, `Button::selectable`, `Label::new`, `Separator::default`, `Spinner::new`, `Spinner::default`, `ProgressBar::new`, `Hyperlink::new`, `Hyperlink::from_label_and_url`, `Link::new`, `RadioButton::new` |
+| Widgets over a `&mut` place | `Checkbox::new`, `Checkbox::without_text`, `Slider::new`, `DragValue::new`, `TextEdit::singleline`, `TextEdit::multiline` |
+| Windows, panels, areas, modals, combo boxes, menus, popups | `Window::new`, `Panel::left`, `Panel::right`, `Panel::top`, `Panel::bottom`, `CentralPanel::default`, `CentralPanel::no_frame`, `CentralPanel::default_margins`, `Area::new`, `Modal::new`, `ComboBox::from_label`, `ComboBox::from_id_salt`, `ComboBox::new`, `MenuBar::new`, `MenuBar::default`, `Popup::from_response`, `Popup::menu`, `Popup::context_menu` |
+| Containers | `Frame::new`, `Frame::default`, `Frame::group`, `Frame::canvas`, `Frame::dark_canvas`, `Frame::window`, `Frame::menu`, `Frame::popup`, `Frame::central_panel`, `Frame::side_top_panel`, `ScrollArea::vertical`, `ScrollArea::horizontal`, `ScrollArea::both`, `ScrollArea::neither`, `ScrollArea::new`, `CollapsingHeader::new`, `Grid::new` |
+| Keyed state | `hot_state`, `set_hot_state` |
+| Values | `RichText::new`, `WidgetText::from`, `Color32::from_rgb`, `Color32::from_rgba_unmultiplied`, `Color32::from_rgba_premultiplied`, `Color32::from_gray`, `Color32::from_black_alpha`, `Color32::from_white_alpha`, `Color32::from_hex`, `Vec2::new`, `Vec2::splat`, `vec2`, `Pos2::new`, `pos2`, `Rect::from_min_max`, `Rect::from_min_size`, `Rect::from_center_size`, `Stroke::new`, `Margin::same`, `Margin::symmetric`, `CornerRadius::same`, `Layout::left_to_right`, `Layout::right_to_left`, `Layout::top_down`, `Layout::top_down_justified`, `Layout::bottom_up`, `Layout::centered_and_justified`, `Sense::hover`, `Sense::click`, `Sense::drag`, `Sense::click_and_drag`, `Id::new`, `FontId::new`, `FontId::proportional`, `FontId::monospace` |
+
+`Window`, `Area` and `Modal` show on the `Context` (`.show(ui.ctx(), |ui| ..)`, or a `&egui::Context` parameter); the other windows, panels and containers show on a `ui`. Widgets are shown with `ui.add(w)`, `ui.add_sized(..)` or `w.ui(ui)`; a container given to `ui.add` is a diagnostic that says to call `.show(ui, |ui| ..)`.
+
+**Builder methods.** One table for every builder; a method applies to the builders egui defines it on, and called on another one (`Button::new("x").striped(true)`) it is a diagnostic naming the builder.
+
+| Area | Methods |
+|---|---|
+| Showing | `ui`, `show` |
+| Widgets | `fill`, `stroke`, `corner_radius`, `sense`, `wrap_mode`, `wrap`, `truncate`, `selected`, `small`, `frame`, `frame_when_inactive`, `min_size`, `shortcut_text`, `left_text`, `right_text`, `gap`, `extend`, `halign`, `selectable`, `show_tooltip_when_elided`, `spacing`, `horizontal`, `vertical`, `grow`, `shrink`, `size`, `color`, `desired_width`, `desired_height`, `text`, `show_percentage`, `animate`, `open_in_new_tab` |
+| Widgets over a `&mut` place | `indeterminate`, `text_color`, `orientation`, `clamping`, `smart_aim`, `step_by`, `trailing_fill`, `logarithmic`, `show_value`, `drag_value_speed`, `prefix`, `suffix`, `min_decimals`, `max_decimals`, `fixed_decimals`, `integer`, `update_while_editing`, `speed`, `range`, `clamp_existing_to_range`, `hint_text`, `password`, `desired_rows`, `char_limit`, `interactive`, `code_editor`, `margin`, `background_color`, `clip_text`, `lock_focus`, `cursor_at_end`, `horizontal_align` |
+| Containers | `inner_margin`, `outer_margin`, `multiply_with_opacity`, `max_width`, `max_height`, `min_scrolled_width`, `min_scrolled_height`, `id_salt`, `auto_shrink`, `hscroll`, `vscroll`, `animated`, `stick_to_right`, `stick_to_bottom`, `vertical_scroll_offset`, `horizontal_scroll_offset`, `default_open`, `open`, `enabled`, `show_background`, `show_unindented`, `num_columns`, `striped`, `min_col_width`, `min_row_height`, `max_col_width`, `start_row` |
+| Windows, panels, areas, modals, combo boxes, menus, popups | `id`, `interactable`, `movable`, `collapsible`, `resizable`, `title_bar`, `default_pos`, `fixed_pos`, `current_pos`, `default_size`, `fixed_size`, `default_width`, `default_height`, `min_width`, `min_height`, `max_size`, `anchor`, `pivot`, `constrain`, `scroll`, `auto_sized`, `order`, `fade_in`, `fade_out`, `show_inside`, `show_collapsible`, `show_separator_line`, `exact_size`, `drag_to_open`, `backdrop_color`, `show_ui`, `show_index`, `selected_text`, `width`, `height`, `close_behavior`, `at_pointer`, `at_position` |
+
+`Window::open(&mut open)` and `Panel::show_collapsible(ui, &mut open, ..)` take a place and write it back, as the widgets over a place do.
+
+**Responses.** `egui::Response`: `clicked`, `secondary_clicked`, `middle_clicked`, `double_clicked`, `triple_clicked`, `long_touched`, `clicked_elsewhere`, `hovered`, `contains_pointer`, `highlighted`, `has_focus`, `gained_focus`, `lost_focus`, `request_focus`, `surrender_focus`, `drag_started`, `dragged`, `drag_stopped`, `drag_delta`, `is_pointer_button_down_on`, `changed`, `mark_changed`, `enabled`, `visible`, `hover_pos`, `interact_pointer_pos`, `on_hover_text`, `on_hover_text_at_pointer`, `on_disabled_hover_text`, `on_hover_ui`, `on_disabled_hover_ui`, `on_hover_ui_at_pointer`, `on_hover_cursor`, `highlight`, `is_tooltip_open`, `context_menu`, `context_menu_opened`, `interact`, `union`, `scroll_to_me`, and the fields `rect`, `interact_rect`, `id`, `sense`. What a closure-taking method or container returns has its fields: `InnerResponse` `inner` and `response`; `CollapsingResponse` `header_response`, `body_response`, `body_returned`, `openness` and the methods `fully_open`, `fully_closed`; `ModalResponse` `inner`, `response`, `backdrop_response` and `should_close`; `ScrollAreaOutput` `inner`, `id`, `content_size`, `inner_rect`.
+
+**Value methods and fields**
+
+| Type | Methods, fields and operators |
+|---|---|
+| `RichText` | `size`, `extra_letter_spacing`, `line_height`, `family`, `font`, `text_style`, `heading`, `monospace`, `code`, `strong`, `weak`, `underline`, `strikethrough`, `italics`, `small`, `small_raised`, `raised`, `background_color`, `color`, `text`, `is_empty` |
+| `Color32` | `r`, `g`, `b`, `a`, `gamma_multiply`, `linear_multiply`, `to_opaque`, `additive`, `is_opaque`, `lerp_to_gamma`, `blend`, `intensity`; `==`, `!=` |
+| `Vec2`, `Pos2`, `Rect` | `length`, `length_sq`, `normalized`, `rot90`, `min_elem`, `max_elem`, `abs`, `floor`, `round`, `ceil`, `to_vec2`, `to_pos2`, `distance`, `width`, `height`, `center`, `contains`, `expand`, `shrink`, `translate`, `area`, `left_top`, `right_bottom`; fields `x`, `y` (`Vec2`, `Pos2`) and `min`, `max` (`Rect`); `Vec2 + - * / Vec2`, `Vec2 * f`, `Vec2 / f`, `f * Vec2`, `Pos2 + Vec2`, `Pos2 - Vec2`, `Pos2 - Pos2` |
+| `Layout` | `with_main_wrap`, `with_main_align`, `with_cross_align`, `with_main_justify`, `with_cross_justify`, `is_horizontal`, `is_vertical` |
+| `Align` | `flip`, `to_factor` |
+| `Id` | `with`, `value` |
+| `Sense` | `union`, `interactive` |
+| `Context` | `request_repaint`, `time`, `pixels_per_point`, `is_pointer_over_egui`, `content_rect`, `cumulative_pass_nr` |
+| `Stroke`, `FontId`, `Margin`, `Visuals` | fields `width`, `color`; `size`, `family`; `left`, `right`, `top`, `bottom`; `dark_mode`, `override_text_color`, `hyperlink_color`, `faint_bg_color`, `extreme_bg_color`, `warn_fg_color`, `error_fg_color`, `window_fill`, `panel_fill`, `window_stroke` |
+| every value type | `clone`, `into`, `to_string` |
+
+**Constants and unit variants**
+
+| Type | Names |
+|---|---|
+| `Color32` | `TRANSPARENT`, `BLACK`, `DARK_GRAY`, `GRAY`, `LIGHT_GRAY`, `WHITE`, `BROWN`, `DARK_RED`, `RED`, `LIGHT_RED`, `CYAN`, `MAGENTA`, `YELLOW`, `ORANGE`, `LIGHT_YELLOW`, `KHAKI`, `DARK_GREEN`, `GREEN`, `LIGHT_GREEN`, `DARK_BLUE`, `BLUE`, `LIGHT_BLUE`, `PURPLE`, `GOLD`, `DEBUG_COLOR`, `PLACEHOLDER` |
+| `Align`, `Align2` | `Align::Min`, `Center`, `Max`, `LEFT`, `RIGHT`, `TOP`, `BOTTOM`; `Align2::LEFT_TOP`, `CENTER_TOP`, `RIGHT_TOP`, `LEFT_CENTER`, `CENTER_CENTER`, `RIGHT_CENTER`, `LEFT_BOTTOM`, `CENTER_BOTTOM`, `RIGHT_BOTTOM` |
+| `Direction` | `LeftToRight`, `RightToLeft`, `TopDown`, `BottomUp` |
+| `TextStyle`, `FontFamily`, `TextWrapMode` | `TextStyle::Small`, `Body`, `Monospace`, `Button`, `Heading`; `FontFamily::Proportional`, `Monospace`; `TextWrapMode::Extend`, `Wrap`, `Truncate` |
+| `Vec2`, `Pos2`, `Rect`, `Stroke`, `Margin`, `CornerRadius` | `Vec2::ZERO`, `X`, `Y`, `INFINITY`; `Pos2::ZERO`; `Rect::NOTHING`, `EVERYTHING`; `Stroke::NONE`; `Margin::ZERO`; `CornerRadius::ZERO` |
+| `Sense` | `HOVER`, `CLICK`, `DRAG` |
+| `CursorIcon` | `Default`, `PointingHand`, `Text`, `Grab`, `Grabbing`, `NotAllowed`, `Help`, `Wait`, `Move` |
+| `SliderClamping`, `SliderOrientation` | `SliderClamping::Never`, `Edits`, `Always`; `SliderOrientation::Horizontal`, `Vertical` |
+| `Order`, `PopupCloseBehavior` | `Order::Background`, `Middle`, `Foreground`, `Tooltip`, `Debug`; `PopupCloseBehavior::CloseOnClick`, `CloseOnClickOutside`, `IgnoreClicks` |
+
+Your own items (theme getters, helpers, custom widgets) are registered with `register_host_setup(|table| ..)`, which `bind_egui!` emits next to `EguiBackend`.
+
+### egui limits
+
+What does not work yet. Unless marked silent, each is a diagnostic at its line, and the view falls back to its last good version or to the compiled function; a silent one runs and differs from the compiled function.
+
+- A float range: `Slider::new(&mut f, 0.0..=1.0)` is a diagnostic ("range start must be an integer"). Integer ranges work.
+- An integer range handed to a host call is built as the list of its numbers first: `0..=100` is 101 items, and a range of more than `EvalLimits::max_collection_len` (16,384 by default) items is a diagnostic.
+- A `&mut` parameter passed on bare: `ui.checkbox(open, "Open")` with `open: &mut bool` is a diagnostic ("write `&mut` before it"); write `ui.checkbox(&mut *open, "Open")`.
+- Silent: a widget made in a helper over the helper's `&mut` parameter and shown by the caller (`fn knob(v: &mut i64) -> Slider { Slider::new(&mut *v, 0..=100) }`, then `ui.add(knob(&mut n))`) never writes `n`. A widget made and shown in the same function writes its place, also when it is held in a local first (`let s = Slider::new(&mut n, 0..=10); ui.add(s);`).
+- Silent: `Some(&mut x)` holds a copy; writing through it does not change `x`.
+- Silent: `for row in rows { row.on = true }` over a `&mut Vec` writes nothing back. `iter_mut()` and `Vec::remove` are diagnostics. Index instead (`for i in 0..rows.len()`, with `&mut rows[i].on` handed to a widget or a helper), and rebuild a list without an item with `filter` and `collect` (`examples/egui-demo/src/views/list.rs`).
+- Assigning to a nested field or a list element (`rows[i].on = true`, `v[i] = x`) is a diagnostic (see [Supported Rust Subset](#supported-rust-subset-in-interpreted-mode)).
+- Silent: a `move` closure that changes a variable it captured starts again from the captured copy on each call (`let mut f = move || { c += 1; c };` returns 1 every time), and a `move` closure that writes through a captured `&mut` parameter does not change the parameter.
+- A `&mut` state struct with an array field (`[u8; 3]`, `[f32; 4]`): `HotValue` does not convert arrays back, so every interpreted run of the view fails with "does not convert back" and the compiled function runs. Use separate fields, as `examples/egui-demo/src/views/form.rs` does.
+- `ui.columns`, `ui.data_mut` and `ctx.data_mut` (use `hot_state`), `ui.painter()`, and `Tooltip::for_widget` are not bound.
+- Messages name the `ui` "Window" ("unknown method `.lable()` on Window").
+
 ## What Not to Annotate
 
-Keep `#[hot_ui]` on declarative panels, cards, headers, sidebars, modals, and screens. Do **not** annotate 60–120 FPS imperative `Element::paint` loops, canvas geometry painters, or text/glyph run layouters — pass those through `HotSlots` instead.
+Keep `#[hot_ui]` on declarative panels, cards, headers, sidebars, modals, and screens. Do **not** annotate 60–120 FPS imperative `Element::paint` loops, canvas geometry painters, or text/glyph run layouters — pass those through `HotSlots` instead. In egui, keep custom painting (`ui.painter()`, `Painter`, `Shape`) in compiled functions and call them from the view's caller; the bridge does not bind the painter.
 
 ## More
 
-- [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md): choosing props, actions, slots and keyed state, how last-known-good recovery behaves, limits, async callbacks, embedding the engine and the wire codec.
+- [`docs/GUIDE.md`](https://github.com/Jccorzo/hot-ui/blob/main/docs/GUIDE.md): choosing props, actions, slots and keyed state, egui views, how last-known-good recovery behaves, limits, async callbacks, embedding the engine and the wire codec.
 - [`CHANGELOG.md`](https://github.com/Jccorzo/hot-ui/blob/main/CHANGELOG.md), including the breaking changes and how to move from 0.1
 
-`hot-ui` needs Rust 1.94 or later.
+`hot-ui` needs Rust 1.94 or later. egui 0.38 needs Rust 1.95, so an egui app does too.
 
 ## License
 
