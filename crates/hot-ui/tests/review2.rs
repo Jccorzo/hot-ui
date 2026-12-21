@@ -1,0 +1,249 @@
+#![cfg(feature = "vm")]
+
+mod imm;
+use imm::*;
+
+use hot_ui::{EvalLimits, HotEngine, HotPlace, HotVal, RtVal};
+
+const TYPES: &str = r#"
+#[derive(Clone, Debug, Default)]
+pub struct Item { pub on: bool, pub name: String }
+
+#[derive(Clone, Debug, Default)]
+pub enum Mode { #[default] Off, Custom(f64), Named { label: String } }
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub on: bool, pub name: String, pub v: f64, pub count: i64,
+    pub items: Vec<Item>, pub selected: Option<Item>, pub mode: Mode,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct S { pub n: i64, pub xs: Vec<i64> }
+
+pub fn init() -> State {
+    State {
+        on: false,
+        name: "a".to_string(),
+        v: 1.0,
+        count: 0,
+        items: vec![Item { on: false, name: "x".to_string() }, Item { on: true, name: "y".to_string() }],
+        selected: Some(Item { on: false, name: "sel".to_string() }),
+        mode: Mode::Custom(1.0),
+    }
+}
+"#;
+
+fn engine(body: &str) -> HotEngine {
+    let mut e = HotEngine::new(EvalLimits::DEFAULT);
+    e.upsert_module("m", &format!("{TYPES}\n{body}"))
+        .expect("upserts");
+    e
+}
+
+fn try_run(e: &HotEngine, f: &str) -> (Result<HotVal, hot_ui::HotDiagnostic>, HotPlace, Ui) {
+    let backend = Imm::new();
+    let init = e
+        .call(&backend, "m", "init", Vec::new(), None, None, &mut ())
+        .expect("init runs")
+        .into_hot()
+        .unwrap_or(HotVal::Unit);
+    let place = HotPlace::new(init);
+    let mut ui = Ui::default();
+    let out = e
+        .call(
+            &backend,
+            "m",
+            f,
+            vec![RtVal::Window, RtVal::MutRef(place.clone())],
+            None,
+            Some(&mut ui),
+            &mut (),
+        )
+        .map(|v| v.into_hot().unwrap_or(HotVal::Unit));
+    (out, place, ui)
+}
+
+fn run(e: &HotEngine, f: &str) -> (HotVal, HotVal, Vec<String>) {
+    let (out, place, ui) = try_run(e, f);
+    match out {
+        Ok(v) => (v, place.get(), ui.log),
+        Err(d) => panic!("{f} failed: {d}"),
+    }
+}
+
+/// Runs each `pub fn name(ui: &mut Ui, state: &mut State) -> i64` of `body` and compares.
+fn ints(body: &str, want: &[(&str, i64)]) {
+    let e = engine(body);
+    for (f, n) in want {
+        let (out, _, _) = run(&e, f);
+        assert_eq!(out, HotVal::Int(*n), "{f}");
+    }
+}
+
+fn field<'a>(v: &'a HotVal, path: &str) -> &'a HotVal {
+    let mut cur = v;
+    for seg in path.split('.') {
+        cur = match seg.parse::<usize>() {
+            Ok(i) => match cur {
+                HotVal::List(items) => &items[i],
+                HotVal::Opt(Some(b)) if i == 0 => b,
+                other => panic!("no index {i} in {other:?}"),
+            },
+            Err(_) => cur
+                .field(seg)
+                .unwrap_or_else(|| panic!("no field {seg} in {cur:?}")),
+        };
+    }
+    cur
+}
+
+fn fails(body: &str, f: &str, needle: &str) {
+    let e = engine(body);
+    let (out, _, _) = try_run(&e, f);
+    match out {
+        Err(d) => assert!(d.message.contains(needle), "{f}: {d}"),
+        Ok(v) => panic!("{f} returned {v:?} instead of failing with {needle}"),
+    }
+}
+
+const U: &str = "ui: &mut Ui, state: &mut State";
+
+
+/// Runs `f`; `Err(text)` when the run failed, panics with the host panic's message when the
+/// host panicked (which the engine promises never happens).
+fn outcome(e: &HotEngine, f: &str) -> Result<HotVal, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_run(e, f).0)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(d)) => Err(d.message),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            panic!("{f}: the host panicked: {msg}")
+        }
+    }
+}
+
+/// Each function returns what the same code returns compiled by rustc (checked by hand).
+fn rust_ints(body: &str, want: &[(&str, i64)]) {
+    let e = engine(&body.replace("U", U));
+    let mut bad = Vec::new();
+    for (f, n) in want {
+        match outcome(&e, f) {
+            Ok(HotVal::Int(got)) if got == *n => {}
+            other => bad.push(format!("{f}: rustc gives {n}, the engine {other:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// An alias stands for a place rooted at a variable; a later binding of the same name (a
+/// shadowing `let` in an inner block, a `match`/`if let` binding, a closure parameter, a `for`
+/// variable) makes the rewritten place name the new variable: the write lands there, silently.
+#[test]
+#[ignore = "review2: an alias whose root variable is shadowed writes the shadowing variable"]
+fn review2_alias_root_shadowed_writes_the_wrong_variable() {
+    rust_ints(
+        r#"
+pub fn block(U) -> i64 { let mut v = vec![1, 2]; { let r = &mut v[0]; let v = vec![7, 7]; *r = 10; let _ = v; } v[0] }
+pub fn match_arm(U) -> i64 { let mut x = 1; let r = &mut x; match 5 { x => { *r = x * 2; } } x }
+pub fn if_let(U) -> i64 { let mut x = 1; let r = &mut x; if let Some(x) = Some(7) { *r = x; } x }
+pub fn closure_param(U) -> i64 { let mut x = 1; let r = &mut x; let mut f = |x: i64| { *r += x; }; f(10); x }
+pub fn for_var(U) -> i64 { let mut s = S { n: 0, xs: vec![] }; let n = &mut s.n; for s in vec![1, 2, 3] { *n += s; } s.n }
+pub fn param(U) -> i64 { let n = &mut state.count; let state = 5; *n += state; 0 }
+"#,
+        &[("block", 10), ("match_arm", 10), ("if_let", 7), ("closure_param", 11), ("for_var", 6), ("param", 0)],
+    );
+}
+
+/// `for x in &mut v[1..]` is accepted as a `&mut` loop, but the element is put back into a
+/// copy of the sub-slice: nothing reaches `v`, and there is no diagnostic.
+#[test]
+#[ignore = "review2: a &mut loop over a sub-slice edits a copy silently"]
+fn review2_mut_loop_over_a_sub_slice_is_a_silent_copy() {
+    rust_ints(
+        "pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; for x in &mut v[1..] { *x += 10; } v[0] + v[1] + v[2] }",
+        &[("f", 26)],
+    );
+}
+
+/// `?` leaving a `&mut` loop does not put the current element back (break, continue and return
+/// do): its changes are lost.
+#[test]
+#[ignore = "review2: `?` out of a &mut loop drops the current element's changes"]
+fn review2_question_mark_out_of_a_mut_loop_loses_the_element() {
+    rust_ints(
+        r#"
+fn q_in(v: &mut Vec<i64>) -> Option<i64> { for x in v.iter_mut() { *x += 10; let _y: i64 = if *x == 12 { None? } else { 0 }; } Some(0) }
+pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; let _ = q_in(&mut v); v[0] + v[1] + v[2] }
+"#,
+        &[("f", 26)],
+    );
+}
+
+/// The put-back that `break`, `continue` and `return` emit (`place[i] = row`) is compiled in
+/// the body's scope: a binding there that shadows the loop variable, or the root of the list,
+/// is what gets written.
+#[test]
+#[ignore = "review2: break/continue/return in a &mut loop write a shadowing binding back"]
+fn review2_mut_loop_exits_put_back_a_shadowing_binding() {
+    rust_ints(
+        r#"
+pub fn brk(U) -> i64 { let mut v = vec![1, 2, 3]; for x in v.iter_mut() { *x += 1; let x = 100; if x > 0 { break; } } v[0] + v[1] + v[2] }
+pub fn cont(U) -> i64 { let mut v = vec![1, 2, 3]; for x in v.iter_mut() { *x += 1; let x = 100; if x > 0 { continue; } } v[0] + v[1] + v[2] }
+fn sr(v: &mut Vec<i64>) -> i64 { for x in v.iter_mut() { *x += 1; let x = 50; return x; } 0 }
+pub fn ret(U) -> i64 { let mut v = vec![1, 2, 3]; let r = sr(&mut v); v[0] + v[1] + v[2] + r * 1000 }
+pub fn root(U) -> i64 { let mut v = vec![1, 2, 3]; for x in v.iter_mut() { *x += 1; let v = vec![9, 9, 9]; if v[0] > 0 { break; } } v[0] + v[1] + v[2] }
+"#,
+        &[("brk", 7), ("cont", 9), ("ret", 50007), ("root", 7)],
+    );
+}
+
+/// `sort_by` hands the guest's comparator to `slice::sort_by`, which panics ("does not
+/// correctly implement a total order") when the comparator is inconsistent.
+#[test]
+#[ignore = "review2: sort_by with an inconsistent comparator panics the host"]
+fn review2_sort_by_with_an_inconsistent_comparator_panics_the_host() {
+    let e = engine(&r#"
+use std::cmp::Ordering;
+pub fn f(U) -> i64 { let mut v: Vec<i64> = (0..21).map(|i| (i * 7919 + 31) % 97).collect(); v.sort_by(|a, b| if (a ^ b) % 3 == 0 { Ordering::Less } else { Ordering::Greater }); v.len() as i64 }
+"#.replace("U", U));
+    let _ = outcome(&e, "f");
+}
+
+/// `sort` compares floats with `partial_cmp(..).unwrap_or(Equal)`: NaN is "equal" to
+/// everything, which is not a total order, and `slice::sort_by` panics.
+#[test]
+#[ignore = "review2: sort of floats with NaN panics the host"]
+fn review2_sort_of_floats_with_nan_panics_the_host() {
+    let e = engine(&r#"
+pub fn f(U) -> i64 { let mut v: Vec<f64> = Vec::new(); for i in 0..64 { if i % 3 == 0 { v.push(0.0 / 0.0); } else { v.push(((i * 37) % 23) as f64); } } v.sort(); v.len() as i64 }
+"#.replace("U", U));
+    let _ = outcome(&e, "f");
+}
+
+/// `drain(a..=usize::MAX)`: `drain_bounds` adds 1 to the end without overflow checking; a
+/// debug build panics, a release build wraps to `drain(a..0)`.
+#[test]
+#[ignore = "review2: drain(0..=usize::MAX) overflows in the host"]
+fn review2_drain_to_usize_max_inclusive_overflows() {
+    let e = engine(&"pub fn f(U) -> i64 { let mut a = vec![1, 2, 3]; let d: Vec<i64> = a.drain(0..=usize::MAX).collect(); d.len() as i64 }".replace("U", U));
+    assert!(outcome(&e, "f").is_err(), "Rust panics on this range");
+}
+
+/// `v[i()] += x()` on a `String` element: Rust evaluates the place (and so `i()`) first for a
+/// non-primitive compound assignment, the right side first only for primitives.
+#[test]
+#[ignore = "review2: compound assignment to a non-primitive evaluates the right side first"]
+fn review2_compound_assignment_order_on_a_string_element() {
+    rust_ints(
+        r#"
+fn nxt(c: &mut i64) -> i64 { *c += 1; *c }
+pub fn f(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new(), String::new()]; v[nxt(&mut c)] += &nxt(&mut c).to_string(); if v[1] == "2" { 1 } else if v[2] == "1" { 2 } else { 3 } }
+"#,
+        &[("f", 1)],
+    );
+}
