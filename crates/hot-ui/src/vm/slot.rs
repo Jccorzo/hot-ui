@@ -27,8 +27,26 @@ pub(crate) enum Slot<B: UiBackend> {
 /// The storage of a local that a closure without `move` captures and that is changed (by the
 /// closure or by its function): the function and its closures hold the same cell, so a change
 /// by one is seen by the others, as in Rust. The compiler decides which locals need one; every
-/// other local keeps its value in its slot.
-pub(crate) type Cell<B> = std::rc::Rc<std::cell::RefCell<Slot<B>>>;
+/// other local keeps its value in its slot. (It holds an `RtVal`, not a `Slot`: a `Slot` that
+/// held `Slot`s would be a recursive type, whose drop the compiler cannot inline.)
+pub(crate) type Cell<B> = std::rc::Rc<std::cell::RefCell<RtVal<B>>>;
+
+/// What the local in cell `c` holds, as a read takes it: a copy, or the value itself when it can
+/// only move (the cell is then left moved).
+#[inline(never)]
+fn read_cell<B: UiBackend>(c: &Cell<B>) -> RtVal<B> {
+    let mut inner = c.borrow_mut();
+    match inner.try_clone() {
+        Some(v) => v,
+        None => std::mem::replace(&mut *inner, RtVal::Moved),
+    }
+}
+
+/// [`read_cell`] for a handle the caller gives up.
+#[inline(never)]
+fn cell_into_rt<B: UiBackend>(c: Cell<B>) -> RtVal<B> {
+    read_cell(&c)
+}
 
 impl<B: UiBackend> Slot<B> {
     /// The slot holding `v`.
@@ -50,7 +68,7 @@ impl<B: UiBackend> Slot<B> {
             Slot::Node(n) => RtVal::Node(*n),
             Slot::Other(b) => *b,
             Slot::Moved => RtVal::Moved,
-            Slot::Cell(c) => Slot::read(&c).into_rt(),
+            Slot::Cell(c) => cell_into_rt(c),
         }
     }
 
@@ -68,18 +86,19 @@ impl<B: UiBackend> Slot<B> {
     /// What the local in cell `c` holds, as a read takes it: a copy, or the value itself when it
     /// can only move (the cell is then left moved).
     pub(crate) fn read(c: &Cell<B>) -> Slot<B> {
-        let mut inner = c.borrow_mut();
-        match inner.try_clone() {
-            Some(v) => v,
-            None => std::mem::replace(&mut *inner, Slot::Moved),
-        }
+        Slot::from_rt(read_cell(c))
+    }
+
+    /// A local's slot holding a new cell with `v` in it.
+    pub(crate) fn new_cell(v: Slot<B>) -> Slot<B> {
+        Slot::Cell(std::rc::Rc::new(std::cell::RefCell::new(v.into_rt())))
     }
 
     /// The value of the local whose slot this is: through its cell when it has one, taken out
     /// (the slot or cell is left moved).
     pub(crate) fn take_value(&mut self) -> Slot<B> {
         match self {
-            Slot::Cell(c) => std::mem::replace(&mut *c.borrow_mut(), Slot::Moved),
+            Slot::Cell(c) => Slot::from_rt(std::mem::replace(&mut *c.borrow_mut(), RtVal::Moved)),
             other => std::mem::replace(other, Slot::Moved),
         }
     }
@@ -87,7 +106,7 @@ impl<B: UiBackend> Slot<B> {
     /// Stores `v` as the value of the local whose slot this is: in its cell when it has one.
     pub(crate) fn store_value(&mut self, v: Slot<B>) {
         match self {
-            Slot::Cell(c) => *c.borrow_mut() = v,
+            Slot::Cell(c) => *c.borrow_mut() = v.into_rt(),
             other => *other = v,
         }
     }

@@ -401,12 +401,12 @@ pub enum RtVal<B: UiBackend> {
 #[derive(Clone)]
 pub struct HotPlace {
     inner: Rc<PlaceCell>,
-    /// The value when this handle was made: what the accessors that lend plain data
-    /// ([`RtVal::as_hot`], [`Args::hot`]) read.
-    seen: HotVal,
 }
 
 struct PlaceCell {
+    /// The value when the place was made: what the accessors that lend plain data
+    /// ([`RtVal::as_hot`], [`Args::hot`]) read.
+    seen: HotVal,
     value: std::cell::RefCell<HotVal>,
     /// Written by [`HotPlace::set`] since the interpreter last took the value.
     dirty: std::cell::Cell<bool>,
@@ -419,8 +419,8 @@ impl HotPlace {
             inner: Rc::new(PlaceCell {
                 value: std::cell::RefCell::new(value.clone()),
                 dirty: std::cell::Cell::new(false),
+                seen: value,
             }),
-            seen: value,
         }
     }
 
@@ -435,9 +435,9 @@ impl HotPlace {
         self.inner.dirty.set(true);
     }
 
-    /// The value when this handle was made (what [`RtVal::as_hot`] lends).
+    /// The value when the place was made (what [`RtVal::as_hot`] lends).
     pub(crate) fn seen(&self) -> &HotVal {
-        &self.seen
+        &self.inner.seen
     }
 
     /// The value, when it was written since the last call; clears the mark.

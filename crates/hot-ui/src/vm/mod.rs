@@ -407,8 +407,10 @@ enum Step {
 fn write_local<B: UiBackend>(slot: &mut Slot<B>, steps: &[Step], v: HotVal) -> Result<(), String> {
     if let Slot::Cell(c) = slot {
         let c = c.clone();
-        let mut inner = c.borrow_mut();
-        return write_local(&mut inner, steps, v);
+        let mut inner = Slot::from_rt(std::mem::replace(&mut *c.borrow_mut(), RtVal::Moved));
+        let res = write_local(&mut inner, steps, v);
+        *c.borrow_mut() = inner.into_rt();
+        return res;
     }
     if steps.is_empty() {
         *slot = Slot::Data(v);
@@ -525,9 +527,22 @@ pub(crate) struct Vm<'a, B: UiBackend> {
     /// Shared locals moved out of their cells for one instruction ([`Op::CellOut`]): the slot
     /// and the cell (`None` for a local that has none).
     cell_stash: Vec<(usize, Option<slot::Cell<B>>)>,
-    /// The arguments on top of the stack may hold places ([`Op::MutWrap`], a host calling a
-    /// closure with one): the next frame pushed takes them as parameters that are places.
-    adopt_places: bool,
+    /// Whether the arguments on top of the stack are, or may hold, places.
+    arg_places: ArgPlaces,
+}
+
+/// What the arguments of the call about to be made have to do with places.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgPlaces {
+    /// Nothing.
+    None,
+    /// Argument set `.0` of the frame's code names `&mut` places among them ([`Op::MutWrap`]):
+    /// a host callee gets them as places; an interpreted callee as values, written back as
+    /// before.
+    Wrap(u32),
+    /// They may hold places ([`RtVal::MutRef`], handed over or from a host calling a closure):
+    /// the next frame pushed takes them as parameters that are places.
+    Adopt,
 }
 
 impl<'a, B: UiBackend> Vm<'a, B> {
@@ -573,7 +588,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             _host_text: text::HostTextBudget::set(limits.max_heap_bytes as u64),
             _copies: nest::CopyCount::start(),
             cell_stash: Vec::new(),
-            adopt_places: false,
+            arg_places: ArgPlaces::None,
         }
     }
 
@@ -581,7 +596,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         // A run that failed between `CellOut` and `CellIn`: the values go back to their cells.
         while let Some((at, cell)) = self.cell_stash.pop() {
             if let (Some(c), Some(slot)) = (cell, self.stack.get_mut(at)) {
-                *c.borrow_mut() = std::mem::replace(slot, Slot::Moved);
+                *c.borrow_mut() = std::mem::replace(slot, Slot::Moved).into_rt();
                 *slot = Slot::Cell(c);
             }
         }
@@ -940,15 +955,31 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         Ok(())
     }
 
-    /// When the `argc` arguments at `base` may hold places ([`Vm::adopt_places`]): each place
-    /// becomes its value, and a parameter whose place gets the final value when the frame
-    /// returns.
+    /// For a frame about to be pushed over the `argc` arguments at `base`: when they may hold
+    /// places ([`ArgPlaces::Adopt`]), each place becomes its value, and a parameter whose place
+    /// gets the final value when the frame returns. An interpreted callee takes `&mut` places
+    /// not yet handed over ([`ArgPlaces::Wrap`]) as values.
     #[inline]
     fn adopt(&mut self, base: usize, argc: usize) -> Option<Box<FrameExtra>> {
-        if !self.adopt_places {
-            return None;
+        match std::mem::replace(&mut self.arg_places, ArgPlaces::None) {
+            ArgPlaces::Adopt => self.adopt_slow(base, argc),
+            ArgPlaces::None | ArgPlaces::Wrap(_) => None,
         }
-        self.adopt_places = false;
+    }
+
+    /// Hands the `&mut` places among the `argc` arguments on top of the stack over as places,
+    /// when [`Op::MutWrap`] named some: the call goes to the host (or to code that takes them
+    /// as parameters that are places).
+    #[inline]
+    fn wrap_args(&mut self, proto: &Proto, base: usize, argc: usize) {
+        if let ArgPlaces::Wrap(set) = self.arg_places {
+            self.mut_wrap(proto, base, argc, set as usize);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn adopt_slow(&mut self, base: usize, argc: usize) -> Option<Box<FrameExtra>> {
         let mut params = Vec::new();
         for i in 0..argc {
             let slot = &mut self.stack[base + i];
@@ -1191,18 +1222,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 }
                                 None => std::mem::replace(slot, Slot::Moved),
                             },
-                            Slot::Cell(c) => {
-                                let v = Slot::read(c);
-                                if matches!(v, Slot::Moved) {
-                                    let name = proto.slot_names[bx].clone();
-                                    return self.fail(
-                                        proto.span_at(pc - 1),
-                                        format!("use of moved value `{name}`"),
-                                    );
-                                }
-                                self.spend(0, proto.span_at(pc - 1))?;
-                                v
-                            }
+                            Slot::Cell(_) => self.load_cell(&proto, base, bx, pc)?,
                             _ => match slot.try_clone() {
                                 Some(v) => v,
                                 None if matches!(slot, Slot::Moved) => {
@@ -1391,6 +1411,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 continue 'frames;
                             }
                         }
+                        self.wrap_args(&proto, base, argc);
                         // A core constructor the host table does not define: the backend reads
                         // the arguments where they stand.
                         if desc.core_ctor && self.host_lacks(desc, true, &module.outside) {
@@ -1479,6 +1500,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let desc = &proto.methods[bx];
                         let argc = a as usize;
+                        self.wrap_args(&proto, base, argc);
                         // An element method applied where the element stands on the stack: no
                         // copy of the element in or out (see `UiBackend::node_method_in_place`).
                         let recv_ix = self.stack.len() - argc - 1;
@@ -2000,38 +2022,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         };
                         self.stack[base + pd.held as usize] = Slot::Data(v);
                     }
-                    Op::StoreCell => {
-                        let v = self.stack.pop().expect("operand on the stack");
-                        self.stack[base + bx].store_value(v);
+                    Op::StoreCell | Op::MakeCell | Op::CellOut | Op::CellIn => {
+                        self.cell_op(op, base + bx)
                     }
-                    Op::MakeCell => {
-                        let slot = &mut self.stack[base + bx];
-                        let v = slot.take_value();
-                        *slot = Slot::Cell(Rc::new(RefCell::new(v)));
-                    }
-                    Op::CellOut => {
-                        let at = base + bx;
-                        let cell = match &mut self.stack[at] {
-                            Slot::Cell(c) => {
-                                let c = c.clone();
-                                let v = std::mem::replace(&mut *c.borrow_mut(), Slot::Moved);
-                                self.stack[at] = v;
-                                Some(c)
-                            }
-                            _ => None,
-                        };
-                        self.cell_stash.push((at, cell));
-                    }
-                    Op::CellIn => {
-                        if let Some((at, Some(c))) = self.cell_stash.pop() {
-                            let v = std::mem::replace(&mut self.stack[at], Slot::Moved);
-                            *c.borrow_mut() = v;
-                            self.stack[at] = Slot::Cell(c);
-                        }
-                    }
-                    Op::MutWrap => self.mut_wrap(&proto, base, a as usize, bx),
+                    Op::MutWrap => self.arg_places = ArgPlaces::Wrap(bx as u32),
                     Op::Flush => {
-                        self.adopt_places = false;
+                        self.arg_places = ArgPlaces::None;
                         if self.frames[fi].extra.is_some() {
                             self.flush(proto.span_at(pc - 1))?;
                         }
@@ -2246,6 +2242,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     /// Before the top frame returns: what host calls wrote through the places it handed over
     /// goes to those places, and each parameter that is a place gets its final value.
+    #[cold]
+    #[inline(never)]
     fn return_places(&mut self) -> EResult<()> {
         let fi = self.frames.len() - 1;
         let span = {
@@ -2260,9 +2258,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         for (slot, place) in std::mem::take(&mut extra.params) {
             let v = match &self.stack[base + slot as usize] {
                 Slot::Cell(c) => c.borrow().try_clone(),
-                other => other.try_clone(),
+                other => other.try_clone().map(Slot::into_rt),
             };
-            if let Some(Ok(h)) = v.map(|v| v.into_rt().into_hot()) {
+            if let Some(Ok(h)) = v.map(RtVal::into_hot) {
                 place.set(h);
             }
         }
@@ -2271,6 +2269,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
 
     /// [`Op::Flush`]: what host calls wrote through the places the top frame handed over goes to
     /// those places; a place no host holds any more is forgotten.
+    #[inline(never)]
     fn flush(&mut self, span: Span) -> EResult<()> {
         let fi = self.frames.len() - 1;
         let base = self.frames[fi].base;
@@ -2304,8 +2303,64 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
     }
 
+    /// [`Op::LoadLocal`] of local `bx`, kept in a cell.
+    #[inline(never)]
+    fn load_cell(&mut self, proto: &Proto, base: usize, bx: usize, pc: usize) -> EResult<Slot<B>> {
+        let Slot::Cell(c) = &self.stack[base + bx] else {
+            unreachable!("checked by the caller")
+        };
+        let v = Slot::read(c);
+        if matches!(v, Slot::Moved) {
+            let name = proto.slot_names[bx].clone();
+            return self.fail(
+                proto.span_at(pc - 1),
+                format!("use of moved value `{name}`"),
+            );
+        }
+        self.spend(0, proto.span_at(pc - 1))?;
+        Ok(v)
+    }
+
+    /// The instructions on locals kept in cells, on the local at `at`: [`Op::StoreCell`],
+    /// [`Op::MakeCell`], [`Op::CellOut`] and [`Op::CellIn`].
+    #[inline(never)]
+    fn cell_op(&mut self, op: Op, at: usize) {
+        match op {
+            Op::StoreCell => {
+                let v = self.stack.pop().expect("operand on the stack");
+                self.stack[at].store_value(v);
+            }
+            Op::MakeCell => {
+                let slot = &mut self.stack[at];
+                let v = slot.take_value();
+                *slot = Slot::new_cell(v);
+            }
+            Op::CellOut => {
+                let cell = match &mut self.stack[at] {
+                    Slot::Cell(c) => {
+                        let c = c.clone();
+                        let v = std::mem::replace(&mut *c.borrow_mut(), RtVal::Moved);
+                        self.stack[at] = Slot::from_rt(v);
+                        Some(c)
+                    }
+                    _ => None,
+                };
+                self.cell_stash.push((at, cell));
+            }
+            Op::CellIn => {
+                if let Some((at, Some(c))) = self.cell_stash.pop() {
+                    let v = std::mem::replace(&mut self.stack[at], Slot::Moved);
+                    *c.borrow_mut() = v.into_rt();
+                    self.stack[at] = Slot::Cell(c);
+                }
+            }
+            _ => unreachable!("not an instruction on a cell"),
+        }
+    }
+
     /// [`Op::MutWrap`]: the arguments of argument set `set` among the `argc` on top of the
     /// stack are handed over as places, each remembered by the frame until no host holds it.
+    #[inline(never)]
     fn mut_wrap(&mut self, proto: &Proto, base: usize, argc: usize, set: usize) {
         let at = self.stack.len() - argc;
         for m in proto.mut_args[set].iter() {
@@ -2349,7 +2404,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 .pending
                 .push(Pending { place, root, steps });
         }
-        self.adopt_places = true;
+        self.arg_places = ArgPlaces::Adopt;
     }
 
     #[inline]
@@ -4454,7 +4509,10 @@ fn closure_in<B: UiBackend>(slot: &Slot<B>) -> Option<Rc<HotClosure<B>>> {
             RtVal::Closure(c) => Some(c.clone()),
             _ => None,
         },
-        Slot::Cell(c) => closure_in(&c.borrow()),
+        Slot::Cell(c) => match &*c.borrow() {
+            RtVal::Closure(c) => Some(c.clone()),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -4493,7 +4551,9 @@ pub(crate) fn run_fn<B: UiBackend>(
         vm.finish();
         return Err(d);
     }
-    vm.adopt_places = args.iter().any(|a| matches!(a, RtVal::MutRef(_)));
+    if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
+        vm.arg_places = ArgPlaces::Adopt;
+    }
     vm.push_all(args);
     let base = 0;
     let extra = vm.adopt(base, argc);
@@ -4557,7 +4617,9 @@ pub(crate) fn call_closure<B: UiBackend>(
         window,
         cx,
     );
-    vm.adopt_places = args.iter().any(|a| matches!(a, RtVal::MutRef(_)));
+    if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
+        vm.arg_places = ArgPlaces::Adopt;
+    }
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
     vm.finish();
     let d = match res {
