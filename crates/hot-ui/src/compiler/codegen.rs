@@ -91,6 +91,9 @@ struct LoopCtx {
     depth: i32,
     continue_to: usize,
     breaks: Vec<usize>,
+    /// A loop over the elements of a place (`for row in &mut rows`): what puts the element
+    /// back, and what moves to the next one, run on every way out of an iteration.
+    put_back: Option<Rc<(BlockIr, BlockIr)>>,
 }
 
 type Binding = (String, u16, Option<Rc<StructShape>>);
@@ -939,6 +942,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     depth,
                     continue_to: top,
                     breaks: Vec::new(),
+                    put_back: None,
                 });
                 self.expr(cond)?;
                 let done = self.jump(Op::JumpIfFalse, 1, cond.span);
@@ -960,6 +964,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     depth,
                     continue_to: top,
                     breaks: Vec::new(),
+                    put_back: None,
                 });
                 self.block(body)?;
                 self.discard(span)?;
@@ -969,6 +974,10 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             ExprKind::Break(v) => {
                 let saved = self.depth;
+                if let Some(pb) = self.loops.last().and_then(|l| l.put_back.clone()) {
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
+                }
                 match v {
                     Some(v) => self.expr(v)?,
                     None => self.unit(span)?,
@@ -1000,8 +1009,18 @@ impl<'c, 'a> Gen<'c, 'a> {
                     return Ok(());
                 };
                 let (to, ldepth) = (lp.continue_to, lp.depth);
+                let put_back = lp.put_back.clone();
                 for _ in 0..(self.depth - ldepth).max(0) {
                     self.emit(Op::Pop, 0, 0, span)?;
+                }
+                if let Some(pb) = put_back {
+                    let d = self.depth;
+                    self.depth = ldepth;
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
+                    self.block(&pb.1)?;
+                    self.discard(span)?;
+                    self.depth = d;
                 }
                 self.emit(Op::Jump, 0, to as u32, span)?;
                 self.depth = saved + 1;
@@ -1012,6 +1031,16 @@ impl<'c, 'a> Gen<'c, 'a> {
                 match v {
                     Some(v) => self.expr(v)?,
                     None => self.unit(span)?,
+                }
+                let put_backs: Vec<_> = self
+                    .loops
+                    .iter()
+                    .rev()
+                    .filter_map(|l| l.put_back.clone())
+                    .collect();
+                for pb in put_backs {
+                    self.block(&pb.0)?;
+                    self.discard(span)?;
                 }
                 self.emit(Op::Return, 0, 0, span)?;
                 self.depth = saved + 1;
@@ -1056,6 +1085,9 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn for_loop(&mut self, pat: &PatIr, iter: &ExprIr, body: &BlockIr, span: Span) -> R<()> {
+        if let Some((place, enumerate)) = self.place_elements(iter) {
+            return self.for_place_loop(pat, place, enumerate, body, span);
+        }
         if let ExprKind::Range {
             from,
             to: Some(to),
@@ -1086,6 +1118,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             depth,
             continue_to: top,
             breaks: Vec::new(),
+            put_back: None,
         });
         self.scopes.push(Vec::new());
         match pat {
@@ -1123,6 +1156,161 @@ impl<'c, 'a> Gen<'c, 'a> {
         self.patch(top, done)?;
         self.unit(span)?;
         self.end_loop()
+    }
+
+    /// The place whose elements a `for` loop changes where they are: `&mut place`,
+    /// `place.iter_mut()`, `place.iter_mut().enumerate()` (`true`), or a parameter declared
+    /// `&mut Vec<T>` itself; `None` for anything else (by value or `&`: as before).
+    fn place_elements<'e>(&self, iter: &'e ExprIr) -> Option<(&'e ExprIr, bool)> {
+        let is_place = |e: &ExprIr| root_var(e).and_then(|v| self.local(v)).is_some();
+        let (place, enumerate) = match &iter.kind {
+            ExprKind::RefMut(inner) => (&**inner, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "iter_mut" && args.is_empty() => (&**recv, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "enumerate" && args.is_empty() => match &recv.kind {
+                ExprKind::MethodCall {
+                    recv, method, args, ..
+                } if method == "iter_mut" && args.is_empty() => (&**recv, true),
+                _ => return None,
+            },
+            _ => {
+                let slot = iter.as_var().and_then(|v| self.local(v))?;
+                if !self.mut_params.contains(&slot) {
+                    return None;
+                }
+                (iter, false)
+            }
+        };
+        // `*rows` is `rows`.
+        let mut place = place;
+        while let ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } = &place.kind
+        {
+            place = expr;
+        }
+        is_place(place).then_some((place, enumerate))
+    }
+
+    /// `for row in &mut place { body }`: each element is read into `row`, and put back where it
+    /// was when the iteration ends (at the end of the body, `continue`, `break` or `return`), so
+    /// what the body changes, itself or through host calls it hands `&mut row.on` to, lands in
+    /// the place. Compiled as
+    /// `let len = place.len(); let mut i = 0; while i < len { let row = place[i]; body;
+    /// place[i] = row; i += 1; }`.
+    fn for_place_loop(
+        &mut self,
+        pat: &PatIr,
+        place: &ExprIr,
+        enumerate: bool,
+        body: &BlockIr,
+        span: Span,
+    ) -> R<()> {
+        let (index_pat, elem) = match (pat, enumerate) {
+            (PatIr::Ident { name, sub: None }, false) => (None, name.clone()),
+            (PatIr::Tuple(items), true) if items.len() == 2 => match &items[1] {
+                PatIr::Ident { name, sub: None } => (Some(items[0].clone()), name.clone()),
+                _ => {
+                    self.fail(
+                        "a loop that changes the elements of a list binds each one to a name (`for (i, row) in rows.iter_mut().enumerate()`)",
+                        span,
+                    )?;
+                    return self.unit(span);
+                }
+            },
+            _ => {
+                self.fail(
+                    "a loop that changes the elements of a list binds each one to a name (`for row in rows.iter_mut()`)",
+                    span,
+                )?;
+                return self.unit(span);
+            }
+        };
+        let n = self.places.len() + self.code.len();
+        let ix = format!("#i{n}");
+        let len = format!("#len{n}");
+        let e = |kind: ExprKind| ExprIr { kind, span };
+        let var = |name: &str| e(ExprKind::Path(vec![name.to_string()]));
+        let ident = |name: &str| PatIr::Ident {
+            name: name.to_string(),
+            sub: None,
+        };
+        let element = e(ExprKind::Index {
+            base: Box::new(place.clone()),
+            index: Box::new(var(&ix)),
+        });
+        let put = BlockIr {
+            stmts: vec![StmtIr::Expr(e(ExprKind::Assign {
+                target: Box::new(element.clone()),
+                value: Box::new(var(&elem)),
+            }))],
+            tail: None,
+        };
+        let next = BlockIr {
+            stmts: vec![StmtIr::Expr(e(ExprKind::AssignOp {
+                op: BinOp::Add,
+                target: Box::new(var(&ix)),
+                value: Box::new(e(ExprKind::Lit(LitIr::Int(1)))),
+            }))],
+            tail: None,
+        };
+        self.scopes.push(Vec::new());
+        let len_call = e(ExprKind::MethodCall {
+            recv: Box::new(place.clone()),
+            method: "len".to_string(),
+            args: Vec::new(),
+            turbofish: None,
+        });
+        self.let_stmt(&ident(&len), Some(&len_call), None)?;
+        self.let_stmt(&ident(&ix), Some(&e(ExprKind::Lit(LitIr::Int(0)))), None)?;
+        let top = self.here();
+        self.emit(Op::CheckFuel, 0, 0, span)?;
+        let depth = self.depth;
+        self.loops.push(LoopCtx {
+            kind: LoopKind::While,
+            depth,
+            continue_to: top,
+            breaks: Vec::new(),
+            put_back: Some(Rc::new((put.clone(), next.clone()))),
+        });
+        let cond = e(ExprKind::Binary {
+            op: BinOp::Lt,
+            lhs: Box::new(var(&ix)),
+            rhs: Box::new(var(&len)),
+        });
+        self.expr(&cond)?;
+        let done = self.jump(Op::JumpIfFalse, 1, span);
+        self.depth -= 1;
+        let mut stmts = vec![StmtIr::Let {
+            pat: ident(&elem),
+            init: Some(element),
+            diverge: None,
+        }];
+        if let Some(p) = index_pat {
+            stmts.push(StmtIr::Let {
+                pat: p,
+                init: Some(var(&ix)),
+                diverge: None,
+            });
+        }
+        // The body in a block of its own: a name it shadows is gone before the element is put
+        // back.
+        stmts.push(StmtIr::Expr(e(ExprKind::Block(body.clone()))));
+        stmts.extend(put.stmts.iter().cloned());
+        stmts.extend(next.stmts.iter().cloned());
+        self.block(&BlockIr { stmts, tail: None })?;
+        self.discard(span)?;
+        self.emit(Op::Jump, 0, top as u32, span)?;
+        let d = self.here();
+        self.patch(done, d)?;
+        self.unit(span)?;
+        self.end_loop()?;
+        self.scopes.pop();
+        Ok(())
     }
 
     fn match_expr(&mut self, scrut: &ExprIr, arms: &[ArmIr], span: Span) -> R<()> {
@@ -1404,6 +1592,31 @@ impl<'c, 'a> Gen<'c, 'a> {
         self.put_place(ix, false, span)
     }
 
+    /// `place = value` (`op` for `place op= value`) below local `root` (`rows[i] = row`,
+    /// `s.a.b += 1`), the value on the stack: the indexes are evaluated, and the value written
+    /// where the place is.
+    fn place_assign(
+        &mut self,
+        op: Option<BinOp>,
+        root: u16,
+        steps: &[PlaceIr<'_>],
+        span: Span,
+    ) -> R<()> {
+        let (ix, held) = self.place(root, steps, span)?;
+        if let Some(op) = op {
+            self.on_local(Some(root), span, |g| {
+                g.emit(Op::TakePlace, 1, ix, span).map(drop)
+            })?;
+            self.emit(Op::LoadLocal, 0, held as u32, span)?;
+            self.emit(Op::Binary, binop_ix(op), 1, span)?;
+        }
+        // The value's place on the stack is the assignment's `()` after.
+        self.emit(Op::StoreLocal, 0, held as u32, span)?;
+        self.put_place(ix, false, span)?;
+        self.emit(Op::Unit, 0, 0, span)?;
+        Ok(())
+    }
+
     /// Records place `steps` below local `root`, evaluating its indexes into slots now; returns
     /// the place's index and its holding slot.
     fn place(&mut self, root: u16, steps: &[PlaceIr<'_>], span: Span) -> R<(u32, u16)> {
@@ -1623,6 +1836,26 @@ impl<'c, 'a> Gen<'c, 'a> {
         } = &t.kind
         {
             t = expr;
+        }
+        let deep = match &t.kind {
+            ExprKind::Index { .. } => true,
+            ExprKind::Field { base, .. } => {
+                let mut b = base.as_ref();
+                while let ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr,
+                } = &b.kind
+                {
+                    b = expr;
+                }
+                b.as_var().is_none()
+            }
+            _ => false,
+        };
+        if deep {
+            if let Some((root, steps)) = self.place_path(t) {
+                return self.place_assign(op, root, &steps, span);
+            }
         }
         match &t.kind {
             ExprKind::Path(segs) if segs.len() == 1 => {

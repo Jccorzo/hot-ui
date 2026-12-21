@@ -3787,6 +3787,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let cl = args.pop().unwrap();
                 return self.call_rt_closure(cl, vec![recv], span);
             }
+            (RtVal::Data(HotVal::List(_)) | RtVal::List(_), "iter_mut") => {
+                return self.fail(
+                    span,
+                    "`.iter_mut()` changes the elements of a list only as what a `for` loop goes \
+                     through (`for x in v.iter_mut()`, `.iter_mut().enumerate()`)",
+                );
+            }
             (RtVal::Data(HotVal::Bool(b)), "then") => {
                 if args.len() != 1 {
                     return self.fail(span, "`.then(|| ...)` expects 1 argument");
