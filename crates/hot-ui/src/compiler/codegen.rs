@@ -37,19 +37,20 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
         kind: ExprKind::Block(ir.body.clone()),
         span: ir.span,
     };
-    g.cells = Rc::new(shared_locals(&body));
     let mut_names: Vec<&str> = ir
         .params
         .iter()
         .filter(|p| p.by_mut_ref)
         .map(|p| p.name.as_str())
         .collect();
+    g.cells = Rc::new(shared_locals(&body, &mut_names));
     g.flush_calls = hands_out_places(&body) || passes_on(&body, &mut_names);
     g.scopes.push(Vec::new());
     for p in &ir.params {
         let slot = g.new_slot(&p.name)?;
         if p.by_mut_ref {
             g.mut_params.push(slot);
+            g.ref_slots.push(slot);
         }
         if p.name != "_" {
             g.scopes
@@ -70,7 +71,7 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
 /// Compiles a const initializer as a function without parameters.
 pub(crate) fn compile_const(ctx: &ModuleCtx<'_>, key: &str, expr: &ExprIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(key), expr.span);
-    g.cells = Rc::new(shared_locals(expr));
+    g.cells = Rc::new(shared_locals(expr, &[]));
     g.flush_calls = hands_out_places(expr);
     g.scopes.push(Vec::new());
     g.expr(expr)?;
@@ -129,6 +130,10 @@ struct Gen<'c, 'a> {
     flush_calls: bool,
     /// Parameters declared `&mut T`: passed on as they are (`bump(n)`), they are places.
     mut_params: Vec<u16>,
+    /// Locals that are `&mut` references: the `&mut T` parameters, and closure captures of
+    /// them. A `move` closure moves the reference, so it shares them as a closure without
+    /// `move` does.
+    ref_slots: Vec<u16>,
     /// The closure's plain parameters: passed on as they are, places when the closure was given
     /// places for them ([`MutTo::IfPlace`]).
     closure_params: Vec<u16>,
@@ -188,6 +193,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             new_cells: Vec::new(),
             flush_calls: false,
             mut_params: Vec::new(),
+            ref_slots: Vec::new(),
             closure_params: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
@@ -1983,7 +1989,11 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.lookup(name).and_then(|b| b.2.clone()),
             ));
             g.captures.push(*parent_slot);
-            let shared = !moves && self.is_cell(*parent_slot);
+            let is_ref = self.ref_slots.contains(parent_slot);
+            if is_ref {
+                g.ref_slots.push(slot);
+            }
+            let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);
             if shared {
                 g.slot_cell[slot as usize] = true;
@@ -2155,8 +2165,9 @@ fn root_var(e: &ExprIr) -> Option<&str> {
 /// may change (an assignment, `&mut`, a method that changes its receiver, a call it is handed
 /// to as it is, which may take it as `&mut`), in the closure or out of it: those are shared between the function and its closures, in a cell each. By name, over
 /// every function and closure in `body`, so it may name more locals than need a cell (a shadowed
-/// name, a local of another closure), never fewer.
-fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
+/// name, a local of another closure), never fewer. `refs` are the `&mut T` parameters: a
+/// `move` closure that captures one moves the reference, so it shares it too.
+fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut captured: HashSet<String> = HashSet::new();
     let mut changed: HashSet<String> = HashSet::new();
@@ -2166,6 +2177,17 @@ fn shared_locals(body: &ExprIr) -> std::collections::HashSet<String> {
             moves: false,
             ..
         } => captured.extend(captures.iter().cloned()),
+        // A `move` closure moves a `&mut` reference it captures, not the value behind it.
+        ExprKind::Closure {
+            captures,
+            moves: true,
+            ..
+        } => captured.extend(
+            captures
+                .iter()
+                .filter(|c| refs.contains(&c.as_str()))
+                .cloned(),
+        ),
         ExprKind::Assign { target, .. } | ExprKind::AssignOp { target, .. } => {
             changed.extend(root_var(target).map(str::to_string));
         }

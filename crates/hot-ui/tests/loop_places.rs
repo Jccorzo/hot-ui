@@ -248,3 +248,58 @@ pub fn view(ui: &mut Ui, state: &mut State) -> Vec<i64> {
     );
     assert!(out.is_err());
 }
+
+#[test]
+fn compound_assignment_below_a_parameter_and_a_capture() {
+    let e = engine(
+        r#"
+#[derive(Clone, Debug, Default)]
+pub struct In { pub x: f64 }
+#[derive(Clone, Debug, Default)]
+pub struct Out { pub i: In, pub n: Vec<i64> }
+fn flip(s: &mut State, i: usize) { s.items[i].on = !s.items[i].on; }
+pub fn view(ui: &mut Ui, state: &mut State) -> (f64, i64) {
+    flip(state, 0);
+    state.items[1].name += "!";
+    let mut o = Out { i: In { x: 1.0 }, n: vec![1, 2] };
+    o.i.x -= 0.25;
+    o.n[1] += 40;
+    ui.group(|ui| { o.i.x *= 2.0; state.items[0].name = String::from("c"); });
+    let mut go = || o.n[0] -= 1;
+    go();
+    (o.i.x, o.n[0] + o.n[1])
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::tuple(vec![HotVal::Float(1.5), HotVal::Int(42)])
+    );
+    assert_eq!(field(&state, "items.0.on"), &HotVal::Bool(true));
+    assert_eq!(field(&state, "items.0.name"), &HotVal::str("c"));
+    assert_eq!(field(&state, "items.1.name"), &HotVal::str("y!"));
+}
+
+#[test]
+fn a_move_closure_writes_through_a_mut_reference_it_captures() {
+    let e = engine(
+        r#"
+fn inc(s: &mut State) { s.count += 1; }
+fn twice(s: &mut State) { let mut f = move || inc(s); f(); f(); }
+pub fn view(ui: &mut Ui, state: &mut State) -> (i64, i64) {
+    let mut f = move || state.count += 1;
+    f();
+    ui.group(move |ui| { state.count += 10; ui.checkbox(&mut state.on, "on"); });
+    twice(state);
+    let mut n = 5;
+    let mut g = move || { n += 1; n };
+    g();
+    (state.count, n)
+}
+"#,
+    );
+    let (out, state, _) = run(&e, "view");
+    assert_eq!(out, HotVal::tuple(vec![HotVal::Int(13), HotVal::Int(5)]));
+    assert_eq!(field(&state, "on"), &HotVal::Bool(true));
+}
