@@ -389,3 +389,14 @@ pub fn o(U) -> i64 { let mut o = Some(3); if let Option::Some(z) = &mut o { *z +
         &[("g", 12), ("k", 1), ("k2", 1), ("k3", 1), ("o", 5)],
     );
 }
+
+/// The place-first order of a `String` compound assignment, seen in the state the run leaves.
+#[test]
+fn compound_assignment_on_the_state_writes_the_element_the_place_named() {
+    let e = engine(&format!(
+        "fn nxt(c: &mut i64) -> i64 {{ *c += 1; *c }}\npub fn f({U}) {{ let mut c = 0; state.items[nxt(&mut c) as usize].name += &nxt(&mut c).to_string(); }}"
+    ));
+    let (_, state, _) = run(&e, "f");
+    assert_eq!(field(&state, "items.1.name"), &HotVal::str("y2"));
+    assert_eq!(field(&state, "items.0.name"), &HotVal::str("x"));
+}
