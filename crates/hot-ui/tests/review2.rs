@@ -236,7 +236,6 @@ fn review2_drain_to_usize_max_inclusive_overflows() {
 /// `v[i()] += x()` on a `String` element: Rust evaluates the place (and so `i()`) first for a
 /// non-primitive compound assignment, the right side first only for primitives.
 #[test]
-#[ignore = "review2: compound assignment to a non-primitive evaluates the right side first"]
 fn review2_compound_assignment_order_on_a_string_element() {
     rust_ints(
         r#"
@@ -271,5 +270,21 @@ pub fn item(U) -> i64 { let mut v = vec![1, 2]; for x in v.iter_mut() { let y = 
             ("nested", 3),
             ("item", 23),
         ],
+    );
+}
+
+/// The order of a compound assignment: the right side first on primitives, the place first on
+/// a `String` (a reference or a string on the right), below a field too.
+#[test]
+fn compound_assignment_order_follows_the_operand_types() {
+    ints(
+        &r#"
+fn nxt(c: &mut i64) -> i64 { *c += 1; *c }
+pub fn prim(U) -> i64 { let mut c = 0; let mut v = vec![0, 0, 0]; v[nxt(&mut c) as usize] += nxt(&mut c); v[2] * 10 + v[1] }
+pub fn lit(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new()]; v[nxt(&mut c) as usize - 1] += "a"; v[0].len() as i64 }
+pub fn deep(U) -> i64 { let mut c = 0; state.items[nxt(&mut c) as usize - 1].name += &nxt(&mut c).to_string(); if state.items[0].name == "x2" { 1 } else { 0 } }
+"#
+        .replace("U", U),
+        &[("prim", 10), ("lit", 1), ("deep", 1)],
     );
 }

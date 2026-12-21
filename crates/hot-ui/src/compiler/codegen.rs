@@ -1980,6 +1980,44 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn assign(&mut self, op: Option<BinOp>, target: &ExprIr, value: &ExprIr, span: Span) -> R<()> {
+        // `place op= value` on what is not a primitive (`s += &x`, `s += "x"`): Rust evaluates
+        // the place, and so its indexes, before the value. Its indexes go to temporaries first.
+        if op.is_some() && not_primitive_operand(value) {
+            let mut t = target.clone();
+            let mut lets = Vec::new();
+            let n = self.places.len() + self.code.len();
+            hoist_indexes(&mut t, &mut lets, n);
+            if !lets.is_empty() {
+                self.scopes.push(Vec::new());
+                let mut out = Ok(());
+                for (name, init) in &lets {
+                    let pat = PatIr::Ident {
+                        name: name.clone(),
+                        sub: None,
+                    };
+                    out = self.let_stmt(&pat, Some(init), None);
+                    if out.is_err() {
+                        break;
+                    }
+                }
+                if out.is_ok() {
+                    out = self.assign_in_order(op, &t, value, span);
+                }
+                self.scopes.pop();
+                return out;
+            }
+        }
+        self.assign_in_order(op, target, value, span)
+    }
+
+    /// `target = value` (or `target op= value`), the value evaluated first.
+    fn assign_in_order(
+        &mut self,
+        op: Option<BinOp>,
+        target: &ExprIr,
+        value: &ExprIr,
+        span: Span,
+    ) -> R<()> {
         self.expr(value)?;
         let mut t = target;
         while let ExprKind::Unary {
@@ -2300,6 +2338,44 @@ fn mut_ref_target(arg: &ExprIr) -> Option<&str> {
 }
 
 /// The local a place is below (`state` of `state.items[i].on`, of `*state`, of `state`).
+/// Whether the right side of a compound assignment is surely not a primitive (a reference, a
+/// string): then Rust evaluates the place first. Without types, anything else is taken as a
+/// primitive (the right side first).
+fn not_primitive_operand(e: &ExprIr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Ref(_) | ExprKind::Lit(LitIr::Str(_)) | ExprKind::Format { .. }
+    )
+}
+
+/// Moves the index expressions of the place `t` that are more than a literal or a variable to
+/// temporaries (`lets`, in order), leaving the temporaries' names in their place.
+fn hoist_indexes(t: &mut ExprIr, lets: &mut Vec<(String, ExprIr)>, n: usize) {
+    match &mut t.kind {
+        ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } => hoist_indexes(expr, lets, n),
+        ExprKind::Field { base, .. } => hoist_indexes(base, lets, n),
+        ExprKind::Index { base, index } => {
+            hoist_indexes(base, lets, n);
+            if !matches!(index.kind, ExprKind::Lit(_) | ExprKind::Path(_)) {
+                let name = format!("#ix{n}_{}", lets.len());
+                let span = index.span;
+                let e = std::mem::replace(
+                    &mut **index,
+                    ExprIr {
+                        kind: ExprKind::Path(vec![name.clone()]),
+                        span,
+                    },
+                );
+                lets.push((name, e));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn root_var(e: &ExprIr) -> Option<&str> {
     let mut cur = e;
     loop {
