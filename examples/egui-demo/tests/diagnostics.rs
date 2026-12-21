@@ -184,8 +184,10 @@ fn unbounded_nesting_is_a_diagnostic_not_a_stack_overflow() {
     common::frame_text(out);
     assert!(results[0].is_ok(), "{:?}", results[0]);
     let d = results[1].as_ref().unwrap_err();
+    // A `|ui|` closure the host runs goes on from its run's call depth, so the engine's depth
+    // limit is reached first; the bridge's own stack bound stays for closures run outside it.
     assert!(
-        d.message.contains("closures nest too deep"),
+        d.message.contains("call depth") || d.message.contains("closures nest too deep"),
         "{}",
         d.message
     );

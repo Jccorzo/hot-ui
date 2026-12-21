@@ -102,7 +102,6 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
 }
 
 #[test]
-#[ignore = "review: each host-called closure gets a fresh fuel budget, so a frame runs render_ops x callback_ops"]
 fn callback_fuel_bounds_the_whole_run_not_each_host_closure() {
     let mut e = HotEngine::new(
         EvalLimits::DEFAULT

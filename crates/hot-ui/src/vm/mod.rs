@@ -1458,6 +1458,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 cx,
                                 backend,
                                 fuel,
+                                heap,
                                 kind,
                                 depth,
                                 stack_base,
@@ -1471,6 +1472,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     backend: *backend,
                                 },
                                 fuel,
+                                heap,
                                 *kind,
                                 *depth,
                                 *stack_base,
@@ -1569,6 +1571,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 cx,
                                 backend,
                                 fuel,
+                                heap,
                                 kind,
                                 depth,
                                 stack_base,
@@ -1586,6 +1589,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     backend: *backend,
                                 },
                                 fuel,
+                                heap,
                                 *kind,
                                 *depth,
                                 *stack_base,
@@ -2030,6 +2034,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             cx,
                             backend,
                             fuel,
+                            heap,
                             kind,
                             depth,
                             stack_base,
@@ -2046,6 +2051,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 backend: *backend,
                             },
                             fuel,
+                            heap,
                             *kind,
                             *depth,
                             *stack_base,
@@ -3273,6 +3279,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             cx,
             backend,
             fuel,
+            heap,
             kind,
             depth,
             stack_base,
@@ -3286,6 +3293,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 backend: *backend,
             },
             fuel,
+            heap,
             *kind,
             *depth,
             *stack_base,
@@ -5061,8 +5069,9 @@ fn suspended_outside_task(file: &Path, span: Span) -> HotDiagnostic {
     }
 }
 
-/// Calls a VM closure from outside a run (an event handler) as one callback run. A failure is
-/// recorded where the closure's module reports errors and returned as one line.
+/// Calls a VM closure a host runs (an event handler, or a closure a host call runs at once),
+/// as [`closure_run`] describes. A failure not the run's is recorded where the closure's module
+/// reports errors and returned as one line.
 pub(crate) fn call_closure<B: UiBackend>(
     backend: &B,
     closure: &HotClosure<B>,
@@ -5070,31 +5079,7 @@ pub(crate) fn call_closure<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    let c = &closure.inner;
-    let module = c.module.clone();
-    let span = c.proto.span;
-    let mut vm = Vm::new(
-        backend,
-        module.limits(),
-        FuelKind::Callback,
-        module.file.clone(),
-        None,
-        window,
-        cx,
-    );
-    if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
-        vm.arg_places = ArgPlaces::Adopt;
-    }
-    let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
-    let res = vm.settle(res);
-    vm.finish();
-    let d = match res {
-        Ok(v) => return Ok(v),
-        Err(Flow::Err(d)) => d,
-        Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
-    };
-    module.record_error(&d);
-    Err(d.one_line())
+    closure_run(backend, closure, args, window, cx, false)
 }
 
 /// Calls a VM closure from a host call of a run, as part of that run (see
@@ -5106,41 +5091,70 @@ pub(crate) fn call_closure_in_run<B: UiBackend>(
     window: Option<&mut B::Window>,
     cx: &mut B::Cx,
 ) -> Result<RtVal<B>, String> {
-    let Some(link) = nested::current() else {
-        return call_closure(backend, closure, args, window, cx);
-    };
+    closure_run(backend, closure, args, window, cx, true)
+}
+
+/// Runs a closure a host calls. Outside a run's host call it has a callback budget of its own,
+/// and its failure is recorded as a callback error. Inside one (a container's `|ui| ..`, a
+/// `show_index` text closure), it draws on that run's fuel and heap, from its call depth and
+/// native stack, so a frame is bounded as a whole however many closures the host runs; running
+/// out of either fails the run with its limit diagnostic. Its other failures are the run's
+/// failure with `in_run`, and recorded as a callback error (the host gets the message and
+/// decides) without.
+fn closure_run<B: UiBackend>(
+    backend: &B,
+    closure: &HotClosure<B>,
+    args: Vec<RtVal<B>>,
+    window: Option<&mut B::Window>,
+    cx: &mut B::Cx,
+    in_run: bool,
+) -> Result<RtVal<B>, String> {
     let c = &closure.inner;
     let module = c.module.clone();
     let span = c.proto.span;
+    let link = nested::current();
     let mut vm = Vm::new(
         backend,
         module.limits(),
-        link.kind,
+        link.map_or(FuelKind::Callback, |l| l.kind),
         module.file.clone(),
         None,
         window,
         cx,
     );
-    vm.fuel = link.fuel;
-    vm.depth = link.depth;
-    vm.stack_base = link.stack_base;
+    if let Some(l) = link {
+        vm.fuel = l.fuel;
+        vm.heap = l.heap;
+        vm.depth = l.depth;
+        vm.stack_base = l.stack_base;
+    }
     if args.iter().any(|a| matches!(a, RtVal::MutRef(_))) {
         vm.arg_places = ArgPlaces::Adopt;
     }
     let res = vm.run_closure_nested(closure, args, span).map(|(v, _)| v);
     let res = vm.settle(res);
-    let fuel = vm.fuel;
+    let (fuel, heap) = (vm.fuel, vm.heap);
+    let over = fuel == 0 || heap > vm.limits.max_heap_bytes as u128;
     vm.finish();
     let d = match res {
         Ok(v) => {
-            nested::nested_done(link, fuel, None);
+            if let Some(l) = link {
+                nested::nested_done(l, fuel, heap, None);
+            }
             return Ok(v);
         }
         Err(Flow::Err(d)) => d,
         Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
     };
     let line = d.one_line();
-    nested::nested_done(link, fuel, Some(d));
+    match link {
+        Some(l) if in_run || over => nested::nested_done(l, fuel, heap, Some(d)),
+        Some(l) => {
+            module.record_error(&d);
+            nested::nested_done(l, fuel, heap, None);
+        }
+        None => module.record_error(&d),
+    }
     Err(line)
 }
 

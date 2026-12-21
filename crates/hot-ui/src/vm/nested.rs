@@ -20,6 +20,8 @@ pub(crate) struct RunLink {
     pub live: bool,
     /// The fuel it has left.
     pub fuel: u32,
+    /// The heap it has counted.
+    pub heap: u128,
     /// Its budget.
     pub kind: FuelKind,
     /// Its call depth.
@@ -34,6 +36,7 @@ impl RunLink {
     const NONE: RunLink = RunLink {
         live: false,
         fuel: 0,
+        heap: 0,
         kind: FuelKind::Callback,
         depth: 0,
         stack_base: 0,
@@ -52,9 +55,9 @@ pub(crate) fn current() -> Option<RunLink> {
     l.live.then_some(l)
 }
 
-/// A nested run ended: it left `fuel`, and failed with `failed` if it did. What the host call
-/// hands back to its run.
-pub(crate) fn nested_done(link: RunLink, fuel: u32, failed: Option<HotDiagnostic>) {
+/// A nested run ended: it left `fuel`, counted the heap to `heap`, and failed with `failed` if
+/// it did. What the host call hands back to its run.
+pub(crate) fn nested_done(link: RunLink, fuel: u32, heap: u128, failed: Option<HotDiagnostic>) {
     let failed_now = failed.is_some();
     if let Some(d) = failed {
         NESTED_FAIL.with(|f| *f.borrow_mut() = Some(d));
@@ -62,6 +65,7 @@ pub(crate) fn nested_done(link: RunLink, fuel: u32, failed: Option<HotDiagnostic
     LINK.with(|l| {
         l.set(RunLink {
             fuel,
+            heap,
             failed: link.failed || failed_now,
             ..link
         })
@@ -73,6 +77,7 @@ pub(crate) fn nested_done(link: RunLink, fuel: u32, failed: Option<HotDiagnostic
 pub(crate) struct HostCtx<'c, B: UiBackend> {
     pub ctx: Ctx<'c, B>,
     fuel: &'c mut u32,
+    heap: &'c mut u128,
     failed: &'c Cell<Option<Box<HotDiagnostic>>>,
     prev: RunLink,
 }
@@ -81,6 +86,7 @@ impl<'c, B: UiBackend> HostCtx<'c, B> {
     pub(crate) fn new(
         ctx: Ctx<'c, B>,
         fuel: &'c mut u32,
+        heap: &'c mut u128,
         kind: FuelKind,
         depth: usize,
         stack_base: usize,
@@ -89,6 +95,7 @@ impl<'c, B: UiBackend> HostCtx<'c, B> {
         let link = RunLink {
             live: true,
             fuel: *fuel,
+            heap: *heap,
             kind,
             depth,
             stack_base,
@@ -98,6 +105,7 @@ impl<'c, B: UiBackend> HostCtx<'c, B> {
         HostCtx {
             ctx,
             fuel,
+            heap,
             failed,
             prev,
         }
@@ -108,6 +116,7 @@ impl<B: UiBackend> Drop for HostCtx<'_, B> {
     fn drop(&mut self) {
         let now = LINK.with(|l| l.replace(self.prev));
         *self.fuel = now.fuel.min(*self.fuel);
+        *self.heap = now.heap.max(*self.heap);
         if now.failed {
             if let Some(d) = NESTED_FAIL.with(|f| f.borrow_mut().take()) {
                 let first = self.failed.take();
