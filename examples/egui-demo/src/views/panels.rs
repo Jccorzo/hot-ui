@@ -16,6 +16,7 @@ pub struct Panels {
 }
 
 /// Panels around a central panel; returns what the modal's closure returned, if it was shown.
+#[hot_ui::hot_ui]
 pub fn panels(ui: &mut egui::Ui, state: &mut Panels) -> i64 {
     Panel::top("top").show(ui, |ui| {
         MenuBar::new().ui(ui, |ui| {
@@ -72,6 +73,7 @@ pub struct Colors {
 }
 
 /// Every color editor button.
+#[hot_ui::hot_ui]
 pub fn colors(ui: &mut egui::Ui, colors: &mut Colors) {
     let mut c = Color32::from_rgb(10, 200, 30);
     ui.color_edit_button_srgba(&mut c);

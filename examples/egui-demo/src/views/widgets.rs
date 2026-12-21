@@ -3,6 +3,7 @@
 use egui::{Button, Hyperlink, Label, Link, ProgressBar, Separator, Spinner, Widget};
 
 /// Every recorded widget the bridge knows, added every way.
+#[hot_ui::hot_ui]
 pub fn widgets(ui: &mut egui::Ui, progress: f32) {
     ui.add(Label::new("a label widget").wrap());
     ui.add(Label::new("truncated label that is long enough to be cut off somewhere").truncate());

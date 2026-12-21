@@ -38,6 +38,17 @@ pub fn hot_backend_cx<'c, 'a>(
     (ctx.backend, &mut *ctx.cx)
 }
 
+/// The `egui::Context` argument `i` of `call`, remembered for `run_failed`.
+pub fn hot_egui_context<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Context, ::std::string::String> {
+    let c: __egui::Context = hot_opaque(args, call, i, "the egui Context (`ui.ctx()`)")?;
+    HOT_LAST_CONTEXT.with(|l| *l.borrow_mut() = ::std::option::Option::Some(c.clone()));
+    ::std::result::Result::Ok(c)
+}
+
 /// Constructs a window-like node for `f`; `Ok(None)` when `f` is not one.
 pub fn hot_window_ctor<S: ArgSource + ?Sized>(
     f: FnM,
@@ -237,7 +248,7 @@ pub fn hot_window_call(
         NodeKind::Area(ar) => NodeKind::Area(match m {
             NodeM::Show => {
                 hot_arity(a, c, 2)?;
-                let ectx: __egui::Context = hot_opaque(a, c, 0, "the egui Context (`ui.ctx()`)")?;
+                let ectx = hot_egui_context(a, c, 0)?;
                 let closure = hot_closure(a, c, 1)?;
                 let (backend, cx) = hot_backend_cx(ctx);
                 let mut err = ::std::option::Option::None;
@@ -270,7 +281,7 @@ pub fn hot_window_call(
         NodeKind::Modal(md) => NodeKind::Modal(match m {
             NodeM::Show => {
                 hot_arity(a, c, 2)?;
-                let ectx: __egui::Context = hot_opaque(a, c, 0, "the egui Context (`ui.ctx()`)")?;
+                let ectx = hot_egui_context(a, c, 0)?;
                 let closure = hot_closure(a, c, 1)?;
                 let (backend, cx) = hot_backend_cx(ctx);
                 let mut err = ::std::option::Option::None;
@@ -419,7 +430,7 @@ fn hot_show_window(
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<NodeOut, ::std::string::String> {
     hot_arity(a, c, 2)?;
-    let ectx: __egui::Context = hot_opaque(a, c, 0, "the egui Context (`ui.ctx()`)")?;
+    let ectx = hot_egui_context(a, c, 0)?;
     let closure = hot_closure(a, c, 1)?;
     let (backend, cx) = hot_backend_cx(ctx);
     let mut err = ::std::option::Option::None;

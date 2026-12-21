@@ -246,3 +246,59 @@ fn color_editors_render_the_same() {
     );
     assert_eq!(c.srgb, [1, 2, 3]);
 }
+
+#[test]
+fn keyed_state_counts_the_same() {
+    let engine = engine();
+    let backend = EguiBackend::current();
+    let steps = [Step::ClickText("Add one"), Step::ClickText("Add one")];
+    egui_demo::hot_egui::clear_hot_state();
+    let (a, va) = drive(&steps, egui_demo::views::buttons::kept_counter);
+    egui_demo::hot_egui::clear_hot_state();
+    let (b, vb) = drive(&steps, |ui| {
+        backend
+            .run_view(&engine, "views::buttons", "kept_counter", ui, vec![])
+            .unwrap_or_else(|d| panic!("{}", d.one_line()))
+    });
+    assert_same_frames("kept_counter", &a, &b);
+    assert_eq!(va.last(), Some(&2));
+    assert_eq!(vb.last(), Some(&HotVal::Int(2)));
+}
+
+#[test]
+fn a_list_with_add_and_remove() {
+    use egui_demo::views::list::{self, List};
+    let steps = [
+        Step::ClickText("new item"),
+        Step::Type("milk"),
+        Step::ClickText("Add"),
+        Step::ClickText("new item"),
+        Step::Type("eggs"),
+        Step::ClickText("Add"),
+        Step::ClickText("remove 0"),
+    ];
+    let (state, _) = parity_in("views::list", &steps, List::default(), "list", list::list);
+    assert_eq!(state.items, vec!["eggs".to_string()]);
+    assert_eq!(state.draft, "");
+}
+
+#[test]
+fn the_writing_bench_renders_the_same() {
+    use egui_demo::views::bench::{self, BenchRow};
+    let rows: Vec<BenchRow> = (0..4)
+        .map(|i| BenchRow {
+            on: i % 2 == 0,
+            level: i,
+            name: format!("name {i}"),
+            speed: i as f64,
+        })
+        .collect();
+    let (state, _) = parity_in(
+        "views::bench",
+        &[Step::Idle, Step::ClickText("row 1")],
+        rows,
+        "bench_form",
+        bench::bench_form,
+    );
+    assert!(state[1].on);
+}

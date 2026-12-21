@@ -26,7 +26,11 @@ pub struct Form {
     pub speed: f64,
     pub mode: Mode,
     pub choice: usize,
-    pub rgb: [f32; 3],
+    // Three fields, not an `[f32; 3]`: a `#[hot_ui]` function's `&mut` state is converted back
+    // with `HotValue::from_hot`, which arrays do not have yet.
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
     pub angle: f32,
 }
 
@@ -39,6 +43,7 @@ fn mode_name(mode: Mode) -> &'static str {
 }
 
 /// The form: every writing widget over `form`. Returns how many reported a change.
+#[hot_ui::hot_ui]
 pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 {
     let mut changed = 0;
     if ui.checkbox(&mut form.enabled, "Enabled").changed() {
@@ -82,7 +87,12 @@ pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 {
         });
     let names = ["alpha", "beta", "gamma"];
     ComboBox::from_id_salt("choice").show_index(ui, &mut form.choice, 3, |i| names[i].to_string());
-    ui.color_edit_button_rgb(&mut form.rgb);
+    let mut rgb = [form.r, form.g, form.b];
+    if ui.color_edit_button_rgb(&mut rgb).changed() {
+        form.r = rgb[0];
+        form.g = rgb[1];
+        form.b = rgb[2];
+    }
     ui.drag_angle(&mut form.angle);
     ui.label(format!(
         "{} {} {} {} {}",
@@ -96,6 +106,7 @@ pub fn form(ui: &mut egui::Ui, form: &mut Form) -> i64 {
 }
 
 /// A slider over a float (needs float ranges on the engine).
+#[hot_ui::hot_ui]
 pub fn float_slider(ui: &mut egui::Ui, value: &mut f64) {
     ui.add(
         Slider::new(value, 0.0..=1.0)
@@ -105,6 +116,7 @@ pub fn float_slider(ui: &mut egui::Ui, value: &mut f64) {
 }
 
 /// A window with a close button bound to `open`; returns whether it is shown.
+#[hot_ui::hot_ui]
 pub fn window(ui: &mut egui::Ui, open: &mut bool) -> bool {
     let shown = egui::Window::new("Settings")
         .open(&mut *open)
@@ -117,6 +129,17 @@ pub fn window(ui: &mut egui::Ui, open: &mut bool) -> bool {
 }
 
 /// A `&mut` parameter handed on bare (reborrowed implicitly by Rust).
+#[hot_ui::hot_ui]
 pub fn bare(ui: &mut egui::Ui, open: &mut bool) {
     ui.checkbox(open, "Bare");
+}
+
+/// A window shown on the `Context`, without a `ui`.
+#[hot_ui::hot_ui]
+pub fn settings_window(ctx: &egui::Context, open: &mut bool) {
+    egui::Window::new("Window without ui")
+        .open(&mut *open)
+        .show(ctx, |ui| {
+            ui.label("Shown on the context");
+        });
 }

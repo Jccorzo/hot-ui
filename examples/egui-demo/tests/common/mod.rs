@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Ui, pos2, vec2};
+#[cfg(feature = "vm")]
 use egui_demo::EguiBackend;
+#[cfg(feature = "vm")]
 use hot_ui::{HotEngine, HotVal};
 
 /// The input of frame `i`: a fixed screen and clock, plus `events`.
@@ -68,6 +70,7 @@ pub fn run<T>(events: &[Vec<Event>], mut view: impl FnMut(&mut Ui) -> T) -> (Vec
 }
 
 /// Runs `module::function` on the engine as an egui view with `args`.
+#[cfg(feature = "vm")]
 pub fn interpreted<'a>(
     engine: &'a HotEngine,
     backend: &'a EguiBackend,

@@ -40,3 +40,35 @@ pub fn bench_rows(ui: &mut egui::Ui, n: usize) -> usize {
     }
     clicks
 }
+
+/// One row of the writing bench.
+#[derive(Clone, Debug, Default, PartialEq, hot_ui::HotValue)]
+pub struct BenchRow {
+    pub on: bool,
+    pub level: i64,
+    pub name: String,
+    pub speed: f64,
+}
+
+/// A grid of writing widgets: per row a checkbox, a slider, a text edit and a drag value, each
+/// over a field of `rows`. Returns how many rows are on.
+///
+/// Indexed, not `rows.iter_mut()`: the engine has no `iter_mut`, and `for row in rows` over a
+/// `&mut` list does not write `row` back.
+#[allow(clippy::ptr_arg, clippy::needless_range_loop)]
+pub fn bench_form(ui: &mut egui::Ui, rows: &mut Vec<BenchRow>) -> usize {
+    let mut on = 0;
+    egui::Grid::new("bench_form").show(ui, |ui| {
+        for i in 0..rows.len() {
+            ui.checkbox(&mut rows[i].on, format!("row {i}"));
+            ui.add(egui::Slider::new(&mut rows[i].level, 0..=10));
+            ui.add(egui::TextEdit::singleline(&mut rows[i].name).desired_width(80.0));
+            ui.add(egui::DragValue::new(&mut rows[i].speed).speed(0.1));
+            ui.end_row();
+            if rows[i].on {
+                on += 1;
+            }
+        }
+    });
+    on
+}

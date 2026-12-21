@@ -3,6 +3,7 @@
 use egui::{Align, Layout};
 
 /// Nested layouts with labels in each.
+#[hot_ui::hot_ui]
 pub fn layout(ui: &mut egui::Ui, items: usize) {
     ui.horizontal(|ui| {
         ui.label("left");
@@ -71,6 +72,7 @@ pub fn layout(ui: &mut egui::Ui, items: usize) {
 
 /// Whether two labels inside `horizontal` sit side by side (the guest's inner `ui` is the
 /// child `Ui`).
+#[hot_ui::hot_ui]
 pub fn row_is_horizontal(ui: &mut egui::Ui) -> bool {
     let r = ui.horizontal(|ui| {
         let a = ui.label("a");
@@ -82,6 +84,7 @@ pub fn row_is_horizontal(ui: &mut egui::Ui) -> bool {
 
 /// Counts the rows it adds from inside their closures: the closures change `n` of this
 /// function.
+#[hot_ui::hot_ui]
 pub fn counted_rows(ui: &mut egui::Ui) -> i64 {
     let mut n = 0;
     for i in 0..3 {

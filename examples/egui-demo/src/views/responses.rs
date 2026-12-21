@@ -3,6 +3,7 @@
 use egui::{Color32, Sense, Vec2, pos2, vec2};
 
 /// Reads responses and does arithmetic on egui values; returns a summary line.
+#[hot_ui::hot_ui]
 pub fn responses(ui: &mut egui::Ui) -> String {
     let r = ui
         .button("hover me")

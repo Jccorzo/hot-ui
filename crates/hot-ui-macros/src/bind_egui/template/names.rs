@@ -560,6 +560,9 @@ hot_egui_names! {
         ScrollAreaNew = "ScrollArea::new",
         CollapsingHeaderNew = "CollapsingHeader::new",
         GridNew = "Grid::new",
+        // Keyed state (`state.rs`)
+        HotState = "hot_state",
+        SetHotState = "set_hot_state",
         // Values
         RichTextNew = "RichText::new",
         WidgetTextFrom = "WidgetText::from",

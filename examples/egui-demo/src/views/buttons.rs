@@ -3,6 +3,7 @@
 use egui::{Button, Color32, RichText};
 
 /// A row of buttons; `selected` picks which radio is on. Returns whether any was clicked.
+#[hot_ui::hot_ui]
 pub fn buttons(ui: &mut egui::Ui, selected: usize) -> bool {
     let mut clicked = false;
     if ui.button("Plain").clicked() {
@@ -52,7 +53,40 @@ pub fn buttons(ui: &mut egui::Ui, selected: usize) -> bool {
 }
 
 /// A counter's view: shows `count` and an increment button; returns whether it was clicked.
+#[hot_ui::hot_ui]
 pub fn counter(ui: &mut egui::Ui, count: i64) -> bool {
     ui.label(format!("Count: {count}"));
     ui.button("Increment").clicked()
+}
+
+/// A button titled `title`; returns its response.
+#[hot_ui::hot_ui]
+pub fn titled_button(ui: &mut egui::Ui, title: &str) -> egui::Response {
+    ui.button(format!("[{title}]"))
+}
+
+/// A button when `on`.
+#[hot_ui::hot_ui]
+pub fn maybe_button(ui: &mut egui::Ui, on: bool) -> Option<egui::Response> {
+    if on { Some(ui.button("maybe")) } else { None }
+}
+
+/// The counter and a titled button, each a `#[hot_ui]` view of its own.
+#[hot_ui::hot_ui]
+pub fn toolbar(ui: &mut egui::Ui) -> bool {
+    let a = counter(ui, 7);
+    let b = titled_button(ui, "tool").clicked();
+    a || b
+}
+
+/// A counter kept by key between frames (`hot_state`), so it survives a reload.
+#[hot_ui::hot_ui]
+pub fn kept_counter(ui: &mut egui::Ui) -> i64 {
+    let mut count: i64 = crate::hot_egui::hot_state(ui, "count", 0);
+    if ui.button("Add one").clicked() {
+        count += 1;
+        crate::hot_egui::set_hot_state(ui, "count", count);
+    }
+    ui.label(format!("Kept: {count}"));
+    count
 }

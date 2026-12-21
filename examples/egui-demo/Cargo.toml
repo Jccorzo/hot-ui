@@ -16,7 +16,21 @@ default = ["vm"]
 vm = ["hot-ui/vm"]
 # The development loop on top of `vm`.
 hot-ui = ["vm", "hot-ui/dev"]
+# The native app (`src/main.rs`, on eframe): `cargo run --features app,hot-ui` to edit the views
+# while it runs.
+app = ["dep:eframe"]
 
 [dependencies]
 egui = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
 hot-ui = { path = "../../crates/hot-ui", default-features = false }
+eframe = { version = "=0.38.1", optional = true, default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "x11",
+    "wayland",
+] }
+
+[[bin]]
+name = "egui-demo"
+path = "src/main.rs"
+required-features = ["app"]

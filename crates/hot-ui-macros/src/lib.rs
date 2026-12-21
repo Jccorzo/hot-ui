@@ -11,7 +11,6 @@
 
 use proc_macro::TokenStream;
 
-#[cfg(feature = "vm")]
 mod bind_egui;
 #[cfg(feature = "vm")]
 mod bind_gpui;
@@ -91,7 +90,10 @@ pub fn bind_gpui_kit(input: TokenStream) -> TokenStream {
 /// Guest code's `ui` is the `egui::Ui` the view runs in: run a view with
 /// `EguiBackend::run_view(&engine, module, function, ui, args)`, or
 /// `HotEngine::call` with `RtVal::Window` as the `ui` argument and `Some(ui)` as the window.
-#[cfg(feature = "vm")]
+/// With `dev`, `install_hot_ui_backend()` registers it for `#[hot_ui]` functions and
+/// `start_hot_ui_watcher(ctx, config)` starts the watcher. Without `vm`, the module holds only
+/// the keyed-state helpers (`hot_state`, `set_hot_state`) and an empty
+/// `install_hot_ui_backend`, so the same views compile in every build.
 #[proc_macro]
 pub fn bind_egui(input: TokenStream) -> TokenStream {
     bind_egui::expand_bind_egui(input)
