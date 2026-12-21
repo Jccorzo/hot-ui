@@ -288,3 +288,37 @@ pub fn deep(U) -> i64 { let mut c = 0; state.items[nxt(&mut c) as usize - 1].nam
         &[("prim", 10), ("lit", 1), ("deep", 1)],
     );
 }
+
+/// Labeled `break` and `continue` leave the loop they name, out of `for`, `while` and `loop`,
+/// and out of `&mut` loops, whose elements go back.
+#[test]
+fn labeled_break_and_continue_leave_the_loop_they_name() {
+    rust_ints(
+        r#"
+pub fn brk(U) -> i64 { let mut n = 0; 'outer: for i in 0..5 { for j in 0..5 { if j == 2 { continue 'outer; } if i == 3 { break 'outer; } n += 1; } } n }
+pub fn val(U) -> i64 { let mut i = 0; let v = 'a: loop { loop { i += 1; if i > 4 { break 'a i * 10; } } }; v }
+pub fn wh(U) -> i64 { let mut i = 0; let mut n = 0; 'w: while i < 10 { i += 1; for k in 0..3 { if k == 1 { continue 'w; } n += 1; } } n * 100 + i }
+pub fn deep(U) -> i64 { let mut n = 0; 'a: for _ in 0..3 { for _ in 0..3 { for k in 0..3 { if k == 1 { continue 'a; } n += 1; } } } let mut m = 0; for i in 0..4 { m += i; } n * 100 + m }
+pub fn muts(U) -> i64 { let mut v = vec![vec![1, 2], vec![3, 4], vec![5, 6]]; 'r: for row in v.iter_mut() { for x in row.iter_mut() { *x += 10; if *x == 13 { continue 'r; } if *x == 15 { break 'r; } } } v[0][0] + v[0][1] + v[1][0] + v[1][1] + v[2][0] + v[2][1] }
+pub fn shadow(U) -> i64 { let mut n = 0; 'a: for i in 0..3 { 'a: for j in 0..3 { if j == 1 { continue 'a; } n += 1; } let _ = i; } n }
+"#,
+        &[
+            ("brk", 6),
+            ("val", 50),
+            ("wh", 1010),
+            ("deep", 306),
+            ("muts", 61),
+            ("shadow", 6),
+        ],
+    );
+    fails(
+        "pub fn f(ui: &mut Ui, state: &mut State) { loop { break 'nope; } }",
+        "f",
+        "names no loop",
+    );
+    fails(
+        "pub fn f(ui: &mut Ui, state: &mut State) -> i64 { 'a: { 1 } }",
+        "f",
+        "labeled block",
+    );
+}

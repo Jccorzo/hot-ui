@@ -1308,6 +1308,16 @@ impl Rw {
                 v.as_ref()
                     .map(|x| Box::new(self.value(x, env, "a returned value"))),
             ),
+            ExprKind::Labeled { label, body } => ExprKind::Labeled {
+                label: label.clone(),
+                body: Box::new(self.expr(body, env)),
+            },
+            ExprKind::BreakTo { label, value } => ExprKind::BreakTo {
+                label: label.clone(),
+                value: value
+                    .as_ref()
+                    .map(|x| Box::new(self.value(x, env, "the value of a `loop`"))),
+            },
             ExprKind::Try(x) => ExprKind::Try(Box::new(self.expr(x, env))),
             ExprKind::Format { mac, fmt } => {
                 let mut fmt = FormatIr {

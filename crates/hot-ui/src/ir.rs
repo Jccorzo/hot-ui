@@ -423,6 +423,22 @@ pub enum ExprKind {
     Break(Option<Box<ExprIr>>),
     /// `continue`.
     Continue,
+    /// `'label: loop`, `'label: while`, `'label: for` (`body` is the loop).
+    Labeled {
+        /// The label, without its `'`.
+        label: String,
+        /// The loop.
+        body: Box<ExprIr>,
+    },
+    /// `break 'label` (with a value out of a `loop`).
+    BreakTo {
+        /// The label of the loop it leaves.
+        label: String,
+        /// The value.
+        value: Option<Box<ExprIr>>,
+    },
+    /// `continue 'label`.
+    ContinueTo(String),
     /// `return expr`.
     Return(Option<Box<ExprIr>>),
     /// `expr?` on an `Option`.
@@ -619,7 +635,17 @@ fn walk_block(b: &BlockIr, f: &mut dyn FnMut(&ExprIr)) {
 fn walk_expr(e: &ExprIr, f: &mut dyn FnMut(&ExprIr)) {
     f(e);
     match &e.kind {
-        ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Continue | ExprKind::Refused(_) => {}
+        ExprKind::Lit(_)
+        | ExprKind::Path(_)
+        | ExprKind::Continue
+        | ExprKind::ContinueTo(_)
+        | ExprKind::Refused(_) => {}
+        ExprKind::Labeled { body, .. } => walk_expr(body, f),
+        ExprKind::BreakTo { value: v, .. } => {
+            if let Some(e) = v {
+                walk_expr(e, f);
+            }
+        }
         ExprKind::Call { func, args } => {
             walk_expr(func, f);
             args.iter().for_each(|a| walk_expr(a, f));

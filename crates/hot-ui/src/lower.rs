@@ -508,6 +508,17 @@ impl Lower<'_> {
         })
     }
 
+    /// `kind`, a loop, with its label if it has one.
+    fn labeled(&self, label: Option<&syn::Label>, kind: ExprKind, span: Span) -> ExprKind {
+        match label {
+            Some(l) => ExprKind::Labeled {
+                label: l.name.ident.to_string(),
+                body: Box::new(ExprIr { kind, span }),
+            },
+            None => kind,
+        }
+    }
+
     fn expr(&self, e: &syn::Expr) -> LResult<ExprIr> {
         let span = span_of(e.span());
         let kind = match e {
@@ -640,7 +651,16 @@ impl Lower<'_> {
                     })
                     .collect::<LResult<_>>()?,
             },
-            syn::Expr::Block(b) => ExprKind::Block(self.block(&b.block)?),
+            syn::Expr::Block(b) => {
+                if b.label.is_some() {
+                    return self.err(
+                        e.span(),
+                        "a labeled block (`'a: { .. }`) is not supported in a hot view: use a \
+                         labeled `loop` that ends in `break`",
+                    );
+                }
+                ExprKind::Block(self.block(&b.block)?)
+            }
             syn::Expr::Closure(c) => {
                 let params: Vec<PatIr> = c
                     .inputs
@@ -722,13 +742,17 @@ impl Lower<'_> {
                 expr: Box::new(self.expr(&c.expr)?),
                 ty: tokens_text(&c.ty),
             },
-            syn::Expr::ForLoop(f) => ExprKind::For {
-                pat: self.pat(&f.pat)?,
-                iter: Box::new(self.expr(&f.expr)?),
-                body: self.block(&f.body)?,
-            },
+            syn::Expr::ForLoop(f) => self.labeled(
+                f.label.as_ref(),
+                ExprKind::For {
+                    pat: self.pat(&f.pat)?,
+                    iter: Box::new(self.expr(&f.expr)?),
+                    body: self.block(&f.body)?,
+                },
+                span,
+            ),
             syn::Expr::While(w) => {
-                if contains_let_expr(&w.cond) {
+                let kind = if contains_let_expr(&w.cond) {
                     let mut conds = Vec::new();
                     self.flatten_cond_chain(&w.cond, &mut conds)?;
                     let body = self.block(&w.body)?;
@@ -751,14 +775,30 @@ impl Lower<'_> {
                         cond: Box::new(self.expr(&w.cond)?),
                         body: self.block(&w.body)?,
                     }
+                };
+                self.labeled(w.label.as_ref(), kind, span)
+            }
+            syn::Expr::Loop(l) => {
+                let kind = ExprKind::Loop(self.block(&l.body)?);
+                self.labeled(l.label.as_ref(), kind, span)
+            }
+            syn::Expr::Break(b) => {
+                let value = match &b.expr {
+                    Some(x) => Some(Box::new(self.expr(x)?)),
+                    None => None,
+                };
+                match &b.label {
+                    Some(l) => ExprKind::BreakTo {
+                        label: l.ident.to_string(),
+                        value,
+                    },
+                    None => ExprKind::Break(value),
                 }
             }
-            syn::Expr::Loop(l) => ExprKind::Loop(self.block(&l.body)?),
-            syn::Expr::Break(b) => ExprKind::Break(match &b.expr {
-                Some(x) => Some(Box::new(self.expr(x)?)),
-                None => None,
-            }),
-            syn::Expr::Continue(_) => ExprKind::Continue,
+            syn::Expr::Continue(c) => match &c.label {
+                Some(l) => ExprKind::ContinueTo(l.ident.to_string()),
+                None => ExprKind::Continue,
+            },
             syn::Expr::Return(r) => ExprKind::Return(match &r.expr {
                 Some(x) => Some(Box::new(self.expr(x)?)),
                 None => None,

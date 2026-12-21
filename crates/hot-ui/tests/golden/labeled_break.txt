@@ -1,5 +1,5 @@
 == reload
 Ok(())
 == tree
-div((3, 2))
+div((2, 3))
 == diagnostics

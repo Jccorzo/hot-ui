@@ -96,6 +96,8 @@ struct LoopCtx {
     /// A loop over the elements of a place (`for row in &mut rows`): what puts the element
     /// back, and what moves to the next one, run on every way out of an iteration.
     put_back: Option<Rc<PutBack>>,
+    /// Its label (`'outer: for ..`), without the `'`.
+    label: Option<String>,
 }
 
 /// How a `&mut` loop puts its element back and moves on.
@@ -157,6 +159,8 @@ struct Gen<'c, 'a> {
     scopes: Vec<Vec<Binding>>,
     depth: i32,
     loops: Vec<LoopCtx>,
+    /// The label of the loop about to be compiled.
+    next_label: Option<String>,
     /// Bindings of the current pattern start at this index of the innermost scope (an
     /// or-pattern binds the same name to the same slot in every alternative).
     pat_mark: usize,
@@ -233,6 +237,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             scopes: Vec::new(),
             depth: 0,
             loops: Vec::new(),
+            next_label: None,
             pat_mark: 0,
             label: 0,
         }
@@ -970,6 +975,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             ExprKind::For { pat, iter, body } => self.for_loop(pat, iter, body, span),
             ExprKind::While { cond, body } => {
+                let label = self.next_label.take();
                 let top = self.here();
                 self.emit(Op::CheckFuel, 0, 0, span)?;
                 let depth = self.depth;
@@ -979,6 +985,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     continue_to: top,
                     breaks: Vec::new(),
                     put_back: None,
+                    label,
                 });
                 self.expr(cond)?;
                 let done = self.jump(Op::JumpIfFalse, 1, cond.span);
@@ -992,6 +999,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.end_loop()
             }
             ExprKind::Loop(body) => {
+                let label = self.next_label.take();
                 let top = self.here();
                 self.emit(Op::CheckFuel, 0, 0, span)?;
                 let depth = self.depth;
@@ -1001,6 +1009,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     continue_to: top,
                     breaks: Vec::new(),
                     put_back: None,
+                    label,
                 });
                 self.block(body)?;
                 self.discard(span)?;
@@ -1008,55 +1017,23 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.depth += 1;
                 self.end_loop()
             }
-            ExprKind::Break(v) => {
-                let saved = self.depth;
-                if let Some(pb) = self.loops.last().and_then(|l| l.put_back.clone()) {
-                    self.put_back(&pb, false, span)?;
-                }
-                match v {
-                    Some(v) => self.expr(v)?,
-                    None => self.unit(span)?,
-                }
-                let Some(lp) = self.loops.last() else {
-                    self.fail("`break` outside of a loop", span)?;
-                    self.depth = saved + 1;
-                    return Ok(());
-                };
-                let (kind, ldepth) = (lp.kind, lp.depth);
-                if kind != LoopKind::Loop {
-                    self.emit(Op::Pop, 0, 0, span)?;
-                    self.emit(Op::Unit, 0, 0, span)?;
-                }
-                let drop = self.depth - ldepth - 1;
-                if drop > 0 {
-                    self.emit(Op::Squash, 0, drop as u32, span)?;
-                }
-                let j = self.jump(Op::Jump, 0, span);
-                self.loops.last_mut().unwrap().breaks.push(j);
-                self.depth = saved + 1;
-                Ok(())
+            ExprKind::Break(v) => self.break_to(None, v.as_deref(), span),
+            ExprKind::BreakTo { label, value } => {
+                self.break_to(Some(label), value.as_deref(), span)
             }
-            ExprKind::Continue => {
-                let saved = self.depth;
-                let Some(lp) = self.loops.last() else {
-                    self.fail("`continue` outside of a loop", span)?;
-                    self.depth = saved + 1;
+            ExprKind::Continue => self.continue_to(None, span),
+            ExprKind::ContinueTo(label) => self.continue_to(Some(label), span),
+            ExprKind::Labeled { label, body } => {
+                if !matches!(
+                    body.kind,
+                    ExprKind::Loop(_) | ExprKind::While { .. } | ExprKind::For { .. }
+                ) {
+                    self.fail("a label names a loop", span)?;
+                    self.depth += 1;
                     return Ok(());
-                };
-                let (to, ldepth) = (lp.continue_to, lp.depth);
-                let put_back = lp.put_back.clone();
-                for _ in 0..(self.depth - ldepth).max(0) {
-                    self.emit(Op::Pop, 0, 0, span)?;
                 }
-                if let Some(pb) = put_back {
-                    let d = self.depth;
-                    self.depth = ldepth;
-                    self.put_back(&pb, true, span)?;
-                    self.depth = d;
-                }
-                self.emit(Op::Jump, 0, to as u32, span)?;
-                self.depth = saved + 1;
-                Ok(())
+                self.next_label = Some(label.clone());
+                self.expr(body)
             }
             ExprKind::Return(v) => {
                 let saved = self.depth;
@@ -1100,6 +1077,103 @@ impl<'c, 'a> Gen<'c, 'a> {
                 Ok(())
             }
         }
+    }
+
+    /// The loop a `break` or `continue` (to `label`, or the innermost) leaves.
+    fn target_loop(&mut self, label: Option<&str>, what: &str, span: Span) -> R<Option<usize>> {
+        let found = match label {
+            None => self.loops.len().checked_sub(1),
+            Some(l) => self
+                .loops
+                .iter()
+                .rposition(|lp| lp.label.as_deref() == Some(l)),
+        };
+        if found.is_none() {
+            let msg = match label {
+                None => format!("`{what}` outside of a loop"),
+                Some(l) => format!("`{what} '{l}` names no loop it is in"),
+            };
+            self.fail(&msg, span)?;
+        }
+        Ok(found)
+    }
+
+    /// `break` (`label`: `break 'label`), with the value `v`: the elements of the `&mut` loops
+    /// it leaves go back, the iterations of the inner `for` loops end.
+    fn break_to(&mut self, label: Option<&str>, v: Option<&ExprIr>, span: Span) -> R<()> {
+        let saved = self.depth;
+        let Some(at) = self.target_loop(label, "break", span)? else {
+            self.depth = saved + 1;
+            return Ok(());
+        };
+        let put_backs: Vec<_> = self.loops[at..]
+            .iter()
+            .rev()
+            .filter_map(|l| l.put_back.clone())
+            .collect();
+        for pb in put_backs {
+            self.put_back(&pb, false, span)?;
+        }
+        match v {
+            Some(v) => self.expr(v)?,
+            None => self.unit(span)?,
+        }
+        let inner_fors = self.loops[at + 1..]
+            .iter()
+            .filter(|l| l.kind == LoopKind::For)
+            .count();
+        for _ in 0..inner_fors {
+            self.emit(Op::IterEnd, 0, 0, span)?;
+        }
+        let (kind, ldepth) = (self.loops[at].kind, self.loops[at].depth);
+        if kind != LoopKind::Loop {
+            self.emit(Op::Pop, 0, 0, span)?;
+            self.emit(Op::Unit, 0, 0, span)?;
+        }
+        let drop = self.depth - ldepth - 1;
+        if drop > 0 {
+            self.emit(Op::Squash, 0, drop as u32, span)?;
+        }
+        let j = self.jump(Op::Jump, 0, span);
+        self.loops[at].breaks.push(j);
+        self.depth = saved + 1;
+        Ok(())
+    }
+
+    /// `continue` (`label`: `continue 'label`): the elements of the `&mut` loops it leaves go
+    /// back, the iterations of the inner `for` loops end, the loop moves to its next element.
+    fn continue_to(&mut self, label: Option<&str>, span: Span) -> R<()> {
+        let saved = self.depth;
+        let Some(at) = self.target_loop(label, "continue", span)? else {
+            self.depth = saved + 1;
+            return Ok(());
+        };
+        let (to, ldepth) = (self.loops[at].continue_to, self.loops[at].depth);
+        for _ in 0..(self.depth - ldepth).max(0) {
+            self.emit(Op::Pop, 0, 0, span)?;
+        }
+        let d = self.depth;
+        self.depth = ldepth;
+        let inner: Vec<_> = self.loops[at + 1..]
+            .iter()
+            .rev()
+            .map(|l| (l.kind, l.put_back.clone()))
+            .collect();
+        for (kind, pb) in inner {
+            if let Some(pb) = pb {
+                self.put_back(&pb, false, span)?;
+            }
+            if kind == LoopKind::For {
+                self.emit(Op::IterEnd, 0, 0, span)?;
+            }
+        }
+        if let Some(pb) = self.loops[at].put_back.clone() {
+            self.put_back(&pb, true, span)?;
+        }
+        self.depth = d;
+        self.emit(Op::Jump, 0, to as u32, span)?;
+        self.depth = saved + 1;
+        Ok(())
     }
 
     /// Puts the element of the `&mut` loop `pb` back (and moves to the next, `next`), compiled
@@ -1153,8 +1227,9 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn for_loop(&mut self, pat: &PatIr, iter: &ExprIr, body: &BlockIr, span: Span) -> R<()> {
+        let label = self.next_label.take();
         if let Some((place, enumerate)) = self.place_elements(iter) {
-            return self.for_place_loop(pat, place, enumerate, body, span);
+            return self.for_place_loop(pat, place, enumerate, body, label, span);
         }
         if let ExprKind::Range {
             from,
@@ -1187,6 +1262,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             continue_to: top,
             breaks: Vec::new(),
             put_back: None,
+            label,
         });
         self.scopes.push(Vec::new());
         match pat {
@@ -1281,6 +1357,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         place: &ExprIr,
         enumerate: bool,
         body: &BlockIr,
+        label: Option<String>,
         span: Span,
     ) -> R<()> {
         let (index_pat, elem) = match (pat, enumerate) {
@@ -1396,6 +1473,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 // The block below opens the element's scope.
                 scopes: self.scopes.len() + 1,
             })),
+            label,
         });
         let cond = e(ExprKind::Binary {
             op: BinOp::Lt,
