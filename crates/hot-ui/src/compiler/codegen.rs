@@ -142,6 +142,7 @@ struct Gen<'c, 'a> {
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
     param_mut_ref: Vec<bool>,
+    value_calls: Vec<Box<[Option<u16>]>>,
     first_param_slot: Option<u16>,
     /// Compiling the body of an `async` block: `.await` is allowed.
     is_async: bool,
@@ -218,6 +219,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: Vec::new(),
             capture_shared: Vec::new(),
             param_mut_ref: Vec::new(),
+            value_calls: Vec::new(),
             first_param_slot: None,
             is_async: false,
             scopes: Vec::new(),
@@ -269,6 +271,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: self.captures,
             capture_shared: self.capture_shared,
             param_mut_ref: self.param_mut_ref,
+            value_calls: self.value_calls,
             first_param_slot: self.first_param_slot,
             is_async: self.is_async,
             span: self.span,
@@ -1383,13 +1386,19 @@ impl<'c, 'a> Gen<'c, 'a> {
     fn call(&mut self, func: &ExprIr, args: &[ExprIr], span: Span) -> R<()> {
         let argc = self.argc(args.len(), span)?;
         let ExprKind::Path(segs) = &func.kind else {
-            for a in args {
-                self.expr(a)?;
-            }
+            // A closure value (`(s.on_edit)(&mut x)`): its `x: &mut T` parameters write back
+            // as a named closure's do.
+            let (arg_locals, places, _) = self.args(args, span)?;
             self.expr(func)?;
-            self.emit(Op::CallValue, argc, 0, span)?;
+            self.value_calls.push(arg_locals.into_boxed_slice());
+            let ix = (self.value_calls.len() - 1) as u32;
+            self.emit(Op::CallValue, argc, ix, span)?;
             self.depth -= i32::from(argc);
-            return self.after_call(span);
+            self.after_call(span)?;
+            for ix in places {
+                self.put_place(ix, true, span)?;
+            }
+            return Ok(());
         };
         let (arg_locals, places, muts) = self.args(args, span)?;
         let local = if segs.len() == 1 {

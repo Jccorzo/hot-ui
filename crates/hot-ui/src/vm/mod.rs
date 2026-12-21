@@ -1555,7 +1555,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             return self.fail(span, format!("cannot call {}", callee.kind_name()));
                         };
                         self.frames[fi].pc = pc;
-                        self.push_closure_frame(&c, a as usize, span, false, &[])?;
+                        let back = proto.value_calls.get(bx).map_or(&[][..], |b| &b[..]);
+                        self.push_closure_frame(&c, a as usize, span, false, back)?;
                         continue 'frames;
                     }
                     Op::CallMethod => {

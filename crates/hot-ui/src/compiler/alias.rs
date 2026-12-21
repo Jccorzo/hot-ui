@@ -24,6 +24,7 @@ use std::sync::Arc;
 use crate::diag::{BinOp, Span};
 use crate::fmtspec::{FmtPiece, FmtRef};
 use crate::ir::*;
+use crate::value::SOME_PAYLOAD;
 
 /// A name that is a `&mut`: the place it stands for, and whether handing the name to a call
 /// hands over the place (`&mut place`); a `&mut` parameter is passed as it is already.
@@ -265,7 +266,16 @@ fn split(pat: &PatIr, base: &ExprIr, all: bool, binds: &mut Binds) -> Result<Pat
         PatIr::Tuple(ps) => PatIr::Tuple(split_seq(ps, base, all, binds, field_step)?),
         PatIr::TupleStruct { path, elems } => PatIr::TupleStruct {
             path: path.clone(),
-            elems: split_seq(elems, base, all, binds, field_step)?,
+            elems: if is_some_path(path) && elems.len() == 1 {
+                vec![split(
+                    &elems[0],
+                    &field(base.clone(), SOME_PAYLOAD),
+                    all,
+                    binds,
+                )?]
+            } else {
+                split_seq(elems, base, all, binds, field_step)?
+            },
         },
         PatIr::Struct { path, fields } => PatIr::Struct {
             path: path.clone(),
@@ -339,6 +349,11 @@ fn split(pat: &PatIr, base: &ExprIr, all: bool, binds: &mut Binds) -> Result<Pat
         PatIr::Ref(inner) => PatIr::Ref(Box::new(split(inner, base, false, binds)?)),
         other => other.clone(),
     })
+}
+
+/// `Some` or `Option::Some`: its payload is in an `Option`, not a variant's fields.
+fn is_some_path(path: &[String]) -> bool {
+    matches!(path, [s] if s == "Some") || matches!(path, [o, s] if o == "Option" && s == "Some")
 }
 
 fn field_step(base: &ExprIr, i: usize) -> ExprIr {
@@ -598,7 +613,7 @@ impl Rw {
                 );
                 (call_method(r.clone(), "last", Vec::new()), index(r, last))
             }
-            ("as_mut", []) => (r.clone(), field(r, "0")),
+            ("as_mut", []) => (r.clone(), field(r, SOME_PAYLOAD)),
             _ => return None,
         };
         Some((hoists, at(value, span), payload))

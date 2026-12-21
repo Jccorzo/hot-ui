@@ -311,3 +311,25 @@ pub fn host_cl(U) -> i64 { let mut n = 0; ui.edit(|v: &mut i64| { *v += 10; }); 
         &[("cl", 3), ("cl_match", 6), ("method", 2), ("each", 5), ("stack", 300), ("host_cl", 1)],
     );
 }
+
+#[test]
+fn a_closure_value_writes_its_mut_parameters_back() {
+    ints(
+        &r#"
+fn make() -> impl Fn(&mut i64) { |v: &mut i64| *v += 100 }
+pub fn list(U) -> i64 { let mut x = 1; let fs = vec![|v: &mut i64| *v += 1]; (fs[0])(&mut x); (fs[0])(&mut x); x }
+pub fn made(U) -> i64 { let mut s = S::default(); make()(&mut s.n); let mut y = 0; let r = &mut y; make()(r); s.n + y }
+"#
+        .replace("U", U),
+        &[("list", 3), ("made", 200)],
+    );
+}
+
+#[test]
+fn guest_code_cannot_read_an_option_as_a_tuple() {
+    fails(
+        &format!("pub fn f({U}) -> i64 {{ let o = Some(1); o.0 }}"),
+        "f",
+        "unknown field `.0`",
+    );
+}

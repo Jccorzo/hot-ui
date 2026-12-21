@@ -530,8 +530,9 @@ impl HotVal {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get(i)),
-            // The value in a `Some`, as the field `0` of the variant.
-            HotVal::Opt(Some(v)) if name == "0" => Some(v),
+            // The value in a `Some`, for the engine's own places (guest code cannot write this
+            // name, so `opt.0` stays an error as in Rust).
+            HotVal::Opt(Some(v)) if name == SOME_PAYLOAD => Some(v),
             _ => None,
         }
     }
@@ -565,7 +566,7 @@ impl HotVal {
                 fields: EnumFields::Tuple(items),
                 ..
             } => name.parse::<usize>().ok().and_then(|i| items.get_mut(i)),
-            HotVal::Opt(Some(v)) if name == "0" => Some(v),
+            HotVal::Opt(Some(v)) if name == SOME_PAYLOAD => Some(v),
             _ => None,
         }
     }
@@ -834,6 +835,10 @@ impl OpaqueVal {
         }
     }
 }
+
+/// The member name the engine reads the value in a `Some` by (`HotVal::field`); not one
+/// guest code can write.
+pub(crate) const SOME_PAYLOAD: &str = "Some.0";
 
 /// A Rust value an interpreted view can read: props structs, their fields, keyed state.
 ///

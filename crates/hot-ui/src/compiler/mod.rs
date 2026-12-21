@@ -152,6 +152,9 @@ pub(crate) struct Proto {
     pub capture_shared: Vec<bool>,
     /// Functions: which parameters are `&mut` values written back to the caller.
     pub param_mut_ref: Vec<bool>,
+    /// The calls of a closure value ([`Op::CallValue`]): for each argument, the local a `&mut`
+    /// parameter writes back to.
+    pub value_calls: Vec<Box<[Option<u16>]>>,
     /// Closures: the slot of the first parameter when it is a plain name.
     pub first_param_slot: Option<u16>,
     /// The body of an `async` block (or `async fn`, or `async` closure): a value of it is a
