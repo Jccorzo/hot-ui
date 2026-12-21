@@ -1722,6 +1722,14 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             "clamp" => {
                 let lo = args.first().and_then(RtVal::as_f64).unwrap_or(f);
                 let hi = args.get(1).and_then(RtVal::as_f64).unwrap_or(f);
+                // `f64::clamp` panics unless `lo <= hi`, both numbers.
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return Err(Flow::Err(rt.diag(
+                        span,
+                        format!("`.clamp({lo}, {hi})`: the minimum must be at most the maximum, and neither NaN"),
+                        None,
+                    )));
+                }
                 return Ok(RtVal::Data(HotVal::Float(f.clamp(lo, hi))));
             }
             _ => {}

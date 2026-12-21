@@ -3897,6 +3897,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             (RtVal::Data(h), "__hot_default") if args.is_empty() => {
                 return self.default_like(h, span).map(RtVal::Data);
             }
+            (RtVal::Data(HotVal::Float(a)), "total_cmp") if args.len() == 1 => {
+                if let Some(HotVal::Float(b)) = args[0].as_hot() {
+                    return Ok(RtVal::Data(edit::ordering_val(a.total_cmp(b))));
+                }
+            }
             (RtVal::Data(a), "cmp" | "partial_cmp") if args.len() == 1 => {
                 if let Some(b) = args[0].as_hot() {
                     let a = a.clone();
@@ -4070,28 +4075,45 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let h = recv.as_hot().expect("a range is data");
         let (start, end, inclusive) = h.as_range().expect("a range");
         let (start, end) = (start.clone(), end.clone());
-        let before = |a: &HotVal, b: &HotVal| -> bool {
+        // `a < b` and `a <= b` as `PartialOrd` answers them: a NaN is neither.
+        let cmp = |a: &HotVal, b: &HotVal| -> Option<std::cmp::Ordering> {
             match (a.int_value(), b.int_value()) {
-                (Some(x), Some(y)) => x < y,
-                _ => a.as_float().unwrap_or(f64::NAN) < b.as_float().unwrap_or(f64::NAN),
+                (Some(x), Some(y)) => Some(x.cmp(&y)),
+                _ => a.as_float()?.partial_cmp(&b.as_float()?),
             }
         };
-        let within = |x: &HotVal| -> bool {
-            !before(x, &start) && (before(x, &end) || (inclusive && !before(&end, x)))
+        let lt = |a: &HotVal, b: &HotVal| cmp(a, b) == Some(std::cmp::Ordering::Less);
+        let le = |a: &HotVal, b: &HotVal| {
+            matches!(
+                cmp(a, b),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            )
         };
+        let float = matches!(start, HotVal::Float(_));
         match method {
             "start" if args.is_empty() => return Ok(RtVal::Data(start)),
             "end" if args.is_empty() => return Ok(RtVal::Data(end)),
             "clone" if args.is_empty() => return Ok(recv),
             "is_empty" if args.is_empty() => {
-                let empty = !(before(&start, &end) || (inclusive && !before(&end, &start)));
+                let empty = if inclusive {
+                    !le(&start, &end)
+                } else {
+                    !lt(&start, &end)
+                };
                 return Ok(RtVal::Data(HotVal::Bool(empty)));
             }
             "contains" if args.len() == 1 => {
-                let Some(x) = args[0].as_hot() else {
-                    return self.fail(span, "`.contains` expects a number");
+                let x = match args[0].as_hot() {
+                    Some(x @ HotVal::Float(_)) if float => x,
+                    Some(x) if !float && x.int_value().is_some() => x,
+                    _ => {
+                        let want = if float { "a float" } else { "an integer" };
+                        return self
+                            .fail(span, format!("`.contains()` of this range expects {want}"));
+                    }
                 };
-                return Ok(RtVal::Data(HotVal::Bool(within(x))));
+                let inside = le(&start, x) && if inclusive { le(x, &end) } else { lt(x, &end) };
+                return Ok(RtVal::Data(HotVal::Bool(inside)));
             }
             _ => {}
         }
@@ -4103,7 +4125,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         };
         let e = e + i128::from(inclusive);
         if method == "len" && args.is_empty() {
-            return Ok(RtVal::Data(rt::int_val((e - s).max(0))));
+            return match HotVal::from_i128((e - s).max(0)) {
+                Some(n) => Ok(RtVal::Data(n)),
+                None => self.fail(span, "the range is too long for its length to be a number"),
+            };
         }
         let list = self.range_list(s, e, span)?;
         self.method_at(RtVal::Data(list), method, args, turbofish, outside_ok, span)
@@ -4491,31 +4516,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     }
                 }
                 if method == "sort_by_key" {
-                    // Each comparison of keys is counted; once the run's operations are spent
-                    // the remaining comparisons answer at once and the run fails after the sort.
-                    let mut budget = u64::from(self.fuel);
-                    let mut out_of_ops = false;
-                    keyed.sort_by(|(a, _), (b, _)| {
-                        if out_of_ops {
-                            return std::cmp::Ordering::Equal;
-                        }
-                        match deep::partial_cmp(a, b, &mut budget) {
-                            Ok(o) => o.unwrap_or(std::cmp::Ordering::Equal),
-                            Err(deep::OutOfOps) => {
-                                out_of_ops = true;
-                                std::cmp::Ordering::Equal
-                            }
-                        }
-                    });
-                    self.walk_counted(span, |b| {
-                        *b = budget;
-                        if out_of_ops {
-                            Err(deep::OutOfOps)
-                        } else {
-                            Ok(())
-                        }
-                    })?;
-                    kept = keyed.into_iter().map(|(_, it)| it).collect();
+                    let (keys, items): (Vec<HotVal>, Vec<RtVal<B>>) = keyed.into_iter().unzip();
+                    let order = self.order_of(&keys, "sort_by_key", span)?;
+                    kept = edit::permute(items, &order);
                 }
                 let list = rt::pack_list(kept);
                 self.nest_rt(&list, 0, true, span)?;

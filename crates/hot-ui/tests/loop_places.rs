@@ -409,3 +409,51 @@ pub fn view(ui: &mut Ui, state: &mut State) -> i64 {
     let (out, _, _) = run(&e, "view");
     assert_eq!(out, HotVal::Int(1123));
 }
+
+#[test]
+fn sorting_and_ranges_never_panic_and_follow_rust() {
+    let e = engine(
+        r#"
+use std::cmp::Ordering;
+pub fn view(ui: &mut Ui, state: &mut State) -> String {
+    let mut f = vec![2.5, -1.0, 0.0 / 0.0, 1.0];
+    f.sort_by(|a, b| a.total_cmp(b));
+    let mut w: Vec<i64> = vec![5, 3, 9, 1];
+    w.sort_by(|_, _| Ordering::Less);
+    let mut k = vec![(2, "b"), (1, "a"), (2, "a")];
+    k.sort_by_key(|p| p.0);
+    let r = 0.0..=(0.0 / 0.0);
+    format!("{:?} {} {:?} {} {} {} {}", (f[1], f[2]), w.len(), k, r.contains(&1.0), (1..1).is_empty(), (2..=1).is_empty(), (0..=i64::MAX).len())
+}
+"#,
+    );
+    let (out, _, _) = run(&e, "view");
+    assert_eq!(
+        out,
+        HotVal::str("(-1.0, 1.0) 4 [(1, \"a\"), (2, \"b\"), (2, \"a\")] false true true 9223372036854775808")
+    );
+    for (src, want) in [
+        ("let mut v = vec![1.0, 0.5]; v.sort();", "total_cmp"),
+        (
+            "let mut v = vec![1, 2]; v.sort_by_key(|x| *x as f64 * 0.5);",
+            "total_cmp",
+        ),
+        ("let x = 1.0_f64.clamp(2.0, 1.0);", "at most the maximum"),
+        ("let n = (i64::MIN..=i64::MAX).len();", "too long"),
+        ("let b = (0..=3).contains(&1.5);", "expects an integer"),
+        (
+            "let mut v = vec![(1.0, 2)]; v.push((0.0 / 0.0, 1)); v.sort_by_key(|p| p.clone());",
+            "no order",
+        ),
+    ] {
+        let e = engine(&format!(
+            "pub fn view(ui: &mut Ui, state: &mut State) {{ {src} }}"
+        ));
+        let (out, _, _) = try_run(&e, "view");
+        let d = match out {
+            Err(d) => d,
+            Ok(v) => panic!("{src}: ok {v:?}"),
+        };
+        assert!(d.message.contains(want), "{src}: {d}");
+    }
+}

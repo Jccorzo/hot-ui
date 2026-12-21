@@ -109,7 +109,6 @@ fn fails(body: &str, f: &str, needle: &str) {
 
 const U: &str = "ui: &mut Ui, state: &mut State";
 
-
 /// Runs `f`; `Err(text)` when the run failed, panics with the host panic's message when the
 /// host panicked (which the engine promises never happens).
 fn outcome(e: &HotEngine, f: &str) -> Result<HotVal, String> {
@@ -155,7 +154,14 @@ pub fn closure_param(U) -> i64 { let mut x = 1; let r = &mut x; let mut f = |x: 
 pub fn for_var(U) -> i64 { let mut s = S { n: 0, xs: vec![] }; let n = &mut s.n; for s in vec![1, 2, 3] { *n += s; } s.n }
 pub fn param(U) -> i64 { let n = &mut state.count; let state = 5; *n += state; 0 }
 "#,
-        &[("block", 10), ("match_arm", 10), ("if_let", 7), ("closure_param", 11), ("for_var", 6), ("param", 0)],
+        &[
+            ("block", 10),
+            ("match_arm", 10),
+            ("if_let", 7),
+            ("closure_param", 11),
+            ("for_var", 6),
+            ("param", 0),
+        ],
     );
 }
 
@@ -205,7 +211,6 @@ pub fn root(U) -> i64 { let mut v = vec![1, 2, 3]; for x in v.iter_mut() { *x +=
 /// `sort_by` hands the guest's comparator to `slice::sort_by`, which panics ("does not
 /// correctly implement a total order") when the comparator is inconsistent.
 #[test]
-#[ignore = "review2: sort_by with an inconsistent comparator panics the host"]
 fn review2_sort_by_with_an_inconsistent_comparator_panics_the_host() {
     let e = engine(&r#"
 use std::cmp::Ordering;
@@ -217,7 +222,6 @@ pub fn f(U) -> i64 { let mut v: Vec<i64> = (0..21).map(|i| (i * 7919 + 31) % 97)
 /// `sort` compares floats with `partial_cmp(..).unwrap_or(Equal)`: NaN is "equal" to
 /// everything, which is not a total order, and `slice::sort_by` panics.
 #[test]
-#[ignore = "review2: sort of floats with NaN panics the host"]
 fn review2_sort_of_floats_with_nan_panics_the_host() {
     let e = engine(&r#"
 pub fn f(U) -> i64 { let mut v: Vec<f64> = Vec::new(); for i in 0..64 { if i % 3 == 0 { v.push(0.0 / 0.0); } else { v.push(((i * 37) % 23) as f64); } } v.sort(); v.len() as i64 }
@@ -228,7 +232,6 @@ pub fn f(U) -> i64 { let mut v: Vec<f64> = Vec::new(); for i in 0..64 { if i % 3
 /// `drain(a..=usize::MAX)`: `drain_bounds` adds 1 to the end without overflow checking; a
 /// debug build panics, a release build wraps to `drain(a..0)`.
 #[test]
-#[ignore = "review2: drain(0..=usize::MAX) overflows in the host"]
 fn review2_drain_to_usize_max_inclusive_overflows() {
     let e = engine(&"pub fn f(U) -> i64 { let mut a = vec![1, 2, 3]; let d: Vec<i64> = a.drain(0..=usize::MAX).collect(); d.len() as i64 }".replace("U", U));
     assert!(outcome(&e, "f").is_err(), "Rust panics on this range");

@@ -86,6 +86,50 @@ fn edit_vec<T>(v: &mut Vec<T>, e: &Edit) -> Result<Vec<T>, String> {
     })
 }
 
+/// The order (indexes of `items`) a stable merge sort by `cmp` puts them in. It ends whatever
+/// `cmp` answers (an inconsistent order gives some order, never a panic) and stops at `cmp`'s
+/// first error.
+pub(crate) fn sort_order<T, E>(
+    items: &[T],
+    cmp: &mut dyn FnMut(&T, &T) -> Result<Ordering, E>,
+) -> Result<Vec<usize>, E> {
+    let n = items.len();
+    let mut a: Vec<usize> = (0..n).collect();
+    let mut b = vec![0usize; n];
+    let mut width = 1usize;
+    while width < n {
+        let mut i = 0;
+        while i < n {
+            let mid = i.saturating_add(width).min(n);
+            let end = i.saturating_add(width.saturating_mul(2)).min(n);
+            let (mut l, mut r, mut k) = (i, mid, i);
+            while l < mid && r < end {
+                if cmp(&items[a[r]], &items[a[l]])? == Ordering::Less {
+                    b[k] = a[r];
+                    r += 1;
+                } else {
+                    b[k] = a[l];
+                    l += 1;
+                }
+                k += 1;
+            }
+            b[k..k + (mid - l)].copy_from_slice(&a[l..mid]);
+            k += mid - l;
+            b[k..k + (end - r)].copy_from_slice(&a[r..end]);
+            i = end;
+        }
+        std::mem::swap(&mut a, &mut b);
+        width = width.saturating_mul(2);
+    }
+    Ok(a)
+}
+
+/// `items` in `order` (a permutation of their indexes).
+pub(crate) fn permute<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order.iter().filter_map(|&i| slots[i].take()).collect()
+}
+
 /// The `Ordering` value guest code sees (`a.cmp(&b)`, `Ordering::Less`).
 pub(crate) fn ordering_val(o: Ordering) -> HotVal {
     HotVal::unit_variant(
@@ -352,7 +396,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let h = arg.as_hot().ok_or_else(bad)?;
         if let Some((s, e, inclusive)) = h.as_range() {
             let e = to_usize(e)?;
-            return Ok(Edit::Drain(to_usize(s)?, e + usize::from(inclusive)));
+            let e = e.checked_add(usize::from(inclusive)).ok_or_else(|| {
+                "range end index overflows: `..=usize::MAX` is not a range of indexes".to_string()
+            })?;
+            return Ok(Edit::Drain(to_usize(s)?, e));
         }
         Ok(Edit::Drain(to_usize(h)?, self.list_len(at)))
     }
@@ -434,80 +481,92 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         res.map(|()| RtVal::Data(HotVal::Unit))
     }
 
+    /// The order that sorts `keys` by their own order (`sort`, `sort_by_key`), each comparison
+    /// counted: as Rust, which wants `Ord`, floats are refused, and values with no order
+    /// between them are a diagnostic.
+    pub(super) fn order_of(
+        &mut self,
+        keys: &[HotVal],
+        method: &str,
+        span: Span,
+    ) -> EResult<Vec<usize>> {
+        if keys.iter().any(|k| matches!(k, HotVal::Float(_))) {
+            return self.fail(
+                span,
+                format!(
+                    "`.{method}()` needs a total order, which floats do not have: use \
+                     `.sort_by(|a, b| a.total_cmp(b))`"
+                ),
+            );
+        }
+        let mut budget = u64::from(self.fuel);
+        let res = sort_order(keys, &mut |a: &HotVal, b: &HotVal| match deep::partial_cmp(
+            a,
+            b,
+            &mut budget,
+        ) {
+            Ok(Some(o)) => Ok(o),
+            Ok(None) => Err(Some(format!(
+                "`.{method}()` cannot order {} and {}: they have no order between them",
+                a.type_name(),
+                b.type_name()
+            ))),
+            Err(deep::OutOfOps) => Err(None),
+        });
+        let res = self.walk_counted(span, |b| {
+            *b = budget;
+            match res {
+                Err(None) => Err(deep::OutOfOps),
+                other => Ok(other),
+            }
+        })?;
+        match res {
+            Ok(order) => Ok(order),
+            Err(m) => self.fail(span, m.unwrap_or_default()),
+        }
+    }
+
     /// `sort` (by the elements' order) or `sort_by` with the closure `by` (which returns an
-    /// `Ordering`); stable, as Rust's.
+    /// `Ordering`); stable, as Rust's. Whatever the closure answers the sort ends; it stops at
+    /// the closure's first error, the list as it was.
     fn sort_list(&mut self, at: usize, by: Option<RtVal<B>>, span: Span) -> EResult<RtVal<B>> {
         let method = if by.is_some() { "sort_by" } else { "sort" };
-        let mut items = self.take_data_list(at, method, span)?;
-        let mut failed: Option<Flow> = None;
-        match by {
-            None => {
-                let mut budget = u64::from(self.fuel);
-                let mut out_of_ops = false;
-                items.sort_by(|a, b| {
-                    if out_of_ops {
-                        return Ordering::Equal;
-                    }
-                    match deep::partial_cmp(a, b, &mut budget) {
-                        Ok(o) => o.unwrap_or(Ordering::Equal),
-                        Err(deep::OutOfOps) => {
-                            out_of_ops = true;
-                            Ordering::Equal
-                        }
-                    }
-                });
-                let res = self.walk_counted(span, |b| {
-                    *b = budget;
-                    if out_of_ops {
-                        Err(deep::OutOfOps)
-                    } else {
-                        Ok(())
-                    }
-                });
-                failed = res.err();
+        let items = self.take_data_list(at, method, span)?;
+        let order = match by {
+            None => self.order_of(&items, method, span),
+            Some(cl) => sort_order(&items, &mut |a: &HotVal, b: &HotVal| {
+                let Some(c) = cl.try_clone() else {
+                    return Err(Flow::Err(self.mk_diag(
+                        span,
+                        "`.sort_by()` closure must be callable repeatedly".to_string(),
+                        None,
+                    )));
+                };
+                let args = vec![RtVal::Data(a.clone()), RtVal::Data(b.clone())];
+                let r = self.call_rt_closure(c, args, span)?;
+                match r.as_hot().and_then(as_ordering) {
+                    Some(o) => Ok(o),
+                    None => Err(Flow::Err(self.mk_diag(
+                        span,
+                        format!(
+                            "`.sort_by()` closure must return an `Ordering`, got {}",
+                            r.kind_name()
+                        ),
+                        None,
+                    ))),
+                }
+            }),
+        };
+        match order {
+            Ok(order) => {
+                *self.stack[at].rt_mut() = RtVal::Data(HotVal::list(permute(items, &order)));
+                Ok(RtVal::Data(HotVal::Unit))
             }
-            Some(cl) => {
-                items.sort_by(|a, b| {
-                    if failed.is_some() {
-                        return Ordering::Equal;
-                    }
-                    let Some(c) = cl.try_clone() else {
-                        failed = Some(Flow::Err(self.mk_diag(
-                            span,
-                            "`.sort_by()` closure must be callable repeatedly".to_string(),
-                            None,
-                        )));
-                        return Ordering::Equal;
-                    };
-                    let args = vec![RtVal::Data(a.clone()), RtVal::Data(b.clone())];
-                    match self.call_rt_closure(c, args, span) {
-                        Ok(r) => match r.as_hot().and_then(as_ordering) {
-                            Some(o) => o,
-                            None => {
-                                failed = Some(Flow::Err(self.mk_diag(
-                                    span,
-                                    format!(
-                                        "`.sort_by()` closure must return an `Ordering`, got {}",
-                                        r.kind_name()
-                                    ),
-                                    None,
-                                )));
-                                Ordering::Equal
-                            }
-                        },
-                        Err(f) => {
-                            failed = Some(f);
-                            Ordering::Equal
-                        }
-                    }
-                });
+            Err(f) => {
+                // The list goes back as it was.
+                *self.stack[at].rt_mut() = RtVal::Data(HotVal::list(items));
+                Err(f)
             }
-        }
-        // The list goes back whether or not the sort finished.
-        *self.stack[at].rt_mut() = RtVal::Data(HotVal::list(items));
-        match failed {
-            Some(f) => Err(f),
-            None => Ok(RtVal::Data(HotVal::Unit)),
         }
     }
 
