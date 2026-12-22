@@ -402,6 +402,9 @@ pub(crate) struct MethodDesc {
     /// The local the receiver is (`m.bump()`, `(*m).bump()`), when it is one: a declared
     /// `&mut self` method writes its receiver back there.
     pub recv_local: Option<u16>,
+    /// The receiver is a value of its own (`s.clone().grow(1)`, `S::new().grow(1)`): what a
+    /// method changes in it is dropped with it, as in Rust.
+    pub recv_temp: bool,
     /// By its name and argument count, `Option::take`, `replace` or `insert`: on an `Option` it
     /// writes the option back to `recv_local`.
     pub option_edit: bool,

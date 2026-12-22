@@ -1771,7 +1771,10 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 Declared::Builtin => {}
                                 Declared::Method(m, p) => {
                                     let back = desc.mut_local.or(desc.recv_local);
-                                    if back.is_none() && p.param_mut_ref.first() == Some(&true) {
+                                    if back.is_none()
+                                        && !desc.recv_temp
+                                        && p.param_mut_ref.first() == Some(&true)
+                                    {
                                         let ty = h.type_name_declared().unwrap_or_default();
                                         return self.fail(
                                             span,
@@ -4446,7 +4449,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         base: usize,
         span: Span,
     ) -> EResult<RtVal<B>> {
-        let Some(slot) = desc.recv_local else {
+        let slot = desc.recv_local;
+        if slot.is_none() && !desc.recv_temp {
             return self.fail(
                 span,
                 format!(
@@ -4455,20 +4459,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     desc.name
                 ),
             );
-        };
-        let mut out = old;
-        let new = rt::pack_opt(args.into_iter().next().map(|v| {
-            if &*desc.name == "insert" {
-                if let Some(c) = v.try_clone() {
-                    out = c;
-                }
+        }
+        let arg = args.into_iter().next();
+        let out = match &arg {
+            // An element cannot be copied out: it is in the option.
+            Some(v) if &*desc.name == "insert" => {
+                v.try_clone().unwrap_or(RtVal::Data(HotVal::Unit))
             }
-            v
-        }));
+            _ => old,
+        };
+        let new = rt::pack_opt(arg);
         self.nest_rt(&new, 0, false, span)?;
-        match &mut self.stack[base + slot as usize] {
-            Slot::Cell(c) => *c.borrow_mut() = new,
-            at => *at = Slot::from_rt(new),
+        if let Some(slot) = slot {
+            match &mut self.stack[base + slot as usize] {
+                Slot::Cell(c) => *c.borrow_mut() = new,
+                at => *at = Slot::from_rt(new),
+            }
         }
         Ok(out)
     }

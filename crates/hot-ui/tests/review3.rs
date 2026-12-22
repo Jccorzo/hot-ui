@@ -392,3 +392,36 @@ pub fn pushed({U}) -> i64 {{ let mut v = vec![1.0, 2.0]; let k = Knob::new(&mut 
         assert!(msg.contains("changed length"), "{f}: {msg}");
     }
 }
+
+/// The place a method gives a `&mut` to, handed on, assigned and called on: `.get_mut(i)`,
+/// a part of a list, `&mut self` methods below a variable, the `Option` methods. The values
+/// are rustc's (`DIFF_PROBE`).
+#[test]
+fn a_place_a_method_returns_is_the_place() {
+    rust_ints(
+        r#"
+fn up(a: i64, r: &mut i64) { *r += a; }
+pub struct Bag { pub n: i64, pub xs: Vec<i64>, pub m: Option<i64> }
+impl Bag {
+    pub fn insert(&mut self, x: i64) -> bool { self.xs.push(x); true }
+    pub fn grow(&mut self, k: i64) -> i64 { self.n += k; self.n }
+}
+pub struct Hold { pub b: Bag, pub bs: Vec<Bag> }
+fn hold() -> Hold { Hold { b: Bag { n: 1, xs: vec![], m: Some(4) }, bs: vec![Bag { n: 2, xs: vec![], m: None }] } }
+pub fn handed(U) -> i64 { let mut v = vec![1, 2, 3]; let mut i = 0; up({ i += 1; 10 }, v.get_mut(i).unwrap()); up(100, v.last_mut().unwrap()); let mut o = Some(5); up(1, o.as_mut().unwrap()); v[0] * 1000000 + v[1] * 1000 + v[2] + o.unwrap() }
+pub fn order(U) -> i64 { let mut v = vec![0, 0, 0]; let mut i = 0; *v.get_mut(i).unwrap() += { i += 1; 5 }; v[0] * 100 + v[1] * 10 + i as i64 }
+pub fn slices(U) -> i64 { let mut v = vec![1, 2, 3, 4]; up(10, &mut v[1..3][1]); v[2..][1] *= 5; if let Some(x) = v[..2].last_mut() { *x = 7; } v[0] * 1000 + v[1] * 100 + v[2] * 10 + v[3] }
+pub fn receivers(U) -> i64 { let mut h = hold(); let a = h.b.grow(3); h.bs[0].grow(5); let mut f = || h.b.grow(1); f(); f(); let t = h.bs[0].grow(0); a * 10000 + h.b.n * 100 + t }
+pub fn declared_insert_wins(U) -> i64 { let mut h = hold(); h.b.insert(6); h.bs[0].insert(7); h.b.xs[0] * 10 + h.bs[0].xs[0] }
+pub fn taken(U) -> i64 { let mut h = hold(); let t = h.b.m.take().unwrap_or(0); let gone = h.b.m.is_none(); *h.b.m.get_or_insert(20) += 1; let old = h.b.m.replace(3).unwrap_or(0); if gone { t * 1000 + old * 10 + h.b.m.unwrap_or(0) } else { 0 } }
+"#,
+        &[
+            ("handed", 1012109),
+            ("order", 51),
+            ("slices", 1850),
+            ("receivers", 40607),
+            ("declared_insert_wins", 67),
+            ("taken", 4213),
+        ],
+    );
+}

@@ -641,6 +641,23 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
     }
 
+    /// Whether `e` surely makes a value of its own, not one a reference reaches (which
+    /// `.unwrap()`, `.next()` or a closure may give).
+    fn is_temp(&self, e: &ExprIr) -> bool {
+        match &e.kind {
+            ExprKind::Struct { .. } => true,
+            ExprKind::Call { func, .. } => match &func.kind {
+                ExprKind::Path(p) => p.len() > 1 || self.local(&p[0]).is_none(),
+                _ => false,
+            },
+            ExprKind::MethodCall { method, args, .. } => {
+                matches!(method.as_str(), "clone" | "to_owned")
+                    || is_option_edit(method, args.len()) && method != "insert"
+            }
+            _ => false,
+        }
+    }
+
     /// Whether some module declares an associated function `method` (it may be called as a
     /// method on a declared type).
     fn may_be_declared(&self, method: &str) -> bool {
@@ -1894,7 +1911,8 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
         let (arg_locals, places, muts) = self.args(args, span)?;
         self.mut_wrap(argc, muts, span)?;
-        self.emit_method(
+        let temp = self.is_temp(recv);
+        let desc = self.emit_method(
             method,
             turbofish,
             argc,
@@ -1903,6 +1921,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             &arg_locals,
             span,
         )?;
+        self.methods[desc as usize].recv_temp = temp;
         for ix in places {
             self.put_place(ix, true, span)?;
         }
@@ -2058,6 +2077,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             turbofish: turbofish.map(Rc::from),
             mut_local,
             recv_local,
+            recv_temp: false,
             option_edit: is_option_edit(method, argc as usize),
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
             back,
