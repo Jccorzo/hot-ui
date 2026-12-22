@@ -408,7 +408,37 @@ struct Pending {
 /// One step of a [`Pending`] place.
 enum Step {
     Field(Rc<str>),
-    Index(usize),
+    /// An element, and the length of its list when the place was handed over (`usize::MAX`
+    /// when unknown): a list that has changed length since (Rust forbids it while the place
+    /// lives) is not written, rather than the element now at that index.
+    Index(usize, usize),
+}
+
+/// The lengths of the lists along `steps` from the value in `slot`, as they are now.
+fn note_lens<B: UiBackend>(slot: &Slot<B>, steps: &mut [Step]) {
+    fn walk(mut cur: Option<&HotVal>, steps: &mut [Step]) {
+        for step in steps {
+            cur = match step {
+                Step::Field(name) => cur.and_then(|v| v.field(name)),
+                Step::Index(i, len) => match cur {
+                    Some(HotVal::List(items)) => {
+                        *len = items.len();
+                        items.get(*i)
+                    }
+                    _ => None,
+                },
+            };
+        }
+    }
+    match slot {
+        Slot::Data(h) => walk(Some(h), steps),
+        Slot::Cell(c) => {
+            if let Ok(b) = c.try_borrow() {
+                walk(b.as_hot(), steps)
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Writes `v` at `steps` below the value of a local held in `slot` (through its cell when it
@@ -441,9 +471,16 @@ fn write_local<B: UiBackend>(slot: &mut Slot<B>, steps: &[Step], v: HotVal) -> R
                 cur.field_mut(name)
                     .ok_or_else(|| format!("unknown field `.{name}` on {ty}"))?
             }
-            Step::Index(i) => match cur {
+            Step::Index(i, was) => match cur {
                 HotVal::List(items) => {
                     let len = items.len();
+                    if *was != usize::MAX && *was != len {
+                        return Err(format!(
+                            "a `&mut` place into a list (element {i}) was written after the \
+                             list changed length ({was} to {len} elements): Rust forbids \
+                             changing a list while a place into it lives"
+                        ));
+                    }
                     nest::list_mut(items)
                         .get_mut(*i)
                         .ok_or_else(|| format!("index {i} out of bounds (len {len})"))?
@@ -2687,6 +2724,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     /// their slots), then `then`.
     fn place_steps(&self, pd: &PlaceDesc, base: usize, then: Vec<Step>) -> Box<[Step]> {
         let mut steps = Vec::with_capacity(pd.steps.len() + then.len());
+        let own = pd.steps.len();
         for step in pd.steps.iter() {
             steps.push(match step {
                 PlaceStep::Field(name, _) => Step::Field(name.clone()),
@@ -2698,9 +2736,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Step::Index(
                         ix.and_then(|i| usize::try_from(i).ok())
                             .unwrap_or(usize::MAX),
+                        usize::MAX,
                     )
                 }
             });
+        }
+        if let Some(slot) = self.stack.get(base + pd.root as usize) {
+            note_lens(slot, &mut steps[..own]);
         }
         steps.extend(then);
         steps.into_boxed_slice()
