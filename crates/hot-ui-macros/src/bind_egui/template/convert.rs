@@ -164,156 +164,163 @@ pub fn hot_arg<S: ArgSource + ?Sized, T>(
         .ok_or_else(|| hot_arg_error(args, call, i, what))
 }
 
-// Numbers. Every `f32` reader refuses NaN and numbers past `HOT_MAX_F32` (1e9), and refuses
-// `+inf` unless its name says `_or_inf` (egui reads `f32::INFINITY` as "no limit" for a
-// maximum size or a desired width); the `f64` readers refuse NaN and the infinities:
-// egui `debug_assert!`s on non-finite numbers in many places, and a debug build is the dev
-// loop. A number with a domain has a reader that checks it: `hot_extent` (`>= 0`), `hot_unit`
-// (`0.0..=1.0`), `hot_text_size`, `hot_size2` and the ranges (`places.rs`).
+// Numbers. A reader refuses exactly the numbers that make egui panic (its `debug_assert!`s,
+// in a debug build: the dev loop) for the parameter it reads, and accepts everything else as
+// compiled egui does: negative spacing, opacities above 1 (egui clamps them), `f32::INFINITY`
+// as "no limit", NaN where egui ignores it.
+//
+// The domains (`HotNum`) were measured on egui 0.38.1, compiled, in a debug build: each
+// parameter fed values from `-inf` to `inf` (and bisected to the edge) in each layout
+// direction, followed by a label and a button. Where the edge depends on state that is only
+// known later (which axes a `ScrollArea` scrolls, the parent's layout) the node checks it at
+// `show` instead. Not refused: a finite size or position so large that later content
+// overflows (text placed past 2^31 points overflows egui's glyph atlas; sums of sizes near
+// `f32::MAX` overflow to infinity). That depends on what is drawn after it and on how
+// positions add up, so no rule on the value alone is exact; compiled egui panics there too.
+// Tests: `tests/sweep.rs` (no refused-by-egui value reaches egui) and `tests/accepts.rs`
+// (compiled and interpreted accept the same values and draw the same).
 
-/// The largest magnitude of an `f32` the bridge hands egui: a coordinate, a size, an offset.
-/// egui adds and subtracts them (a position plus a size, an offset times a factor), and near
-/// `f32::MAX` that overflows to an infinity and then to NaN, which egui asserts on.
-pub const HOT_MAX_F32: f32 = 1e9;
+/// `f32::MAX / 32`: the largest position egui places a window, area or popup at, and the
+/// largest scroll offset on an axis that does not scroll.
+pub const HOT_MAX_COORD: f32 = f32::MAX / 32.0;
 
-/// `h` as an `f32` between `-HOT_MAX_F32` and `HOT_MAX_F32` (an integer or a float).
-pub fn hot_to_f32(h: &hot_ui::HotVal) -> ::std::option::Option<f32> {
-    h.as_float()
-        .map(|f| f as f32)
-        .filter(|f| f.abs() <= HOT_MAX_F32)
+/// The domain of a numeric parameter: which numbers egui takes there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotNum {
+    /// Any number, NaN and the infinities included.
+    Any,
+    /// Not NaN (`add_space`, scroll offsets, `Grid::min_col_width`).
+    NotNan,
+    /// Finite (a frame's stroke width).
+    Finite,
+    /// `>= 0`, `f32::INFINITY` included (`set_width`, `allocate_space`, `Spinner::size`).
+    Extent,
+    /// Not NaN, at most `f32::MAX / 32`, any negative number (positions, anchors).
+    Coord,
+    /// A popup's gap: [`HotNum::Coord`], not `-inf`.
+    Gap,
+    /// Not below `-f32::MAX / 32` (NaN taken: default sizes of windows and areas).
+    AtLeast32,
+    /// Not `-inf` (`Window::default_height`, a panel's sizes).
+    NotNegInf,
+    /// Finite and `>= 0` (colour factors: egui asserts so; above 1 brightens).
+    Factor,
+    /// Between `-2^31` and `2^31` (`extra_letter_spacing`: egui converts it to an integer).
+    LetterSpacing,
 }
 
-/// [`hot_to_f32`], or `+inf`.
-pub fn hot_to_f32_or_inf(h: &hot_ui::HotVal) -> ::std::option::Option<f32> {
-    h.as_float()
-        .map(|f| f as f32)
-        .filter(|f| f.abs() <= HOT_MAX_F32 || *f == f32::INFINITY)
+impl HotNum {
+    /// Whether egui takes `f` here.
+    pub fn ok(self, f: f32) -> bool {
+        match self {
+            HotNum::Any => true,
+            HotNum::NotNan => !f.is_nan(),
+            HotNum::Finite => f.is_finite(),
+            HotNum::Extent => f >= 0.0,
+            HotNum::Coord => f <= HOT_MAX_COORD,
+            HotNum::Gap => f <= HOT_MAX_COORD && f != f32::NEG_INFINITY,
+            HotNum::AtLeast32 => !(f < -HOT_MAX_COORD),
+            HotNum::NotNegInf => f != f32::NEG_INFINITY,
+            HotNum::Factor => f.is_finite() && f >= 0.0,
+            HotNum::LetterSpacing => !(f.abs() >= 2_147_483_648.0),
+        }
+    }
+
+    /// The domain, for messages.
+    pub fn what(self) -> &'static str {
+        match self {
+            HotNum::Any => "a number",
+            HotNum::NotNan => "a number (not NaN)",
+            HotNum::Finite => "a finite number",
+            HotNum::Extent => "a size (a number >= 0, or `f32::INFINITY`)",
+            HotNum::Coord => "a coordinate (a number up to `f32::MAX / 32`, not NaN)",
+            HotNum::Gap => "a gap (a number up to `f32::MAX / 32`, not NaN or -inf)",
+            HotNum::AtLeast32 => "a number from `-f32::MAX / 32` up",
+            HotNum::NotNegInf => "a number (not -inf)",
+            HotNum::Factor => "a factor (a finite number >= 0)",
+            HotNum::LetterSpacing => "a spacing between -2^31 and 2^31",
+        }
+    }
 }
 
-/// Whether both parts of `v` are within [`HOT_MAX_F32`].
-fn hot_vec_ok(x: f32, y: f32) -> bool {
-    x.abs() <= HOT_MAX_F32 && y.abs() <= HOT_MAX_F32
+/// An `f32` argument (an integer or a float) in `domain`.
+pub fn hot_num<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+    domain: HotNum,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, domain.what(), |h| {
+        h.as_float().map(|f| f as f32).filter(|f| domain.ok(*f))
+    })
 }
 
-/// Any number as an `f32`, NaN and the infinities included: for a value that is only data
-/// (`vec2(..)`, `Rect::from_min_max(..)`), checked where it reaches egui, as compiled code
-/// may build `vec2(f32::INFINITY, f32::INFINITY)` for a maximum size.
+/// A `Vec2` argument (a `Vec2` or a pair of numbers), both parts in `domain`.
+pub fn hot_num2<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+    domain: HotNum,
+) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
+    let what = match domain {
+        HotNum::Any => ::std::string::String::from("a Vec2"),
+        d => format!("a Vec2, each part {}", d.what()),
+    };
+    hot_arg(args, call, i, &what, |h| {
+        hot_to_vec2_any(h).filter(|v| domain.ok(v.x) && domain.ok(v.y))
+    })
+}
+
+/// A `Pos2` argument (a `Pos2` or a pair of numbers), both parts in `domain`.
+pub fn hot_pos<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+    domain: HotNum,
+) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
+    let what = match domain {
+        HotNum::Any => ::std::string::String::from("a Pos2"),
+        d => format!("a Pos2, each part {}", d.what()),
+    };
+    hot_arg(args, call, i, &what, |h| {
+        hot_to_pos2_any(h).filter(|p| domain.ok(p.x) && domain.ok(p.y))
+    })
+}
+
+/// Any number as an `f32` (for values that are only data: `vec2(..)`, `Rect::from_min_max`).
 pub fn hot_f32_any<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a number", |h| h.as_float().map(|f| f as f32))
+    hot_num(args, call, i, HotNum::Any)
 }
 
-/// `impl Into<Pos2>` with any parts (checked by the caller).
-pub fn hot_pos2_any<S: ArgSource + ?Sized>(
+/// Any number as an `f64`.
+pub fn hot_f64_any<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
-) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
-    hot_arg(args, call, i, "a Pos2", |h| match h.downcast_opaque::<__egui::Pos2>() {
-        ::std::option::Option::Some(p) => ::std::option::Option::Some(*p),
-        ::std::option::Option::None => hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y)),
-    })
+) -> ::std::result::Result<f64, ::std::string::String> {
+    hot_arg(args, call, i, "a number", |h| h.as_float())
 }
 
-/// `impl Into<Vec2>` with any parts (checked by the caller).
+/// A `Vec2` with any parts.
 pub fn hot_vec2_any<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(args, call, i, "a Vec2", hot_to_vec2_any)
+    hot_num2(args, call, i, HotNum::Any)
 }
 
-/// An `f32` argument (an integer or a float) between -1e9 and 1e9.
-pub fn hot_f32<S: ArgSource + ?Sized>(
+/// A `Pos2` with any parts.
+pub fn hot_pos2_any<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
-) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a number between -1e9 and 1e9", hot_to_f32)
-}
-
-/// A finite `f64` argument.
-pub fn hot_f64<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<f64, ::std::string::String> {
-    hot_arg(args, call, i, "a finite number", |h| {
-        h.as_float().filter(|f| f.is_finite())
-    })
-}
-
-/// A width or height (egui asserts on a negative one): a finite number `>= 0`.
-pub fn hot_extent<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a size (a number from 0 to 1e9)", |h| {
-        hot_to_f32(h).filter(|f| *f >= 0.0)
-    })
-}
-
-/// A maximum width or height: a number `>= 0`, or `f32::INFINITY` for no limit.
-pub fn hot_extent_or_inf<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(
-        args,
-        call,
-        i,
-        "a size (a number from 0 to 1e9, or `f32::INFINITY`)",
-        |h| hot_to_f32_or_inf(h).filter(|f| *f >= 0.0),
-    )
-}
-
-/// An opacity or a factor of `0.0..=1.0` (egui asserts it is in there).
-pub fn hot_unit<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a number from 0.0 to 1.0", |h| {
-        hot_to_f32(h).filter(|f| (0.0..=1.0).contains(f))
-    })
-}
-
-/// A size (egui asserts on a negative one): a finite `Vec2` with both parts `>= 0`.
-pub fn hot_size2<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(args, call, i, "a size (a Vec2 with both parts from 0 to 1e9)", |h| {
-        hot_to_vec2(h).filter(|v| v.x >= 0.0 && v.y >= 0.0)
-    })
-}
-
-/// A maximum size: a `Vec2` with both parts `>= 0`, each finite or `f32::INFINITY`.
-pub fn hot_size2_or_inf<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(
-        args,
-        call,
-        i,
-        "a size (a Vec2 with both parts from 0 to 1e9, or `f32::INFINITY`)",
-        |h| {
-            hot_to_vec2_any(h).filter(|v| {
-                [v.x, v.y]
-                    .iter()
-                    .all(|f| *f >= 0.0 && (*f <= HOT_MAX_F32 || *f == f32::INFINITY))
-            })
-        },
-    )
+) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
+    hot_pos(args, call, i, HotNum::Any)
 }
 
 /// A number of decimals of a `DragValue` or `Slider` (egui asserts it is below 100).
@@ -329,25 +336,27 @@ pub fn hot_decimals<S: ArgSource + ?Sized>(
     })
 }
 
-/// The largest grid row or column index the bridge passes to egui: a grid keeps a size per
-/// row, so `Grid::start_row(n)` allocates `n` of them.
-pub const HOT_MAX_GRID_INDEX: usize = 1 << 16;
+/// The largest `Grid::start_row`: egui allocates a row's state for every row before it
+/// (linear time and memory; 1e7 rows take half a second a frame in a debug build, 1e9 run out of
+/// memory).
+pub const HOT_MAX_GRID_ROW: usize = 1 << 22;
 
-/// A grid row or column count or index, at most [`HOT_MAX_GRID_INDEX`].
-pub fn hot_grid_index<S: ArgSource + ?Sized>(
+/// A grid's first row number, at most [`HOT_MAX_GRID_ROW`].
+pub fn hot_grid_row<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<usize, ::std::string::String> {
-    hot_arg(args, call, i, "a row or column number (0 to 65536)", |h| {
+    hot_arg(args, call, i, "a row number (0 to 4194304)", |h| {
         h.as_int()
             .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n <= HOT_MAX_GRID_INDEX)
+            .filter(|n| *n <= HOT_MAX_GRID_ROW)
     })
 }
 
-/// The longest list `ComboBox::show_index` shows: egui makes one row per index, each time the
-/// popup is open.
+/// The longest list `ComboBox::show_index` shows: egui lays out one row per index on every
+/// frame the popup is open, in linear time (about 3 s a frame at this length in a debug build;
+/// compiled egui takes longer lists, only slower). A limit against a hang, not an egui panic.
 pub const HOT_MAX_LIST_LEN: usize = 1 << 16;
 
 /// A list length, at most [`HOT_MAX_LIST_LEN`].
@@ -364,8 +373,10 @@ pub fn hot_list_len<S: ArgSource + ?Sized>(
 }
 
 /// The largest text size the bridge passes to egui, in points. egui asserts on a size of 0 or
-/// below, and rasterizes a glyph of the size asked: far past this, one label takes gigabytes.
-pub const HOT_MAX_TEXT_SIZE: f32 = 2048.0;
+/// below and on NaN, and rasterizes a glyph of the size asked, in memory growing with the
+/// square of the size: 4096 takes under two seconds for the first frame in a debug build,
+/// 65536 runs out of memory, and 1e9 panics.
+pub const HOT_MAX_TEXT_SIZE: f32 = 4096.0;
 
 /// A text size: a number above 0 and at most [`HOT_MAX_TEXT_SIZE`].
 pub fn hot_text_size<S: ArgSource + ?Sized>(
@@ -373,7 +384,7 @@ pub fn hot_text_size<S: ArgSource + ?Sized>(
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a text size (above 0, at most 2048)", |h| {
+    hot_arg(args, call, i, "a text size (above 0, at most 4096)", |h| {
         h.as_float()
             .map(|f| f as f32)
             .filter(|f| *f > 0.0 && *f <= HOT_MAX_TEXT_SIZE)
@@ -531,36 +542,12 @@ pub fn hot_to_vec2_any(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2
     hot_float_pair(h).map(|(x, y)| __egui::vec2(x, y))
 }
 
-/// `impl Into<Vec2>`: a `Vec2`, or a pair of numbers; both parts within [`HOT_MAX_F32`].
-pub fn hot_to_vec2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2> {
-    hot_to_vec2_any(h).filter(|v| hot_vec_ok(v.x, v.y))
-}
-
-/// A `Vec2` argument.
-pub fn hot_vec2<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(args, call, i, "a Vec2 (both parts between -1e9 and 1e9)", hot_to_vec2)
-}
-
-/// `impl Into<Pos2>`: a `Pos2`, or a pair of numbers; both parts within [`HOT_MAX_F32`].
-pub fn hot_to_pos2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Pos2> {
-    let p = match h.downcast_opaque::<__egui::Pos2>() {
-        ::std::option::Option::Some(p) => *p,
-        ::std::option::Option::None => hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y))?,
-    };
-    ::std::option::Option::Some(p).filter(|p| hot_vec_ok(p.x, p.y))
-}
-
-/// A `Pos2` argument.
-pub fn hot_pos2<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
-    hot_arg(args, call, i, "a Pos2 (both parts between -1e9 and 1e9)", hot_to_pos2)
+/// `impl Into<Pos2>` with any parts (checked by the caller).
+pub fn hot_to_pos2_any(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Pos2> {
+    match h.downcast_opaque::<__egui::Pos2>() {
+        ::std::option::Option::Some(p) => ::std::option::Option::Some(*p),
+        ::std::option::Option::None => hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y)),
+    }
 }
 
 /// A `Color32` argument.
@@ -574,15 +561,15 @@ pub fn hot_color<S: ArgSource + ?Sized>(
     })
 }
 
-/// `impl Into<Stroke>`: a `Stroke`, or `(width, color)`; the width from 0 to 1e9.
+/// `impl Into<Stroke>`: a `Stroke`, or `(width, color)`, any width (checked by the caller).
 pub fn hot_to_stroke(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Stroke> {
     if let ::std::option::Option::Some(s) = h.downcast_opaque::<__egui::Stroke>() {
-        return ::std::option::Option::Some(*s).filter(|s| (0.0..=HOT_MAX_F32).contains(&s.width));
+        return ::std::option::Option::Some(*s);
     }
     match h {
         hot_ui::HotVal::Tuple(t) => match &t[..] {
             [w, c] => ::std::option::Option::Some(__egui::Stroke::new(
-                hot_to_f32(w).filter(|w| *w >= 0.0)?,
+                w.as_float()? as f32,
                 *c.downcast_opaque::<__egui::Color32>()?,
             )),
             _ => ::std::option::Option::None,
@@ -591,31 +578,26 @@ pub fn hot_to_stroke(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Stroke
     }
 }
 
-/// A `Stroke` argument.
+/// A `Stroke` argument whose width is in `domain`.
 pub fn hot_stroke<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
+    domain: HotNum,
 ) -> ::std::result::Result<__egui::Stroke, ::std::string::String> {
-    hot_arg(
-        args,
-        call,
-        i,
-        "a Stroke or (width, Color32), the width from 0 to 1e9",
-        hot_to_stroke,
-    )
+    let what = format!("a Stroke or (width, Color32), the width {}", domain.what());
+    hot_arg(args, call, i, &what, |h| {
+        hot_to_stroke(h).filter(|s| domain.ok(s.width))
+    })
 }
 
 /// `impl Into<Margin>`: a `Margin`, an integer (`i8`), a float or a `Vec2`.
 pub fn hot_to_margin(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Margin> {
     match h {
         hot_ui::HotVal::Int(n) => i8::try_from(*n).ok().map(__egui::Margin::from),
-        hot_ui::HotVal::Float(f) if f.is_finite() => {
-            ::std::option::Option::Some(__egui::Margin::from(*f as f32))
-        }
+        hot_ui::HotVal::Float(f) => ::std::option::Option::Some(__egui::Margin::from(*f as f32)),
         hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::Margin>().copied().or_else(|| {
             o.downcast_ref::<__egui::Vec2>()
-                .filter(|v| v.is_finite())
                 .map(|v| __egui::Margin::from(*v))
         }),
         _ => ::std::option::Option::None,
@@ -635,7 +617,7 @@ pub fn hot_margin<S: ArgSource + ?Sized>(
 pub fn hot_to_corner_radius(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::CornerRadius> {
     match h {
         hot_ui::HotVal::Int(n) => u8::try_from(*n).ok().map(__egui::CornerRadius::from),
-        hot_ui::HotVal::Float(f) if f.is_finite() => {
+        hot_ui::HotVal::Float(f) => {
             ::std::option::Option::Some(__egui::CornerRadius::from(*f as f32))
         }
         hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::CornerRadius>().copied(),

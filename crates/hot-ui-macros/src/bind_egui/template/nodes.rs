@@ -34,11 +34,11 @@ pub enum NodeKind {
     /// `Frame::new()` and friends.
     Frame(__egui::Frame),
     /// `ScrollArea::vertical()` and friends.
-    ScrollArea(__egui::ScrollArea),
+    ScrollArea(HotScrollArea),
     /// `CollapsingHeader::new(..)`.
     CollapsingHeader(__egui::CollapsingHeader<'static>),
     /// `Grid::new(..)`.
-    Grid(__egui::Grid),
+    Grid(HotGrid),
     /// `Checkbox::new(&mut on, ..)`.
     Checkbox(HotCheckbox),
     /// `Slider::new(&mut v, range)`.
