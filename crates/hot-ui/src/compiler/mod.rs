@@ -153,6 +153,8 @@ pub(crate) struct Proto {
     /// Closures: for each capture it copies, whether the closure keeps its copy in a cell of
     /// its own, so what a call changes (a `move` closure's counter) is there on the next call.
     pub capture_owned: Vec<bool>,
+    /// A `move` closure: copying the closure copies what it captured with it.
+    pub moves: bool,
     /// Closures: for each capture, whether it is a capture of a local that is a place when its
     /// call gave one (an untyped closure parameter): shared with the enclosing frame when it is.
     pub capture_maybe: Vec<bool>,
@@ -161,6 +163,9 @@ pub(crate) struct Proto {
     /// The calls of a closure value ([`Op::CallValue`]): for each argument, the local a `&mut`
     /// parameter writes back to.
     pub value_calls: Vec<Box<[Option<u16>]>>,
+    /// The values [`crate::vm::op::Op::IsBuiltin`] looks at: a local, and the fields (`[]` for
+    /// a list element) below it.
+    pub probes: Vec<(u16, Box<[Rc<str>]>)>,
     /// Closures: the slot of the first parameter when it is a plain name.
     pub first_param_slot: Option<u16>,
     /// The body of an `async` block (or `async fn`, or `async` closure): a value of it is a

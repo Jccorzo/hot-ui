@@ -1,5 +1,5 @@
 # Cases rustc rejected at the last regeneration, by first error.
-# generated 24621, kept 16619, rejected 8002
+# generated 24693, kept 16691, rejected 8002
 # feasible dimension pairs 11021, uncovered by kept cases 384
 # uncovered: target=local op=OptOpt.none
 # uncovered: target=local op=Vec.extend

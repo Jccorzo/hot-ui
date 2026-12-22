@@ -28,6 +28,9 @@ pub(crate) struct ModuleCtx<'a> {
     pub file: &'a Path,
     /// The module's name among the declared types, when the module has declared types.
     pub types: Option<(&'a TypeRegistry, &'a str)>,
+    /// Whether some module of the engine declares an associated function of this name (which may
+    /// be called as a method on a value of a declared type).
+    pub declared: &'a dyn Fn(&str) -> bool,
 }
 
 /// Compiles a function of the module.
@@ -60,7 +63,7 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
         .copied()
         .chain(closure_names.iter().map(String::as_str))
         .collect();
-    g.cells = Rc::new(shared_locals(&body, &refs));
+    g.cells = Rc::new(shared_locals(&body, &refs, ctx.declared));
     g.flush_calls = hands_out_places(&body) || passes_on(&body, &mut_names);
     g.scopes.push(Vec::new());
     for p in &ir.params {
@@ -88,7 +91,7 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
 /// Compiles a const initializer as a function without parameters.
 pub(crate) fn compile_const(ctx: &ModuleCtx<'_>, key: &str, expr: &ExprIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(key), expr.span);
-    g.cells = Rc::new(shared_locals(expr, &[]));
+    g.cells = Rc::new(shared_locals(expr, &[], ctx.declared));
     g.flush_calls = hands_out_places(expr);
     g.scopes.push(Vec::new());
     g.expr(expr)?;
@@ -125,6 +128,20 @@ struct PutBack {
 }
 
 type Binding = (String, u16, Option<Rc<StructShape>>);
+
+/// How the read of a variable, a field or an element takes a closure value that has state of its
+/// own (a `move` closure's counter): the `a` operand of the read's instruction.
+#[derive(Clone, Copy, Default)]
+#[repr(u8)]
+pub(crate) enum Taken {
+    /// As a value: a copy, with a copy of the state (`let b = a`, `run(a)`).
+    #[default]
+    Value,
+    /// By reference (`&mut a`): the same state, also when the reference is passed on.
+    Ref,
+    /// Where it is (`v[0]()`, the receiver of a method, the base of a field).
+    Place,
+}
 
 struct Gen<'c, 'a> {
     ctx: &'c ModuleCtx<'a>,
@@ -173,8 +190,12 @@ struct Gen<'c, 'a> {
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
     capture_owned: Vec<bool>,
+    moves: bool,
+    /// How the next variable, field or element read takes a closure value (see [`Taken`]).
+    taken: Taken,
     param_mut_ref: Vec<bool>,
     value_calls: Vec<Box<[Option<u16>]>>,
+    probes: Vec<(u16, Box<[Rc<str>]>)>,
     first_param_slot: Option<u16>,
     /// Compiling the body of an `async` block: `.await` is allowed.
     is_async: bool,
@@ -200,7 +221,7 @@ enum Collect {
 
 /// Methods that work on a local variable in place: the mutating ones, plus `len` and `is_empty`
 /// (which borrow, so a list of elements stays in its variable).
-const MUT_METHODS: &[&str] = &[
+pub(super) const MUT_METHODS: &[&str] = &[
     "push",
     "pop",
     "extend",
@@ -220,11 +241,18 @@ const MUT_METHODS: &[&str] = &[
     "insert_str",
 ];
 
-/// `Option::take`, `replace` and `insert`, told by their argument counts from the methods of
+/// `Option::take`, `replace`, `insert`, `get_or_insert` and `get_or_insert_with`, told by their argument counts from the methods of
 /// other values with these names (`iter.take(n)`, `text.replace(a, b)`, `list.insert(i, x)`).
 /// They change an `Option` where it is; the value's type is known only when they run.
 pub(crate) fn is_option_edit(method: &str, argc: usize) -> bool {
-    matches!((method, argc), ("take", 0) | ("replace" | "insert", 1))
+    matches!(
+        (method, argc),
+        ("take", 0)
+            | (
+                "replace" | "insert" | "get_or_insert" | "get_or_insert_with",
+                1
+            )
+    )
 }
 
 impl<'c, 'a> Gen<'c, 'a> {
@@ -262,8 +290,11 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: Vec::new(),
             capture_shared: Vec::new(),
             capture_owned: Vec::new(),
+            moves: false,
+            taken: Taken::Value,
             param_mut_ref: Vec::new(),
             value_calls: Vec::new(),
+            probes: Vec::new(),
             first_param_slot: None,
             is_async: false,
             scopes: Vec::new(),
@@ -316,9 +347,11 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: self.captures,
             capture_shared: self.capture_shared,
             capture_owned: self.capture_owned,
+            moves: self.moves,
             capture_maybe: self.capture_maybe,
             param_mut_ref: self.param_mut_ref,
             value_calls: self.value_calls,
+            probes: self.probes,
             first_param_slot: self.first_param_slot,
             is_async: self.is_async,
             span: self.span,
@@ -658,14 +691,31 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
     }
 
+    /// Whether the value at `path` (`.rows[].sel`) below variable `root` is one of a built-in
+    /// type (see [`super::alias::IS_BUILTIN`]).
+    fn is_builtin(&mut self, root: &ExprIr, path: &ExprIr, span: Span) -> R<()> {
+        let slot = root.as_var().and_then(|v| self.local(v));
+        let (Some(slot), ExprKind::Lit(LitIr::Str(path))) = (slot, &path.kind) else {
+            // A const: plain data, which no `&mut self` method changes.
+            self.konst(HotVal::Bool(false), span)?;
+            return Ok(());
+        };
+        let steps = path
+            .split('\n')
+            .filter(|s| !s.is_empty())
+            .map(Rc::from)
+            .collect();
+        self.probes.push((slot, steps));
+        let ix = (self.probes.len() - 1) as u32;
+        self.emit(Op::IsBuiltin, 0, ix, span)?;
+        self.depth += 1;
+        Ok(())
+    }
+
     /// Whether some module declares an associated function `method` (it may be called as a
     /// method on a declared type).
     fn may_be_declared(&self, method: &str) -> bool {
-        self.ctx.scope.has_assoc_named(method)
-            || self
-                .ctx
-                .types
-                .is_some_and(|(t, _)| t.names().any_assoc_named(method))
+        (self.ctx.declared)(method)
     }
 
     fn type_shape(&self, name: &str) -> Option<Rc<StructShape>> {
@@ -778,14 +828,26 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     // ---- expressions: each pushes exactly one value ----
 
+    /// [`Gen::expr`], a closure value there taken as `how` says.
+    fn expr_taken(&mut self, e: &ExprIr, how: Taken) -> R<()> {
+        if matches!(
+            strip_derefs(e).kind,
+            ExprKind::Path(_) | ExprKind::Field { .. } | ExprKind::Index { .. }
+        ) {
+            self.taken = how;
+        }
+        self.expr(e)
+    }
+
     fn expr(&mut self, e: &ExprIr) -> R<()> {
         let span = e.span;
+        let taken = std::mem::take(&mut self.taken) as u8;
         match &e.kind {
             ExprKind::Lit(l) => self.konst(lit_value(l), span),
             ExprKind::Path(segs) => {
                 if segs.len() == 1 {
                     if let Some(slot) = self.local(&segs[0]) {
-                        self.emit(Op::LoadLocal, 0, slot as u32, span)?;
+                        self.emit(Op::LoadLocal, taken, slot as u32, span)?;
                         self.depth += 1;
                         return Ok(());
                     }
@@ -806,7 +868,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 let known = self
                     .known_shape(base)
                     .and_then(|s| s.index_of(member).map(|i| (s, i)));
-                self.expr(base)?;
+                self.expr_taken(base, Taken::Place)?;
                 self.fields.push(FieldDesc {
                     name: Rc::from(member.as_str()),
                     local: None,
@@ -814,7 +876,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                     ic: RefCell::new(None),
                 });
                 let ix = (self.fields.len() - 1) as u32;
-                self.emit(Op::GetField, 0, ix, span)?;
+                self.emit(Op::GetField, taken, ix, span)?;
                 Ok(())
             }
             ExprKind::Index { base, index } => {
@@ -838,19 +900,26 @@ impl<'c, 'a> Gen<'c, 'a> {
                     if *inclusive {
                         flags |= 4;
                     }
-                    self.expr(base)?;
+                    self.expr_taken(base, Taken::Place)?;
                     self.emit(Op::Slice, flags, 0, span)?;
                     self.depth -= i32::from(flags & 1) + i32::from((flags >> 1) & 1);
                     return Ok(());
                 }
                 self.expr(index)?;
                 self.emit(Op::ExpectInt, 5, 0, index.span)?;
-                self.expr(base)?;
-                self.emit(Op::GetIndex, 0, 0, span)?;
+                self.expr_taken(base, Taken::Place)?;
+                self.emit(Op::GetIndex, taken, 0, span)?;
                 self.depth -= 1;
                 Ok(())
             }
             ExprKind::Unary { op, expr } => {
+                if *op == UnOp::Deref {
+                    self.taken = match taken {
+                        1 => Taken::Ref,
+                        2 => Taken::Place,
+                        _ => Taken::Value,
+                    };
+                }
                 self.expr(expr)?;
                 match op {
                     UnOp::Deref => {}
@@ -863,7 +932,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 }
                 Ok(())
             }
-            ExprKind::Ref(inner) | ExprKind::RefMut(inner) => self.expr(inner),
+            ExprKind::Ref(inner) | ExprKind::RefMut(inner) => self.expr_taken(inner, Taken::Ref),
             ExprKind::Binary { op, lhs, rhs } => {
                 if matches!(op, BinOp::And | BinOp::Or) {
                     let a = u8::from(*op == BinOp::Or);
@@ -1661,6 +1730,20 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn call(&mut self, func: &ExprIr, args: &[ExprIr], span: Span) -> R<()> {
         let argc = self.argc(args.len(), span)?;
+        if let (ExprKind::Path(p), [root, path]) = (&func.kind, args) {
+            if p.len() == 1 && p[0] == super::alias::IS_BUILTIN {
+                return self.is_builtin(root, path, span);
+            }
+        }
+        if let (ExprKind::Path(p), [place]) = (&func.kind, args) {
+            if p.len() == 1 && p[0] == super::alias::CHECK_PLACE {
+                if let Some((root, steps)) = self.place_path(place) {
+                    let (ix, _) = self.place(root, &steps, span)?;
+                    self.emit(Op::CheckPlace, 0, ix, span)?;
+                }
+                return self.unit(span);
+            }
+        }
         // A constructor of data (`Some(v)`, `Ok(v)`, a variant or tuple struct) keeps it.
         if let ExprKind::Path(segs) = &func.kind {
             if segs
@@ -1677,7 +1760,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             // A closure value (`(s.on_edit)(&mut x)`): its `x: &mut T` parameters write back
             // as a named closure's do.
             let (arg_locals, places, _) = self.args(args, span)?;
-            self.expr(func)?;
+            self.expr_taken(func, Taken::Place)?;
             self.value_calls.push(arg_locals.into_boxed_slice());
             let ix = (self.value_calls.len() - 1) as u32;
             self.emit(Op::CallValue, argc, ix, span)?;
@@ -1888,7 +1971,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         // (`state.counter.inc()`, `rows[i].toggle()`) the receiver is handed over as a place,
         // a copy put back after the call when the method changed it. So is an `Option` that
         // `take`, `replace` or `insert` may change.
-        if recv_local.is_none() && !in_place && (option_edit || self.may_be_declared(method)) {
+        if recv_local.is_none() && !changes && (option_edit || self.may_be_declared(method)) {
             if let Some((root, steps)) = self.place_path(recv) {
                 let (ix, held) = self.place(root, &steps, span)?;
                 self.on_local(Some(root), span, |g| {
@@ -1907,7 +1990,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
         let mut_local = if in_place { recv_local } else { None };
         if mut_local.is_none() {
-            self.expr(recv)?;
+            self.expr_taken(recv, Taken::Place)?;
         }
         let (arg_locals, places, muts) = self.args(args, span)?;
         self.mut_wrap(argc, muts, span)?;
@@ -1975,13 +2058,24 @@ impl<'c, 'a> Gen<'c, 'a> {
         span: Span,
     ) -> R<()> {
         let (ix, held) = self.place(root, steps, span)?;
-        for a in args {
-            self.expr(a)?;
-        }
+        // (A declared method of this name may take `&mut` arguments.)
+        let (arg_locals, places, muts) = self.args(args, span)?;
         self.on_local(Some(root), span, |g| {
             g.emit(Op::TakePlace, 0, ix, span).map(drop)
         })?;
-        self.emit_method(method, turbofish, argc, Some(held), Some(held), &[], span)?;
+        self.mut_wrap(argc, muts, span)?;
+        self.emit_method(
+            method,
+            turbofish,
+            argc,
+            Some(held),
+            Some(held),
+            &arg_locals,
+            span,
+        )?;
+        for p in places {
+            self.put_place(p, true, span)?;
+        }
         self.put_place(ix, false, span)
     }
 
@@ -2408,6 +2502,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             span,
         );
         g.is_async = is_async;
+        g.moves = moves && !is_async;
         g.cells = self.cells.clone();
         let names: Vec<&str> = params
             .iter()
@@ -2453,7 +2548,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
         }
         g.nparams = params.len() as u16;
-        let changed = changed_locals(body);
+        let changed = changed_locals(body, self.ctx.declared);
         for (name, parent_slot) in &caps {
             let slot = g.new_slot(name)?;
             g.scopes[0].push((
@@ -2697,7 +2792,11 @@ fn root_var(e: &ExprIr) -> Option<&str> {
 /// every function and closure in `body`, so it may name more locals than need a cell (a shadowed
 /// name, a local of another closure), never fewer. `refs` are the `&mut T` parameters: a
 /// `move` closure that captures one moves the reference, so it shares it too.
-fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<String> {
+fn shared_locals(
+    body: &ExprIr,
+    refs: &[&str],
+    declared: &dyn Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
     use std::collections::HashSet;
     let mut captured: HashSet<String> = HashSet::new();
     crate::ir::visit_expr(body, &mut |e| match &e.kind {
@@ -2720,14 +2819,17 @@ fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<Stri
         ),
         _ => {}
     });
-    let changed = changed_locals(body);
+    let changed = changed_locals(body, declared);
     captured.retain(|n| changed.contains(n));
     captured
 }
 
 /// The names of the variables `body` may change (an assignment, `&mut`, a method that changes
 /// its receiver, a call it is handed to as it is), in it or in its closures, by name.
-fn changed_locals(body: &ExprIr) -> std::collections::HashSet<String> {
+fn changed_locals(
+    body: &ExprIr,
+    declared: &dyn Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
     let mut changed = std::collections::HashSet::new();
     crate::ir::visit_expr(body, &mut |e| match &e.kind {
         ExprKind::Assign { target, .. } | ExprKind::AssignOp { target, .. } => {
@@ -2738,10 +2840,12 @@ fn changed_locals(body: &ExprIr) -> std::collections::HashSet<String> {
             recv, method, args, ..
         } => {
             // A method that is no built-in may be a declared `&mut self` one, on the variable
-            // or on a place below it (`state.counter.inc()`).
+            // or on a place below it (`state.counter.inc()`); so may a built-in's name that some
+            // type declares.
             if MUT_METHODS.contains(&method.as_str())
                 || is_option_edit(method, args.len())
                 || !crate::rt::BUILTIN_METHODS.contains(&method.as_str())
+                || declared(method)
             {
                 changed.extend(root_var(recv).map(str::to_string));
             }
@@ -2791,6 +2895,17 @@ fn hands_out_places(body: &ExprIr) -> bool {
 enum PlaceIr<'e> {
     Field(&'e str),
     Index(&'e ExprIr),
+}
+
+fn strip_derefs(mut e: &ExprIr) -> &ExprIr {
+    while let ExprKind::Unary {
+        op: UnOp::Deref,
+        expr,
+    } = &e.kind
+    {
+        e = expr;
+    }
+    e
 }
 
 fn unwrap_deref_var(expr: &ExprIr) -> Option<&str> {

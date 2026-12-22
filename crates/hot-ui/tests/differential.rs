@@ -5,8 +5,11 @@
 //! - `differential/gen.rs` generates the programs (see its header for the dimensions).
 //! - `differential/corpus.txt` holds every case rustc accepts, with rustc's output (`!panic`
 //!   when it panicked). `differential/rejected.txt` counts the cases rustc rejected, by error.
-//! - `differential/known.txt` lists the known failures (`<id> <reason>`): the test fails on a
-//!   wrong value or a host panic outside it, and on a listed case that now passes.
+//! - `differential/known.txt` lists the known bugs (`<id> <reason>`), and
+//!   `differential/documented.txt`, in the same form, the cases that differ because of a limit
+//!   the guide documents (integers carry no type, `f32` is kept as `f64`). The test fails on a
+//!   wrong value outside both, on a host panic outside `known.txt`, and on a listed case that
+//!   now passes.
 //!
 //! Regenerate the corpus (rustc on PATH; about a minute):
 //!
@@ -15,7 +18,8 @@
 //! ```
 //!
 //! Environment: `DIFF_REPORT=<file>` writes every case's verdict there (for triage);
-//! `DIFF_BLESS=1` rewrites `known.txt` to the current failures, keeping known reasons.
+//! `DIFF_BLESS=1` rewrites `known.txt` to the current failures outside `documented.txt`, keeping
+//! known reasons, and drops the cases that pass from both.
 
 #![cfg(feature = "vm")]
 
@@ -26,6 +30,7 @@ mod differential {
     pub mod families;
     pub mod fuzz;
     pub mod gen;
+    pub mod hand;
     pub mod regen;
     pub(crate) use super::common;
 }
@@ -47,6 +52,10 @@ fn corpus_matches_rustc() {
     assert!(!c.entries.is_empty(), "empty corpus");
     let known_text = std::fs::read_to_string(dir().join("known.txt")).unwrap_or_default();
     let known = corpus::parse_known(&known_text);
+    let documented_text = std::fs::read_to_string(dir().join("documented.txt")).unwrap_or_default();
+    let documented = corpus::parse_known(&documented_text);
+    let is_documented =
+        |id: &String, v: &Verdict| matches!(v, Verdict::Wrong(_)) && documented.contains_key(id);
 
     // Silence the default hook while cases run: a host panic is caught and reported.
     let hook = std::panic::take_hook();
@@ -62,7 +71,11 @@ fn corpus_matches_rustc() {
     let mut fixed = Vec::new();
     let mut report = String::new();
     for (e, v) in c.entries.iter().zip(&verdicts) {
-        *counts.entry(v.label()).or_default() += 1;
+        let label = match is_documented(&e.id, v) {
+            true => "documented",
+            false => v.label(),
+        };
+        *counts.entry(label).or_default() += 1;
         if let Verdict::Diagnostic(m) = v {
             *diags.entry(m.clone()).or_default() += 1;
         }
@@ -71,15 +84,11 @@ fn corpus_matches_rustc() {
             Verdict::Diagnostic(m) | Verdict::HostPanic(m) => m.clone(),
             Verdict::Wrong(got) => format!("engine {got} | rustc {}", e.expect),
         };
-        report.push_str(&format!(
-            "{}\t{}\t{}\t{}\n",
-            v.label(),
-            e.id,
-            e.desc,
-            detail
-        ));
-        match (v.is_failure(), known.contains_key(&e.id)) {
-            (true, false) => new_failures.push(format!(
+        report.push_str(&format!("{}\t{}\t{}\t{}\n", label, e.id, e.desc, detail));
+        let listed = known.contains_key(&e.id) || documented.contains_key(&e.id);
+        match (v.is_failure(), listed) {
+            (true, _) if known.contains_key(&e.id) || is_documented(&e.id, v) => {}
+            (true, _) => new_failures.push(format!(
                 "{} {} [{}] {}\n{}",
                 v.label(),
                 e.id,
@@ -92,7 +101,15 @@ fn corpus_matches_rustc() {
         }
     }
     let ids: std::collections::BTreeSet<&str> = c.entries.iter().map(|e| e.id.as_str()).collect();
-    let stale: Vec<&String> = known.keys().filter(|k| !ids.contains(k.as_str())).collect();
+    let stale: Vec<&String> = known
+        .keys()
+        .chain(documented.keys())
+        .filter(|k| !ids.contains(k.as_str()))
+        .collect();
+    let twice: Vec<&String> = known
+        .keys()
+        .filter(|k| documented.contains_key(*k))
+        .collect();
 
     eprintln!(
         "differential: {} cases in {:.1}s: {:?}",
@@ -110,8 +127,11 @@ fn corpus_matches_rustc() {
     }
     if std::env::var("DIFF_BLESS").is_ok() {
         let mut out = String::from(KNOWN_HEADER);
+        let mut limits = String::from(DOCUMENTED_HEADER);
         for (e, v) in c.entries.iter().zip(&verdicts) {
-            if v.is_failure() {
+            if is_documented(&e.id, v) {
+                limits.push_str(&format!("{} {}\n", e.id, documented[&e.id]));
+            } else if v.is_failure() {
                 let why = known
                     .get(&e.id)
                     .cloned()
@@ -120,32 +140,40 @@ fn corpus_matches_rustc() {
             }
         }
         std::fs::write(dir().join("known.txt"), out).expect("write known.txt");
+        std::fs::write(dir().join("documented.txt"), limits).expect("write documented.txt");
         return;
     }
     let mut msg = String::new();
     if !new_failures.is_empty() {
         msg.push_str(&format!(
-            "{} case(s) give a result rustc does not, or panic the host, and are not in known.txt:\n\n{}\n",
+            "{} case(s) give a result rustc does not, or panic the host, and are in neither known.txt nor documented.txt:\n\n{}\n",
             new_failures.len(),
             new_failures.iter().take(20).cloned().collect::<Vec<_>>().join("\n")
         ));
     }
     if !fixed.is_empty() {
         msg.push_str(&format!(
-            "{} case(s) in known.txt now pass; remove them:\n{}\n",
+            "{} case(s) in known.txt or documented.txt now pass; remove them:\n{}\n",
             fixed.len(),
             fixed.join("\n")
         ));
     }
     if !stale.is_empty() {
         msg.push_str(&format!(
-            "known.txt lists ids not in the corpus: {stale:?}\n"
+            "known.txt or documented.txt lists ids not in the corpus: {stale:?}\n"
+        ));
+    }
+    if !twice.is_empty() {
+        msg.push_str(&format!(
+            "in both known.txt and documented.txt: {twice:?}\n"
         ));
     }
     assert!(msg.is_empty(), "{msg}");
 }
 
 const KNOWN_HEADER: &str = "# Known differential failures: `<case id> <reason>`, one per line. The test fails when a\n# case outside this list gives a wrong value or panics the host, and when a listed case passes.\n";
+
+const DOCUMENTED_HEADER: &str = "# Cases that differ from rustc because of a documented limit of the engine, not a bug:\n# `<case id> <reason>`, one per line. The test fails when a listed case passes or panics the\n# host.\n";
 
 /// Rebuilds `corpus.txt` and `rejected.txt` with rustc. See the file header.
 #[test]

@@ -230,6 +230,12 @@ pub(crate) struct VmModule {
     pub has_types: bool,
     fns: RefCell<FxHashMap<usize, Result<Rc<Proto>, HotDiagnostic>>>,
     consts: RefCell<FxHashMap<String, Result<Rc<Proto>, HotDiagnostic>>>,
+    /// The method names the compiled code depends on, each with whether some module of the
+    /// engine declared it: a built-in's name is compiled otherwise when a type has it too.
+    asked: RefCell<FxHashMap<String, bool>>,
+    /// [`crate::resolve::Names::assoc_epoch`] of the engine, and its value `asked` is good for.
+    names_epoch: Rc<std::cell::Cell<u64>>,
+    asked_at: std::cell::Cell<u64>,
 }
 
 impl VmModule {
@@ -245,6 +251,9 @@ impl VmModule {
             has_types,
             fns: RefCell::new(FxHashMap::default()),
             consts: RefCell::new(FxHashMap::default()),
+            asked: RefCell::new(FxHashMap::default()),
+            names_epoch: engine.types.borrow().names().assoc_epoch(),
+            asked_at: std::cell::Cell::new(0),
         }
     }
 
@@ -253,25 +262,54 @@ impl VmModule {
     }
 
     fn with_ctx<T>(&self, f: impl FnOnce(&ModuleCtx<'_>) -> T) -> T {
-        match self.engine() {
-            Some(shared) if self.has_types => {
-                let types = shared.types.borrow();
-                f(&ModuleCtx {
-                    scope: &self.scope,
-                    file: &self.file,
-                    types: Some((&types, &self.name)),
-                })
-            }
-            _ => f(&ModuleCtx {
-                scope: &self.scope,
-                file: &self.file,
-                types: None,
-            }),
+        let shared = self.engine();
+        let types = shared.as_ref().map(|s| s.types.borrow());
+        let declared = |m: &str| {
+            let is = self.declares(types.as_deref(), m);
+            self.asked.borrow_mut().insert(m.to_string(), is);
+            is
+        };
+        f(&ModuleCtx {
+            scope: &self.scope,
+            file: &self.file,
+            types: types
+                .as_deref()
+                .filter(|_| self.has_types)
+                .map(|t| (t, &*self.name)),
+            declared: &declared,
+        })
+    }
+
+    /// Whether this module, or another of the engine (whose types are `types`), declares an
+    /// associated function `m`.
+    fn declares(&self, types: Option<&TypeRegistry>, m: &str) -> bool {
+        self.scope.has_assoc_named(m) || types.is_some_and(|t| t.names().any_assoc_named(m))
+    }
+
+    /// Drops the compiled code when a method name it depends on was declared, or stopped being,
+    /// since.
+    fn check_names(&self) {
+        let now = self.names_epoch.get();
+        if self.asked_at.replace(now) == now {
+            return;
+        }
+        let shared = self.engine();
+        let types = shared.as_ref().map(|s| s.types.borrow());
+        let same = self
+            .asked
+            .borrow()
+            .iter()
+            .all(|(m, was)| self.declares(types.as_deref(), m) == *was);
+        if !same {
+            self.asked.borrow_mut().clear();
+            self.fns.borrow_mut().clear();
+            self.consts.borrow_mut().clear();
         }
     }
 
     /// The compiled form of `ir`, a function of this module.
     pub(crate) fn proto(&self, ir: &Arc<HotFnIr>) -> Result<Rc<Proto>, HotDiagnostic> {
+        self.check_names();
         let key = Arc::as_ptr(ir) as usize;
         if let Some(p) = self.fns.borrow().get(&key) {
             return p.clone();
@@ -282,6 +320,7 @@ impl VmModule {
     }
 
     fn const_proto(&self, key: &str, expr: &ExprIr) -> Result<Rc<Proto>, HotDiagnostic> {
+        self.check_names();
         if let Some(p) = self.consts.borrow().get(key) {
             return p.clone();
         }
@@ -340,6 +379,8 @@ pub(crate) struct VmClosure<B: UiBackend> {
     given: Box<[u16]>,
     /// A future (an `async` block): it has been awaited, and cannot run again.
     awaited: Cell<bool>,
+    /// A reference to a closure (`&mut a`): reads of it as a value give the reference.
+    by_ref: bool,
     /// How deep the closure nests: one more than its deepest captured value (which it never
     /// changes; see [`nest::rt_depth`]).
     depth: u32,
@@ -350,9 +391,87 @@ impl<B: UiBackend> VmClosure<B> {
         self.proto.nparams as usize
     }
 
+    /// A copy of the closure (`by_ref`: a reference to it): its own variables are copied (shared),
+    /// those it shares with a function stay shared. `None` when it holds what cannot be copied.
+    fn copy(&self, by_ref: bool) -> Option<VmClosure<B>> {
+        let captured = self.captured.borrow();
+        let mut out = Vec::with_capacity(captured.len());
+        for (k, cap) in captured.iter().enumerate() {
+            let shared = by_ref
+                || self.proto.capture_shared.get(k).copied().unwrap_or(false)
+                || self.given.contains(&(self.proto.nparams + k as u16));
+            out.push(match cap {
+                cap if shared => cap.try_clone()?,
+                Slot::Cell(c) => Slot::new_cell(Slot::from_rt(own_copy(&c.borrow(), false)?)),
+                Slot::Other(v) => Slot::Other(Box::new(own_copy(v, false)?)),
+                cap => cap.try_clone()?,
+            });
+        }
+        Some(VmClosure {
+            proto: self.proto.clone(),
+            module: self.module.clone(),
+            captured: RefCell::new(out),
+            given: self.given.clone(),
+            awaited: Cell::new(false),
+            by_ref,
+            depth: self.depth,
+        })
+    }
+
     /// How deep the closure nests.
     pub(crate) fn depth(&self) -> u32 {
         self.depth
+    }
+}
+
+/// `v`, which an instruction read, as its operand `how` says ([`crate::compiler::codegen::Taken`]):
+/// a `move` closure read as a value is a copy with its own copy of what it captured, as a `Copy`
+/// closure is in Rust (any other closure read as a value is moved, and its state with it).
+#[inline]
+fn taken<B: UiBackend>(v: &mut RtVal<B>, how: u8) {
+    #[inline(never)]
+    fn closure<B: UiBackend>(v: &mut RtVal<B>, how: u8) {
+        if how != crate::compiler::codegen::Taken::Ref as u8 {
+            if let Some(c) = own_copy(v, false) {
+                *v = c;
+            }
+            return;
+        }
+        if let RtVal::Closure(c) = v {
+            if c.inner.proto.moves && !c.inner.by_ref {
+                if let Some(r) = c.inner.copy(true) {
+                    *c = Rc::new(HotClosure { inner: r });
+                }
+            }
+        }
+    }
+    if how != crate::compiler::codegen::Taken::Place as u8
+        && matches!(v, RtVal::Closure(_) | RtVal::Tuple(_) | RtVal::Opt(Some(_)))
+    {
+        closure(v, how);
+    }
+}
+
+/// A copy of `v` in which each `move` closure has its own copy of what it captured. `None` when
+/// something in it cannot be copied. With `lists`, those in a list too (`.clone()`; a list read
+/// as a value is moved).
+fn own_copy<B: UiBackend>(v: &RtVal<B>, lists: bool) -> Option<RtVal<B>> {
+    let all = |items: &[RtVal<B>]| {
+        items
+            .iter()
+            .map(|i| own_copy(i, lists))
+            .collect::<Option<Vec<_>>>()
+    };
+    match v {
+        RtVal::Closure(c) if c.inner.proto.moves && !c.inner.by_ref => {
+            Some(RtVal::Closure(Rc::new(HotClosure {
+                inner: c.inner.copy(false)?,
+            })))
+        }
+        RtVal::Tuple(items) => Some(RtVal::Tuple(all(items)?)),
+        RtVal::List(items) if lists => Some(RtVal::List(all(items)?)),
+        RtVal::Opt(Some(v)) => Some(RtVal::Opt(Some(Box::new(own_copy(v, lists)?)))),
+        v => v.try_clone(),
     }
 }
 
@@ -439,6 +558,106 @@ fn note_lens<B: UiBackend>(slot: &Slot<B>, steps: &mut [Step]) {
         }
         _ => {}
     }
+}
+
+/// Whether the value at `path` below the one in `slot` is plain data of a built-in type (a list,
+/// an `Option`, ..): its methods are the built-in ones. Not a declared type's value, nor one of
+/// the host's. A step `[]` is any element of a list; a path that ends early (an empty list, a
+/// `None`) answers yes: what follows then fails as in Rust.
+fn is_builtin_at<B: UiBackend>(slot: &Slot<B>, path: &[Rc<str>]) -> bool {
+    fn data(mut v: &HotVal, path: &[Rc<str>]) -> bool {
+        for step in path {
+            let next = match v {
+                HotVal::List(items) if &**step == "[]" => items.first(),
+                _ => v.field(step),
+            };
+            match next {
+                Some(n) => v = n,
+                None => return true,
+            }
+        }
+        !matches!(
+            v,
+            HotVal::Struct(_) | HotVal::Enum { .. } | HotVal::Opaque(_)
+        )
+    }
+    fn any<B: UiBackend>(v: &RtVal<B>, path: &[Rc<str>]) -> bool {
+        match (v, path) {
+            (RtVal::Data(h), _) => data(h, path),
+            (RtVal::List(items), [_, rest @ ..]) => items.first().is_none_or(|v| any(v, rest)),
+            (RtVal::Opt(o), [_, rest @ ..]) => o.as_ref().is_none_or(|v| any(v, rest)),
+            (RtVal::List(_) | RtVal::Opt(_) | RtVal::Tuple(_), []) => true,
+            _ => false,
+        }
+    }
+    match slot {
+        Slot::Data(h) => data(h, path),
+        Slot::Other(v) => any(v, path),
+        Slot::Cell(c) => any(&*c.borrow(), path),
+        Slot::Node(_) | Slot::Moved => false,
+    }
+}
+
+/// Why place `pd`, below the value in `slot`, is not there: an index out of bounds or the payload
+/// of `None`. `at` gives the index in a slot. `None` for a place that is there, or that this
+/// cannot see into (a host's value).
+fn missing_at<B: UiBackend>(
+    slot: &Slot<B>,
+    pd: &PlaceDesc,
+    at: impl Fn(u16) -> Option<i128>,
+) -> Option<String> {
+    type Next<'v, V> = Result<Option<&'v V>, String>;
+    fn elem<'v, V>(items: &'v [V], ix: Option<i128>) -> Next<'v, V> {
+        let Some(raw) = ix else {
+            return Ok(None);
+        };
+        match usize::try_from(raw).ok().and_then(|i| items.get(i)) {
+            Some(v) => Ok(Some(v)),
+            None => Err(format!("index {raw} out of bounds (len {})", items.len())),
+        }
+    }
+    let none = || Err("called `Option::unwrap()` on a `None` value".to_string());
+    let data = |mut v: &HotVal, steps: &[PlaceStep]| -> Result<(), String> {
+        for step in steps {
+            let next = match (v, step) {
+                (HotVal::List(items), PlaceStep::Index(s)) => elem(items, at(*s))?,
+                (HotVal::Opt(None), PlaceStep::Field(n, _))
+                    if &**n == crate::value::SOME_PAYLOAD =>
+                {
+                    return none()
+                }
+                (v, PlaceStep::Field(n, _)) => v.field(n),
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            v = next;
+        }
+        Ok(())
+    };
+    let any = |mut v: &RtVal<B>| -> Result<(), String> {
+        for (k, step) in pd.steps.iter().enumerate() {
+            let next = match (v, step) {
+                (RtVal::Data(h), _) => return data(h, &pd.steps[k..]),
+                (RtVal::List(items), PlaceStep::Index(s)) => elem(items, at(*s))?,
+                (RtVal::Opt(None), PlaceStep::Field(..)) => return none(),
+                (RtVal::Opt(Some(v)), PlaceStep::Field(..)) => Some(&**v),
+                (RtVal::Tuple(items), PlaceStep::Field(n, _)) => {
+                    n.parse::<usize>().ok().and_then(|i| items.get(i))
+                }
+                _ => None,
+            };
+            let Some(next) = next else { break };
+            v = next;
+        }
+        Ok(())
+    };
+    match slot {
+        Slot::Data(h) => data(h, &pd.steps),
+        Slot::Other(v) => any(v),
+        Slot::Cell(c) => any(&c.borrow()),
+        Slot::Node(_) | Slot::Moved => Ok(()),
+    }
+    .err()
 }
 
 /// Writes `v` at `steps` below the value of a local held in `slot` (through its cell when it
@@ -1358,7 +1577,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     Op::Unit => self.push(RtVal::Data(HotVal::Unit)),
                     Op::LoadLocal => {
                         let slot = &mut self.stack[base + bx];
-                        let v = match slot {
+                        let mut v = match slot {
                             Slot::Data(h @ (HotVal::Opt(Some(_)) | HotVal::Enum { .. })) => {
                                 let v = Slot::Data(h.clone());
                                 self.spend(0, proto.span_at(pc - 1))?;
@@ -1385,6 +1604,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 None => std::mem::replace(slot, Slot::Moved),
                             },
                         };
+                        if let Slot::Other(v) = &mut v {
+                            taken(v, a);
+                        }
                         self.stack.push(v);
                     }
                     Op::StoreLocal => {
@@ -1888,14 +2110,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         }
                         let span = proto.span_at(pc - 1);
                         let v = self.pop();
-                        let out = self.get_field(&proto, bx, v, span)?;
+                        let mut out = self.get_field(&proto, bx, v, span)?;
+                        taken(&mut out, a);
                         self.push(out);
                     }
                     Op::GetIndex => {
                         let span = proto.span_at(pc - 1);
                         let b = self.pop();
                         let ix = self.pop();
-                        let out = self.get_index(b, ix, span)?;
+                        let mut out = self.get_index(b, ix, span)?;
+                        taken(&mut out, a);
                         self.push(out);
                     }
                     Op::Slice => {
@@ -1938,7 +2162,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let inner = self.nest_rt(&val, 1, false, span)?;
                         let mut out = Vec::with_capacity(n as usize);
                         for _ in 0..n {
-                            let Some(c) = val.try_clone() else {
+                            let Some(c) = own_copy(&val, true) else {
                                 return self.fail(span, "cannot repeat non-cloneable value");
                             };
                             out.push(c);
@@ -2062,6 +2286,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                     None => std::mem::replace(slot, Slot::Moved),
                                 },
                             };
+                            // A `move` closure's copy of a closure has its own state.
+                            let mut cap = cap;
+                            if let (true, Slot::Other(v)) = (child.moves, &mut cap) {
+                                taken(v, crate::compiler::codegen::Taken::Value as u8);
+                            }
                             // A copy the closure changes: in a cell of the closure's own.
                             caps.push(if owned { Slot::new_cell(cap) } else { cap });
                         }
@@ -2085,6 +2314,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 captured: RefCell::new(caps),
                                 given: given.into_boxed_slice(),
                                 awaited: Cell::new(false),
+                                by_ref: false,
                                 depth,
                             },
                         })));
@@ -2280,7 +2510,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         if a == 1 {
                             // A reference passed to a call: the place read as any read is, kept
                             // in `orig` to tell afterwards whether the callee changed it.
-                            let v = self.read_place(&proto, base, pd, span)?;
+                            let mut v = self.read_place(&proto, base, pd, span)?;
+                            taken(&mut v, crate::compiler::codegen::Taken::Ref as u8);
                             let kept = match v.try_clone() {
                                 Some(c) => Slot::from_rt(c),
                                 None => Slot::Moved,
@@ -2301,6 +2532,22 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.cell_op(op, base + bx)
                     }
                     Op::MutWrap => self.arg_places = ArgPlaces::Wrap(bx as u32),
+                    Op::IsBuiltin => {
+                        let (slot, path) = &proto.probes[bx];
+                        let is = is_builtin_at(&self.stack[base + *slot as usize], path);
+                        self.push(RtVal::Data(HotVal::Bool(is)));
+                    }
+                    Op::CheckPlace => {
+                        let pd = &proto.places[bx];
+                        let at = |slot: u16| match &self.stack[base + slot as usize] {
+                            Slot::Data(h) => h.int_value(),
+                            _ => None,
+                        };
+                        let missing = missing_at(&self.stack[base + pd.root as usize], pd, at);
+                        if let Some(m) = missing {
+                            return self.fail(proto.span_at(pc - 1), m);
+                        }
+                    }
                     Op::FailIfPlace => {
                         let s = bx as u16;
                         let given = self.frames[fi].extra.as_ref().is_some_and(|e| {
@@ -2511,6 +2758,12 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let cbase = caller.base;
                 for (c, s) in &frame.writeback {
                     let val = self.stack[frame.base + *s as usize].take_value();
+                    // The reference to a closure the parameter was given.
+                    if matches!(&val, Slot::Other(v)
+                        if matches!(&**v, RtVal::Closure(c) if c.inner.by_ref))
+                    {
+                        continue;
+                    }
                     self.stack[cbase + *c as usize].store_value(val);
                 }
             }
@@ -3663,6 +3916,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                     self.fail(span, format!("tuple index `.{i}` out of bounds"))
                 }
             }
+            RtVal::Opt(Some(v)) if member == crate::value::SOME_PAYLOAD => Ok(*v),
             other => self.fail(
                 span,
                 format!("cannot read field `.{member}` on {}", other.kind_name()),
@@ -4175,15 +4429,31 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 "clone" => Ok(RtVal::Callback(cb)),
                 _ => self.fail(span, format!("unknown method `.{method}()` on HotCallback")),
             },
+            RtVal::Closure(_) | RtVal::Tuple(_) if method == "clone" && args.is_empty() => {
+                Ok(own_copy(&recv, true).unwrap_or(recv))
+            }
             RtVal::Window => rt::eval_window_method(self, method, args, span),
             RtVal::Cx => rt::eval_cx_method(self, method, args, span),
             RtVal::State(state) => rt::eval_state_method(self, state, method, args, span),
             RtVal::Opt(opt) => {
                 let args = self.unrange(args, span)?;
+                let opt = match (opt, method) {
+                    (Some(v), "clone" | "cloned" | "copied") => {
+                        Some(own_copy(&v, true).map_or(v, Box::new))
+                    }
+                    (opt, _) => opt,
+                };
                 rt::eval_opt_method(self, opt.map(|b| *b), method, args, span)
             }
             RtVal::List(items) => {
                 let args = self.unrange(args, span)?;
+                let items = match method {
+                    "clone" | "cloned" | "copied" => items
+                        .into_iter()
+                        .map(|v| own_copy(&v, true).unwrap_or(v))
+                        .collect(),
+                    _ => items,
+                };
                 rt::eval_list_method(self, items, method, args, turbofish, span)
             }
             RtVal::Data(val) => {
@@ -4196,10 +4466,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 };
                 rt::eval_data_method(self, val, method, args, turbofish, span)
             }
-            RtVal::Tuple(items) => match method {
-                "clone" => Ok(RtVal::Tuple(items)),
-                _ => self.fail(span, format!("unknown method `.{method}()` on tuple")),
-            },
+            RtVal::Tuple(_) => self.fail(span, format!("unknown method `.{method}()` on tuple")),
             RtVal::Closure(_) => {
                 self.fail(span, format!("unknown method `.{method}()` on closure"))
             }
@@ -4460,10 +4727,25 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 ),
             );
         }
-        let arg = args.into_iter().next();
+        // Filled only when empty: the value there otherwise.
+        let filling = matches!(&*desc.name, "get_or_insert" | "get_or_insert_with");
+        if filling && !matches!(&old, RtVal::Data(HotVal::Opt(None)) | RtVal::Opt(None)) {
+            return Ok(match old {
+                RtVal::Data(HotVal::Opt(Some(v))) => RtVal::Data(*v),
+                RtVal::Opt(Some(v)) => *v,
+                other => other,
+            });
+        }
+        let mut arg = args.into_iter().next();
+        if &*desc.name == "get_or_insert_with" {
+            let Some(f) = arg.take() else {
+                return self.fail(span, "`.get_or_insert_with()` expects a closure");
+            };
+            arg = Some(self.call_rt_closure(f, Vec::new(), span)?);
+        }
         let out = match &arg {
             // An element cannot be copied out: it is in the option.
-            Some(v) if &*desc.name == "insert" => {
+            Some(v) if filling || &*desc.name == "insert" => {
                 v.try_clone().unwrap_or(RtVal::Data(HotVal::Unit))
             }
             _ => old,
