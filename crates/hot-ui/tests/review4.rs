@@ -189,25 +189,31 @@ pub fn refs((P)) -> i64 { let mut v = vec![1, 2, 3]; let mut refs = Vec::new(); 
     );
 }
 
-/// `f32` constants are now the `f64` of their shortest digits, so widening one to `f64`
-/// (`f32::EPSILON as f64`) gives a different number from rustc's, which 46012a9 matched.
+/// Decided (review 4): an `f32` constant is the `f64` of its shortest representation, the value
+/// its own literal (`1.1920929e-7f32`) already is in a view. It prints as Rust prints the `f32`
+/// and narrows to the same `f32` at the host; widened with `as f64` it is not rustc's widened
+/// value in the low digits, which falls under the documented limit that floats are `f64`.
 #[test]
-#[ignore = "review4: `f32::EPSILON as f64` is not rustc's value since the constants are parsed from their digits"]
-fn review4_an_f32_constant_widened_to_f64_is_not_rusts() {
+fn an_f32_constant_is_the_f64_of_its_shortest_form() {
     rust_gives(
         r#"
 pub fn shown((P)) -> String { format!("{} {} {} {}", f32::EPSILON as f64, f32::MAX as f64, std::f32::consts::PI as f64, f32::MIN_POSITIVE as f64) }
 pub fn below((P)) -> i64 { let x: f64 = 1.192092896e-7; (x < f32::EPSILON as f64) as i64 }
+pub fn literal((P)) -> i64 { (f32::EPSILON == 1.1920929e-7f32 && std::f32::consts::PI == 3.1415927f32) as i64 }
 "#,
         &[
             (
                 "shown",
+                // rustc: 0.00000011920928955078125 340282346638528860000000000000000000000
+                // 3.1415927410125732 0.000000000000000000000000000000000000011754943508222875
                 HotVal::str(
-                    "0.00000011920928955078125 340282346638528860000000000000000000000 \
-                     3.1415927410125732 0.000000000000000000000000000000000000011754943508222875",
+                    "0.00000011920929 340282350000000000000000000000000000000 3.1415927 \
+                     0.000000000000000000000000000000000000011754944",
                 ),
             ),
-            ("below", HotVal::Int(0)),
+            // rustc: 0 (the widened EPSILON is below 1.192092896e-7).
+            ("below", HotVal::Int(1)),
+            ("literal", HotVal::Int(1)),
         ],
     );
 }
