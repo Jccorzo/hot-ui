@@ -1149,6 +1149,7 @@ impl Rw {
                 body,
                 captures,
                 moves,
+                ..
             } => {
                 let params = orig_params;
                 let mut inner = env.clone();
@@ -1188,16 +1189,21 @@ impl Rw {
                 }
                 let body = self.value(body, &inner, "the value of a closure");
                 // A `move` closure moves a `&mut` it captures, not what it points to: the
-                // place stays shared with the function.
-                let aliases = captures
-                    .iter()
-                    .any(|c| inner.get(c).is_some_and(|a| a.wrap));
+                // variable the place is in stays shared with the function; the closure's other
+                // captures are its own copies.
+                let mut by_ref = BTreeSet::new();
+                for c in captures.iter() {
+                    if let Some(a) = alias(&inner, c).filter(|a| a.wrap) {
+                        names_in(&a.place, &mut by_ref);
+                    }
+                }
                 let captures = free_variables(&params, &body);
                 ExprKind::Closure {
                     params: Arc::new(params),
                     body: Arc::new(body),
                     captures: Arc::new(captures),
-                    moves: *moves && !aliases,
+                    moves: *moves,
+                    by_ref: Arc::new(by_ref.into_iter().collect()),
                 }
             }
             ExprKind::Async { body, captures } => {

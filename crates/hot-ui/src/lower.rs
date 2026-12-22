@@ -686,6 +686,7 @@ impl Lower<'_> {
                     body: std::sync::Arc::new(body),
                     captures: std::sync::Arc::new(captures),
                     moves: c.capture.is_some(),
+                    by_ref: std::sync::Arc::new(Vec::new()),
                 }
             }
             syn::Expr::Tuple(t) => ExprKind::Tuple(

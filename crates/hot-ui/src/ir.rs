@@ -353,6 +353,9 @@ pub enum ExprKind {
         /// `move |params| body`: the closure keeps copies of what it captures. Without `move`
         /// it shares the variables it changes with the function that made it, as in Rust.
         moves: bool,
+        /// Captures a `move` closure shares all the same: the variables `&mut` references it
+        /// moves point into (filled in by the `&mut` alias pass).
+        by_ref: Arc<Vec<String>>,
     },
     /// `async { body }` / `async move { body }`: a future that runs `body` when it is awaited.
     /// (An `async` closure is a closure whose body is one of these; an `async fn` is a function

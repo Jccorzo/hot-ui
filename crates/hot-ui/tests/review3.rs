@@ -118,7 +118,6 @@ pub fn q(U) -> i64 { let mut v = vec![1, 2, 3]; let r = qf(&mut v); v[0] * 10 + 
 /// copied variables it captures are shared with the function, so a change on either side is
 /// seen by the other.
 #[test]
-#[ignore = "review3: a move closure capturing a &mut shares its other captures instead of copying them"]
 fn review3_move_closure_with_a_mut_ref_shares_its_copies() {
     rust_ints(
         r#"

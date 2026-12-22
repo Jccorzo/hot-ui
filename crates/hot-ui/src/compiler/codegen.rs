@@ -898,9 +898,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 body,
                 captures,
                 moves,
-            } => self.closure(params, body, captures, false, *moves, span),
+                by_ref,
+            } => self.closure(params, body, captures, by_ref, false, *moves, span),
             ExprKind::Async { body, captures } => {
-                self.closure(&[], body, captures, true, true, span)
+                self.closure(&[], body, captures, &[], true, true, span)
             }
             ExprKind::Await(inner) => {
                 if !self.is_async {
@@ -2237,6 +2238,7 @@ impl<'c, 'a> Gen<'c, 'a> {
         params: &[PatIr],
         body: &ExprIr,
         captures: &[String],
+        by_ref: &[String],
         is_async: bool,
         moves: bool,
         span: Span,
@@ -2315,7 +2317,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             if self.mut_params.contains(parent_slot) {
                 g.mut_params.push(slot);
             }
-            let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
+            let shared = (!moves || is_ref || by_ref.contains(name)) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);
             // A capture of a local that is a place when its call gave one: in a cell, the
             // enclosing frame's when it is a place, else a copy of the closure's own.
@@ -2550,11 +2552,12 @@ fn shared_locals(body: &ExprIr, refs: &[&str]) -> std::collections::HashSet<Stri
         ExprKind::Closure {
             captures,
             moves: true,
+            by_ref,
             ..
         } => captured.extend(
             captures
                 .iter()
-                .filter(|c| refs.contains(&c.as_str()))
+                .filter(|c| refs.contains(&c.as_str()) || by_ref.contains(c))
                 .cloned(),
         ),
         _ => {}
