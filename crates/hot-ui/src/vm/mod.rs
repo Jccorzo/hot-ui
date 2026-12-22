@@ -1776,8 +1776,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                         return self.fail(
                                             span,
                                             format!(
-                                                "`{ty}::{}` takes `&mut self`: call it on a local \
-                                                 variable, so the change is kept",
+                                                "`{ty}::{}` takes `&mut self`: call it on a \
+                                                 variable, field or list element, so the \
+                                                 change is kept",
                                                 desc.name
                                             ),
                                         );

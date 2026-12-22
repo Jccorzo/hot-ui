@@ -634,6 +634,16 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
     }
 
+    /// Whether some module declares an associated function `method` (it may be called as a
+    /// method on a declared type).
+    fn may_be_declared(&self, method: &str) -> bool {
+        self.ctx.scope.has_assoc_named(method)
+            || self
+                .ctx
+                .types
+                .is_some_and(|(t, _)| t.names().any_assoc_named(method))
+    }
+
     fn type_shape(&self, name: &str) -> Option<Rc<StructShape>> {
         let (types, module) = self.ctx.types?;
         let id = types.lookup_declared(module, name)?;
@@ -1848,6 +1858,26 @@ impl<'c, 'a> Gen<'c, 'a> {
                 return self.place_method(root, &steps, method, args, turbofish, argc, span);
             }
         }
+        // A method declared in interpreted code may take `&mut self`: on a field or list element
+        // (`state.counter.inc()`, `rows[i].toggle()`) the receiver is handed over as a place,
+        // a copy put back after the call when the method changed it.
+        if recv_local.is_none() && !in_place && self.may_be_declared(method) {
+            if let Some((root, steps)) = self.place_path(recv) {
+                let (ix, held) = self.place(root, &steps, span)?;
+                self.on_local(Some(root), span, |g| {
+                    g.emit(Op::TakePlace, 1, ix, span).map(drop)
+                })?;
+                self.emit(Op::LoadLocal, 0, held as u32, span)?;
+                self.depth += 1;
+                let (arg_locals, places, muts) = self.args(args, span)?;
+                self.mut_wrap(argc, muts, span)?;
+                self.emit_method(method, turbofish, argc, None, Some(held), &arg_locals, span)?;
+                for p in places {
+                    self.put_place(p, true, span)?;
+                }
+                return self.put_place(ix, true, span);
+            }
+        }
         let mut_local = if in_place { recv_local } else { None };
         if mut_local.is_none() {
             self.expr(recv)?;
@@ -2675,9 +2705,10 @@ fn changed_locals(body: &ExprIr) -> std::collections::HashSet<String> {
         ExprKind::MethodCall {
             recv, method, args, ..
         } => {
-            let bare = unwrap_deref_var(recv).is_some();
+            // A method that is no built-in may be a declared `&mut self` one, on the variable
+            // or on a place below it (`state.counter.inc()`).
             if MUT_METHODS.contains(&method.as_str())
-                || (bare && !crate::rt::BUILTIN_METHODS.contains(&method.as_str()))
+                || !crate::rt::BUILTIN_METHODS.contains(&method.as_str())
             {
                 changed.extend(root_var(recv).map(str::to_string));
             }

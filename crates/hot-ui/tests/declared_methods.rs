@@ -164,11 +164,8 @@ fn a_declared_method_wins_over_the_built_in_of_the_same_name() {
         ("bumped", "11"),
         ("assoc", "(42, 8, 9)"),
         ("tuple_struct", "(3, 2)"),
-        (
-            "bump_a_field",
-            "error: m.rs:50:73: `Meter::bump` takes `&mut self`: call it on a local variable, so \
-             the change is kept",
-        ),
+        // A `&mut self` method on a field changes the field.
+        ("bump_a_field", "6"),
         ("on_enum", r#"(true, "level")"#),
         ("plain_values_keep_the_built_ins", r#"("ab", 3, false)"#),
     ];
