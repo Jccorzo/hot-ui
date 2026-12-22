@@ -128,7 +128,7 @@ pub fn mapped((P)) -> i64 { let sum = |(a, b): (i64, i64)| a + b; let pairs = ve
 /// A `move` closure that moves `r = &mut s.xs` shares all of `s` (`by_ref` holds the root
 /// variable), so the closure's copy of another field `s.n` is the function's.
 #[test]
-#[ignore = "review4: a move closure moving `&mut s.f` shares the whole of `s`, not only the field"]
+
 fn review4_move_closure_with_an_alias_into_a_field_shares_the_whole_struct() {
     ints(
         r#"

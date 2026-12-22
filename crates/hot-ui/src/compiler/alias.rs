@@ -1399,6 +1399,52 @@ impl Rw {
                         }
                     }
                 }
+                // A `move` closure that keeps `r = &mut s.xs` and uses `s` itself too: in Rust it
+                // captures `r` and copies of the parts of `s` it uses (disjoint captures). Here
+                // its uses of `s` read a copy of `s` taken where the closure is made, and the
+                // writes through `r` go to `s`, shared.
+                let mut copies = Vec::new();
+                if *moves {
+                    let mut roots = BTreeSet::new();
+                    for c in captures.iter() {
+                        if let Some(a) = alias(env, c).filter(|a| a.wrap) {
+                            names_in(&a.place, &mut roots);
+                            roots.remove(c.as_str());
+                        }
+                    }
+                    for root in roots {
+                        if captures.contains(&root)
+                            && !names.contains(&root)
+                            && !env.contains_key(&root)
+                        {
+                            let copy = self.temp(&format!("{root}_"));
+                            inner.insert(
+                                root.clone(),
+                                Alias {
+                                    place: var(&copy, span),
+                                    wrap: false,
+                                    rename: true,
+                                },
+                            );
+                            copies.push(StmtIr::Let {
+                                pat: PatIr::Ident {
+                                    name: copy,
+                                    sub: None,
+                                },
+                                init: Some(mk(
+                                    ExprKind::MethodCall {
+                                        recv: Box::new(var(&root, span)),
+                                        method: "clone".to_string(),
+                                        args: Vec::new(),
+                                        turbofish: None,
+                                    },
+                                    span,
+                                )),
+                                diverge: None,
+                            });
+                        }
+                    }
+                }
                 let body = self.value(body, &inner, "the value of a closure");
                 // A `move` closure moves a `&mut` it captures, not what it points to: the
                 // variable the place is in stays shared with the function; the closure's other
@@ -1410,12 +1456,20 @@ impl Rw {
                     }
                 }
                 let captures = free_variables(&params, &body);
-                ExprKind::Closure {
+                let closure = ExprKind::Closure {
                     params: Arc::new(params),
                     body: Arc::new(body),
                     captures: Arc::new(captures),
                     moves: *moves,
                     by_ref: Arc::new(by_ref.into_iter().collect()),
+                };
+                if copies.is_empty() {
+                    closure
+                } else {
+                    ExprKind::Block(BlockIr {
+                        stmts: copies,
+                        tail: Some(Box::new(mk(closure, span))),
+                    })
                 }
             }
             ExprKind::Async { body, captures } => {
