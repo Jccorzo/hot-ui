@@ -156,37 +156,84 @@ pub fn grown((P)) -> i64 { let mut grid = vec![vec![1, 2], vec![3, 4]]; let mut 
     );
 }
 
-/// An untyped closure parameter given a place is the place only by its own name: moved into
-/// another binding (`let w = v;`, `match v { w => .. }`) the write goes to a copy, silently.
-/// Typed `|v: &mut i64|`, the same bodies write through.
+/// An untyped closure parameter given a place is the place only by its own name: bound to
+/// another name (`let w = v;`, `match v { w => .. }`) it would be a copy, so that is a
+/// diagnostic where it happens (decided at run time: given a value, the same code runs). Typed
+/// `|v: &mut i64|`, the same bodies write through. A write through `*w` where `w` holds no
+/// place is a diagnostic too, whatever made it a copy.
 #[test]
-#[ignore = "review4: an untyped &mut closure parameter rebound (`let w = v`) writes a copy"]
 fn review4_an_untyped_place_parameter_rebound_writes_a_copy() {
-    ints(
-        r#"
+    let body = r#"
 fn twice(mut f: impl FnMut(&mut i64)) -> i64 { let mut n = 1; f(&mut n); f(&mut n); n }
 fn list(mut f: impl FnMut(&mut Vec<i64>)) -> i64 { let mut v = vec![1]; f(&mut v); v.len() as i64 * 10 + v[0] }
 pub fn rebound((P)) -> i64 { twice(|v| { let w = v; *w += 1; }) }
 pub fn matched((P)) -> i64 { twice(|v| { match v { w => *w += 4 } }) }
 pub fn pushed((P)) -> i64 { list(|v| { let w = v; w.push(4); }) }
+pub fn kept((P)) -> i64 { let mut keep = Vec::new(); twice(|v| { keep.push(v); }) + keep.len() as i64 }
 pub fn typed((P)) -> i64 { twice(|v: &mut i64| { let w = v; *w += 1; }) }
-"#,
-        &[("rebound", 3), ("matched", 9), ("pushed", 21), ("typed", 3)],
-    );
+pub fn by_value((P)) -> i64 { let f = |v| { let w = v; match v { k => k + w } }; f(2) }
+pub fn deref_copy((P)) -> i64 { let mut n = 1; let mut w = n; *w += 1; n + w }
+"#;
+    let e = engine(body);
+    for (f, want) in [
+        ("rebound", "`v` is a `&mut` place here (its call gave one), which cannot be bound to another name"),
+        ("matched", "`v` is a `&mut` place here (its call gave one), which cannot be matched into a binding"),
+        ("pushed", "cannot be bound to another name"),
+        ("kept", "cannot be kept as an element of a list"),
+        ("deref_copy", "`*w = ..` writes through `w`, which holds a copy here"),
+    ] {
+        let got = outcome(&e, f);
+        assert!(matches!(&got, Err(m) if m.contains(want)), "{f}: {got:?}");
+    }
+    assert_eq!(outcome(&e, "typed"), Ok(HotVal::Int(3)));
+    assert_eq!(outcome(&e, "by_value"), Ok(HotVal::Int(4)));
 }
 
-/// A `&mut` loop element kept in data (`Some(x)`, `refs.push(x)`) switches the loop to its
-/// index form, but what is kept is still a copy: the write after the loop is lost.
+/// A `&mut` kept in data (`Some(x)`, `refs.push(x)`, `(r, 1)`, `vec![r]`, `refs.push(&mut
+/// v[0])`) would be a copy of what it points to: a diagnostic where it is kept, in a loop or
+/// not.
 #[test]
-#[ignore = "review4: a &mut loop element kept in an Option or a list is a silent copy"]
 fn review4_a_loop_element_kept_in_data_is_a_copy() {
-    ints(
-        r#"
+    let body = r#"
 pub fn last((P)) -> i64 { let mut v = vec![1, 2, 3]; let mut last = None; for x in v.iter_mut() { last = Some(x); } if let Some(l) = last { *l += 100; } v[0] * 1000 + v[2] }
 pub fn refs((P)) -> i64 { let mut v = vec![1, 2, 3]; let mut refs = Vec::new(); for x in v.iter_mut() { refs.push(x); } for r in refs { *r += 1; } v[0] * 100 + v[1] * 10 + v[2] }
-"#,
-        &[("last", 1103), ("refs", 234)],
-    );
+pub fn pushed((P)) -> i64 { let mut v = vec![1]; let mut refs = Vec::new(); refs.push(&mut v[0]); *refs[0] += 5; v[0] }
+pub fn some((P)) -> i64 { let mut n = 1; let r = &mut n; let o = Some(r); if let Some(q) = o { *q += 5; } n }
+pub fn tuple((P)) -> i64 { let mut n = 1; let r = &mut n; let t = (r, 1); *t.0 += 5; n }
+pub fn list((P)) -> i64 { let mut n = 1; let r = &mut n; let t = vec![r]; for q in t { *q += 5; } n }
+pub fn fine((P)) -> i64 { let mut v = vec![1, 2]; let mut keep = Vec::new(); for x in v.iter_mut() { *x += 1; keep.push(*x); } v[0] * 1000 + v[1] * 100 + keep[0] * 10 + keep[1] }
+"#;
+    let e = engine(body);
+    for (f, want) in [
+        (
+            "last",
+            "`x` is a `&mut` reference, which cannot be kept as the value of an enum",
+        ),
+        (
+            "refs",
+            "`x` is a `&mut` reference, which cannot be kept as an element of a list",
+        ),
+        (
+            "pushed",
+            "a `&mut` reference cannot be kept as an element of a list",
+        ),
+        (
+            "some",
+            "`r` is a `&mut` reference, which cannot be kept as the value of an enum",
+        ),
+        (
+            "tuple",
+            "`r` is a `&mut` reference, which cannot be kept as an element of a tuple",
+        ),
+        (
+            "list",
+            "`r` is a `&mut` reference, which cannot be kept as an element of a list",
+        ),
+    ] {
+        let got = outcome(&e, f);
+        assert!(matches!(&got, Err(m) if m.contains(want)), "{f}: {got:?}");
+    }
+    assert_eq!(outcome(&e, "fine"), Ok(HotVal::Int(2323)));
 }
 
 /// Decided (review 4): an `f32` constant is the `f64` of its shortest representation, the value

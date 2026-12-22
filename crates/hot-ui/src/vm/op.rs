@@ -153,6 +153,9 @@ ops! {
     MutWrap,
     /// Write what host calls wrote through the places this frame handed over into those places.
     Flush,
+    /// The next instruction (a [`Op::Fail`]) runs only when local `bx` is a place on this call
+    /// (an untyped closure parameter given one, or a capture of one); otherwise it is skipped.
+    FailIfPlace,
 }
 
 impl Op {

@@ -419,6 +419,28 @@ impl<'c, 'a> Gen<'c, 'a> {
         Ok(())
     }
 
+    /// When `e` names a local that is a place on some calls (an untyped closure parameter), a
+    /// run-time diagnostic at `e` for when it is one: `what` it would be done with copies it.
+    fn fail_if_place(&mut self, e: &ExprIr, what: &str) -> R<()> {
+        let Some(v) = e.as_var() else {
+            return Ok(());
+        };
+        let Some(slot) = self.local(v).filter(|s| self.maybe_places.contains(s)) else {
+            return Ok(());
+        };
+        let msg = format!(
+            "`{v}` is a `&mut` place here (its call gave one), which cannot be {what} in a hot \
+             view: change the value through `{v}` itself"
+        );
+        let ix = self.str_ix(&msg);
+        if ix > u32::from(u16::MAX) {
+            return Ok(());
+        }
+        self.emit(Op::FailIfPlace, 0, u32::from(slot), e.span)?;
+        self.emit(Op::Fail, 0, ix, e.span)?;
+        Ok(())
+    }
+
     fn str_ix(&mut self, s: &str) -> u32 {
         self.strs.push(Rc::from(s));
         (self.strs.len() - 1) as u32
@@ -620,6 +642,9 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn let_stmt(&mut self, pat: &PatIr, init: Option<&ExprIr>, diverge: Option<&ExprIr>) -> R<()> {
         let span = init.map_or(Span::default(), |e| e.span);
+        if let Some(e) = init.filter(|_| !matches!(pat, PatIr::Wild)) {
+            self.fail_if_place(e, "bound to another name (`let w = v`)")?;
+        }
         match init {
             Some(e) => self.expr(e)?,
             None => self.unit(self.span)?,
@@ -822,7 +847,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 self.depth -= 1;
                 Ok(())
             }
-            ExprKind::Assign { target, value } => self.assign(None, target, value, span),
+            ExprKind::Assign { target, value } => {
+                self.fail_if_place(value, "assigned to another variable")?;
+                self.assign(None, target, value, span)
+            }
             ExprKind::AssignOp { op, target, value } => self.assign(Some(*op), target, value, span),
             ExprKind::If { cond, then, els } => {
                 self.expr(cond)?;
@@ -839,6 +867,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 els,
             } => {
                 self.scopes.push(Vec::new());
+                self.fail_if_place(expr, "matched into a binding")?;
                 self.expr(expr)?;
                 let p = self.pattern(pat)?;
                 let cells = self.take_cells();
@@ -917,6 +946,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             ExprKind::Tuple(items) | ExprKind::Array(items) => {
                 for it in items {
+                    self.fail_if_place(it, "kept as an element of a tuple or a list")?;
                     self.expr(it)?;
                 }
                 let op = if matches!(e.kind, ExprKind::Tuple(_)) {
@@ -938,6 +968,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             ExprKind::Struct { path, fields, rest } => {
                 for (_, f) in fields {
+                    self.fail_if_place(f, "kept as a field")?;
                     self.expr(f)?;
                 }
                 if let Some(r) = rest {
@@ -1550,6 +1581,14 @@ impl<'c, 'a> Gen<'c, 'a> {
     }
 
     fn match_expr(&mut self, scrut: &ExprIr, arms: &[ArmIr], span: Span) -> R<()> {
+        let binds = arms.iter().any(|a| {
+            let mut n = std::collections::BTreeSet::new();
+            a.pat.bound_names(&mut n);
+            !n.is_empty()
+        });
+        if binds {
+            self.fail_if_place(scrut, "matched into a binding")?;
+        }
         self.expr(scrut)?;
         let mut to_end = Vec::new();
         for arm in arms {
@@ -1588,6 +1627,18 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn call(&mut self, func: &ExprIr, args: &[ExprIr], span: Span) -> R<()> {
         let argc = self.argc(args.len(), span)?;
+        // A constructor of data (`Some(v)`, `Ok(v)`, a variant or tuple struct) keeps it.
+        if let ExprKind::Path(segs) = &func.kind {
+            if segs
+                .last()
+                .and_then(|s| s.chars().next())
+                .is_some_and(char::is_uppercase)
+            {
+                for a in args {
+                    self.fail_if_place(a, "kept in an enum or a struct")?;
+                }
+            }
+        }
         let ExprKind::Path(segs) = &func.kind else {
             // A closure value (`(s.on_edit)(&mut x)`): its `x: &mut T` parameters write back
             // as a named closure's do.
@@ -1739,6 +1790,14 @@ impl<'c, 'a> Gen<'c, 'a> {
         turbofish: Option<&str>,
         span: Span,
     ) -> R<()> {
+        if matches!(
+            method,
+            "push" | "insert" | "push_back" | "push_front" | "replace" | "get_or_insert"
+        ) {
+            for a in args {
+                self.fail_if_place(a, "kept as an element of a list")?;
+            }
+        }
         // `v.drain(a..)` and `v.drain(..)`: the start alone (to the end of the list).
         if let (
             "drain",
@@ -2141,6 +2200,34 @@ impl<'c, 'a> Gen<'c, 'a> {
         value: &ExprIr,
         span: Span,
     ) -> R<()> {
+        // `*w = ..` through a name the compiler did not make a place (a `&mut` rebound or
+        // taken out of data it could not follow): writing it would change a copy.
+        if let ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } = &target.kind
+        {
+            if let Some(v) = expr.as_var() {
+                if let Some(slot) = self.local(v) {
+                    let place = self.mut_params.contains(&slot)
+                        || self.ref_slots.contains(&slot)
+                        || self.maybe_places.contains(&slot)
+                        || self.closure_params.contains(&slot);
+                    if !place {
+                        self.fail(
+                            &format!(
+                                "`*{v} = ..` writes through `{v}`, which holds a copy here, not \
+                                 a `&mut` place: in a hot view a `&mut` stays one as a \
+                                 parameter or `let r = &mut ..`, not when kept in data or bound \
+                                 again"
+                            ),
+                            span,
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         self.expr(value)?;
         let mut t = target;
         while let ExprKind::Unary {

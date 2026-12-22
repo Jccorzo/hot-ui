@@ -1037,6 +1037,16 @@ impl Rw {
 
     /// `e` where it is a value kept or stored (`what`): a `&mut` there would be a copy.
     fn value(&mut self, e: &ExprIr, env: &Env, what: &str) -> ExprIr {
+        // A `&mut` name kept in data would be a copy of what it points to.
+        if let Some(n) = e.as_var().filter(|n| alias(env, n).is_some()) {
+            return refused(
+                format!(
+                    "`{n}` is a `&mut` reference, which cannot be kept as {what} in a hot view: \
+                     change the value through `{n}` where it is, or keep an index instead"
+                ),
+                e.span,
+            );
+        }
         if let ExprKind::RefMut(inner) = &e.kind {
             if !is_place(&self.expr(inner, env)) {
                 return self.expr(e, env);
@@ -1155,10 +1165,24 @@ impl Rw {
                         );
                     }
                 }
+                // What these keep is data: a `&mut` handed to one would be a copy.
+                let keeps = matches!(
+                    method.as_str(),
+                    "push" | "insert" | "push_back" | "push_front" | "replace" | "get_or_insert"
+                );
                 ExprKind::MethodCall {
                     recv: Box::new(self.expr(recv, env)),
                     method: method.clone(),
-                    args: args.iter().map(|a| self.arg(a, env)).collect(),
+                    args: args
+                        .iter()
+                        .map(|a| {
+                            if keeps {
+                                self.value(a, env, "an element of a list")
+                            } else {
+                                self.arg(a, env)
+                            }
+                        })
+                        .collect(),
                     turbofish: turbofish.clone(),
                 }
             }

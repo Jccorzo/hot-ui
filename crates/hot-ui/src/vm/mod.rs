@@ -2287,6 +2287,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         self.cell_op(op, base + bx)
                     }
                     Op::MutWrap => self.arg_places = ArgPlaces::Wrap(bx as u32),
+                    Op::FailIfPlace => {
+                        let s = bx as u16;
+                        let given = self.frames[fi].extra.as_ref().is_some_and(|e| {
+                            e.given.contains(&s) || e.params.iter().any(|(p, _)| *p == s)
+                        });
+                        if !given {
+                            pc += 1;
+                        }
+                    }
                     Op::Flush => {
                         self.arg_places = ArgPlaces::None;
                         if self.frames[fi].extra.is_some() {
