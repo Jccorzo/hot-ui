@@ -47,7 +47,12 @@ cargo test --no-default-features    # keyed state without the engine
 - `tests/ids.rs`: which integer id salts give the compiled id when interpreted (`make_persistent_id`, `push_id`, `Grid::new`).
 - `tests/reload.rs` (`hot-ui`): views compiled before any reload and interpreted after one, every return shape, `&mut` state written back, keyed state carried across a reload in both directions, the three outcomes of a failed frame (discarded and redrawn by the last good version; skipped until the next save; both drawn in one frame when egui has no pass left to discard), the discard of a failed view without a `ui` on its own context, and a watcher started twice.
 - `tests/review.rs` (`hot-ui`): the `colors` view (array fields) and a helper called inside a container closure, interpreted through the registry.
-- `tests/diagnostics.rs`: mistakes in interpreted views are diagnostics with near-miss hints, at the right line, and never panic.
+- `tests/writes.rs`: a writing widget writes its place only when egui changed the value: never when disabled, invisible, clipped out of a scroll area or in a collapsed header's body, and never for a click that changes nothing.
+- `tests/diagnostics.rs`: mistakes in interpreted views are diagnostics with near-miss hints, at the right line, and never panic; numbers egui would assert on are refused, and `f32::INFINITY` is accepted where egui reads it as "no limit".
+- `tests/sweep.rs`: every method and function of the bridge, from its name tables, fed NaN, the infinities, -1, 0, `f32::MAX`, `1e30`, a tiny value, the integer extremes and huge strings in each argument: a diagnostic or a normal frame, never a panic or a stall. It takes about 40 s in a debug build.
+- `tests/review2.rs`: non-finite numbers that once reached egui's asserts through the bridge.
+- `tests/filters.rs`: the engine's context and outside filters reach every `ui.` method and every effect outside the UI.
+- `tests/contexts.rs`: a cloned context, a context used from two threads in turn, a context run inside another's frame, and a panic in compiled code the view calls.
 - `tests/known_names.rs`: every name the bridge reports is one it dispatches.
 - `tests/state.rs`: `hot_state` and `set_hot_state` in every build, a store per context, freed with it.
 
@@ -57,4 +62,4 @@ cargo test --no-default-features    # keyed state without the engine
 cargo test --release --test timing -- --ignored --nocapture --test-threads=1
 ```
 
-It prints the median frame time, and the time spent in the view, over 400 headless 800×600 frames after a warm-up, compiled and interpreted, for three views: 104 display widgets in a grid, 96 widgets with one `ui.horizontal(|ui| ..)` closure per row, and 100 widgets writing through `&mut` (25 rows of a checkbox, a slider, a text edit and a drag value). The figures in the README were measured this way, once, on 2026-12-21.
+It prints the median frame time, and the time spent in the view, over 400 headless 800×600 frames after a warm-up, compiled and interpreted, for three views: 104 display widgets in a grid, 96 widgets with one `ui.horizontal(|ui| ..)` closure per row, and 100 widgets writing through `&mut` (25 rows of a checkbox, a slider, a text edit and a drag value). The README gives the interpreted / compiled ratios from three runs on 2026-12-22, not the absolute times: on the machine they were measured on, the same view's medians moved by a third from run to run.
