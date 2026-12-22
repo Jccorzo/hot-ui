@@ -581,7 +581,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.update_while_editing(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_vec2_any(a, c, 0)?;
+                    let v = hot_num2(a, c, 0, HotNum::Step)?;
                     ::std::boxed::Box::new(move |d| d.min_size(v))
                 }
                 _ => return ::std::result::Result::Err(unknown("DragValue")),
@@ -606,7 +606,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.desired_width(v))
                 }
                 NodeM::DesiredRows => {
-                    let v = hot_usize(a, c, 0)?;
+                    let v = hot_text_rows(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.desired_rows(v))
                 }
                 NodeM::CharLimit => {
@@ -655,7 +655,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.horizontal_align(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_vec2_any(a, c, 0)?;
+                    let v = hot_num2(a, c, 0, HotNum::Step)?;
                     ::std::boxed::Box::new(move |e| e.min_size(v))
                 }
                 NodeM::Prefix => {

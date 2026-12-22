@@ -66,6 +66,16 @@ pub fn hot_response_method(
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<EguiBackend>>, ::std::string::String>
 {
+    hot_guarded(ctx, method, |ctx| hot_response_method_unguarded(o, method, args, ctx))
+}
+
+fn hot_response_method_unguarded(
+    o: &hot_ui::OpaqueVal,
+    method: &str,
+    args: &[hot_ui::RtVal<EguiBackend>],
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<EguiBackend>>, ::std::string::String>
+{
     if let ::std::option::Option::Some(r) = o.downcast_ref::<__egui::Response>() {
         return match RespM::lookup(method) {
             ::std::option::Option::Some(m) => hot_response_call(r, m, args, ctx),
@@ -251,7 +261,13 @@ pub fn hot_response_call(
         }
         RespM::Union => {
             hot_arity(args, c, 1)?;
-            resp(r.union(hot_opaque(args, c, 0, "a Response")?))
+            let other: __egui::Response = hot_opaque(args, c, 0, "a Response")?;
+            if other.layer_id != r.layer_id {
+                return ::std::result::Result::Err(::std::string::String::from(
+                    "`union` of two responses on different layers (a `Window`, `Area` or popup has its own): egui asserts against it",
+                ));
+            }
+            resp(r.union(other))
         }
         RespM::ScrollToMe => {
             hot_arity(args, c, 1)?;

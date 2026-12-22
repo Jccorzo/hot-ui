@@ -344,6 +344,7 @@ hot_egui_names! {
         BackdropColor = "backdrop_color",
         ShowUi = "show_ui",
         ShowIndex = "show_index",
+        ShowRows = "show_rows",
         SelectedText = "selected_text",
         Width = "width",
         Height = "height",

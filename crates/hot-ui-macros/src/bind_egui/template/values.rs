@@ -345,8 +345,16 @@ pub fn hot_value_method(
     if let ::std::option::Option::Some(t) = o.downcast_ref::<__egui::RichText>() {
         let t = t.clone();
         let v = match m {
-            ValM::Size => t.size(hot_text_size(args, c, 0)?),
-            ValM::ExtraLetterSpacing => t.extra_letter_spacing(hot_num(args, c, 0, HotNum::LetterSpacing)?),
+            ValM::Size => {
+                let size = hot_text_size(args, c, 0)?;
+                hot_text_extent(&t, 2.0 * size, c)?;
+                t.size(size)
+            }
+            ValM::ExtraLetterSpacing => {
+                let spacing = hot_num(args, c, 0, HotNum::LetterSpacing)?;
+                hot_text_extent(&t, spacing.abs(), c)?;
+                t.extra_letter_spacing(spacing)
+            }
             ValM::LineHeight => {
                 t.line_height(hot_arg(args, c, 0, "an Option<f32>", |h| match h {
                     hot_ui::HotVal::Opt(::std::option::Option::None) => {
@@ -359,7 +367,11 @@ pub fn hot_value_method(
                 })?)
             }
             ValM::Family => t.family(hot_enum(args, c, 0, "FontFamily")?),
-            ValM::Font => t.font(hot_opaque(args, c, 0, "a FontId")?),
+            ValM::Font => {
+                let font: __egui::FontId = hot_opaque(args, c, 0, "a FontId")?;
+                hot_text_extent(&t, 2.0 * font.size, c)?;
+                t.font(font)
+            }
             ValM::TextStyle => t.text_style(hot_enum(args, c, 0, "TextStyle")?),
             ValM::Heading => t.heading(),
             ValM::Monospace => t.monospace(),

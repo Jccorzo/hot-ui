@@ -109,7 +109,7 @@ fn unknown_function() {
 fn wrong_argument_type() {
     assert_diag(
         "ui.add_space(\"wide\");",
-        "`add_space` expects a number (not NaN) as argument 1, got str",
+        "`add_space` expects a number from -67108864 to 67108864 (not NaN) as argument 1, got str",
         None,
     );
     assert_diag(
@@ -235,7 +235,7 @@ fn values_egui_asserts_on_are_diagnostics() {
     for (body, message) in [
         (
             "ui.set_width(-1.0);",
-            "`set_width` expects a size (a number >= 0, or `f32::INFINITY`)",
+            "`set_width` expects a size (a number from 0 to 67108864)",
         ),
         (
             "ui.set_min_height(-1.0);",
@@ -247,7 +247,7 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "ui.allocate_space(egui::vec2(-10.0, 1.0));",
-            "`allocate_space` expects a Vec2, each part a size (a number >= 0, or `f32::INFINITY`)",
+            "`allocate_space` expects a Vec2, each part a size (a number from 0 to 67108864)",
         ),
         (
             "ui.add_sized([-1.0, 1.0], Button::new(\"x\"));",
@@ -312,11 +312,11 @@ fn numbers_egui_panics_on_are_diagnostics() {
     for (body, message) in [
         (
             "ui.add_space(nan);",
-            "`add_space` expects a number (not NaN)",
+            "`add_space` expects a number from -67108864 to 67108864 (not NaN)",
         ),
         (
             "ui.allocate_space(egui::vec2(-1.0, 1.0));",
-            "`allocate_space` expects a Vec2, each part a size (a number >= 0, or `f32::INFINITY`)",
+            "`allocate_space` expects a Vec2, each part a size (a number from 0 to 67108864)",
         ),
         (
             "ui.label(RichText::new(\"x\").extra_letter_spacing(3.0e9));",
@@ -324,7 +324,7 @@ fn numbers_egui_panics_on_are_diagnostics() {
         ),
         (
             "ui.set_width(nan);",
-            "`set_width` expects a size (a number >= 0, or `f32::INFINITY`)",
+            "`set_width` expects a size (a number from 0 to 67108864)",
         ),
         ("ui.set_max_width(-inf);", "`set_max_width` expects a size"),
         (
@@ -345,15 +345,15 @@ fn numbers_egui_panics_on_are_diagnostics() {
         ),
         (
             "egui::ScrollArea::vertical().vertical_scroll_offset(nan).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset` expects a number (not NaN)",
+            "`vertical_scroll_offset` expects an offset from -268435456 to 268435456",
         ),
         (
             "egui::ScrollArea::horizontal().vertical_scroll_offset(3.0e38).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset(300000000000000000000000000000000000000)` on an axis that does not scroll must be between `-f32::MAX / 32` and `f32::MAX / 32`",
+            "`vertical_scroll_offset` expects an offset from -268435456 to 268435456",
         ),
         (
             "egui::ScrollArea::vertical().hscroll(false).horizontal_scroll_offset(-inf).show(ui, |ui| { ui.label(\"x\"); });",
-            "`horizontal_scroll_offset(-inf)` on an axis that does not scroll",
+            "`horizontal_scroll_offset` expects an offset",
         ),
         (
             "egui::ScrollArea::vertical().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); });",
@@ -389,19 +389,55 @@ fn numbers_egui_panics_on_are_diagnostics() {
         ),
         (
             "egui::Panel::left(\"p\").exact_size(-inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
-            "`exact_size` expects a number (not -inf)",
+            "`exact_size` expects a number from -67108864 to 67108864",
         ),
         (
             "Frame::new().stroke(egui::Stroke::new(nan, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
-            "`stroke` expects a Stroke or (width, Color32), the width a finite number",
+            "`stroke` expects a Stroke or (width, Color32), the width a number from -67108864 to 67108864 (not NaN)",
         ),
         (
             "egui::Grid::new(\"g\").min_col_width(nan).show(ui, |ui| { ui.label(\"x\"); });",
-            "`min_col_width` expects a number (not NaN)",
+            "`min_col_width` expects a number from -67108864 to 67108864 (not NaN)",
         ),
         (
-            "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"g\").min_col_width(inf).show(ui, |ui| { ui.label(\"x\"); }); });",
-            "`min_col_width(inf)` in a right-to-left layout",
+            "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"g\").show(ui, |ui| { ui.label(\"x\"); }); });",
+            "`Grid::show` in a right-to-left layout: egui does not lay grids out right to left",
+        ),
+        (
+            "for _ in 0..40 { ui.add_space(1.0e7); } ui.label(\"x\");",
+            "`add_space` moved the `ui` out of the layout range: the next widget goes at y = 27",
+        ),
+        (
+            "ui.horizontal(|ui| { for _ in 0..5 { ui.add(Button::new(\"b\").min_size(egui::vec2(6.0e7, 1.0))); } });",
+            "`add` moved the `ui` out of the layout range: the next widget goes at x = 3",
+        ),
+        (
+            "ui.add(Button::new(\"b\").stroke(egui::Stroke::new(inf, Color32::RED)));",
+            "`stroke` expects a Stroke or (width, Color32), the width a number from -67108864 to 67108864",
+        ),
+        (
+            "ui.add(Button::new(\"b\").right_text(\"r\").gap(1.07e9));",
+            "`gap` expects a number from -67108864 to 67108864",
+        ),
+        (
+            "ui.label(RichText::new(\"abcdefghij\".repeat(30)).extra_letter_spacing(7.2e6));",
+            "`extra_letter_spacing` would make a text of 300 characters about",
+        ),
+        (
+            "egui::ScrollArea::vertical().show_rows(ui, 20.0, 1000000000, |ui, rows| { ui.label(\"x\"); });",
+            "`show_rows`: 1000000000 rows of 20 points make the content",
+        ),
+        (
+            "egui::Grid::new(\"g\").show(ui, |ui| { ui.add_space(4.0); });",
+            "`add_space` in a `Grid`'s own `ui`: egui asserts against it",
+        ),
+        (
+            "ui.horizontal(|ui| { ui.indent(\"i\", |ui| { ui.label(\"x\"); }); });",
+            "`indent` in a horizontal layout: egui asserts that only a vertical layout is indented",
+        ),
+        (
+            "let a = ui.label(\"a\"); let w = egui::Area::new(egui::Id::new(\"a\")).show(ui.ctx(), |ui| { ui.label(\"in\"); }); let _ = a.union(w.response);",
+            "`union` of two responses on different layers",
         ),
         (
             "ui.label(RichText::new(\"x\").size(nan));",
@@ -422,26 +458,30 @@ fn numbers_egui_panics_on_are_diagnostics() {
 #[test]
 fn numbers_egui_accepts_are_accepted() {
     for body in [
-        "ui.set_max_width(inf);",
-        "ui.set_max_height(inf);",
-        "ui.set_max_size(egui::vec2(inf, inf));",
+        "ui.set_max_width(6.0e7);",
+        "ui.set_max_height(6.0e7);",
+        "ui.set_max_size(egui::vec2(6.0e7, 6.0e7));",
         "ui.add_space(-4.0);",
-        "ui.add_space(-1.0e37);",
-        "ui.add_space(1.0e30);",
-        "ui.allocate_space(egui::vec2(1.0e30, 0.0));",
-        "egui::Grid::new(\"m\").min_col_width(inf).min_row_height(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
-        "egui::Panel::left(\"q\").exact_size(-f32::MAX).show_inside(ui, |ui| { ui.label(\"x\"); });",
+        "ui.add_space(-6.0e7);",
+        "ui.add_space(6.0e7);",
+        "ui.allocate_space(egui::vec2(6.0e7, 0.0));",
+        "for _ in 0..4 { ui.add_space(6.0e7); } ui.label(\"far but in range\");",
+        "egui::Grid::new(\"m\").min_col_width(6.0e7).min_row_height(-6.0e7).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Panel::left(\"q\").exact_size(-6.0e7).show_inside(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Grid::new(\"g2\").show(ui, |ui| { ui.vertical(|ui| { ui.add_space(4.0); }); ui.label(\"x\"); });",
+        "ui.vertical(|ui| { ui.indent(\"i\", |ui| { ui.label(\"x\"); }); });",
+        "let a = ui.label(\"a\"); let b = ui.label(\"b\"); let _ = a.union(b);",
         "ui.set_opacity(1.5);",
         "ui.multiply_opacity(nan);",
         "ui.set_row_height(-3.0);",
         "ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(inf));",
-        "egui::ScrollArea::vertical().max_height(inf).max_width(-1.0).vertical_scroll_offset(-f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::ScrollArea::vertical().max_height(inf).max_width(-1.0).vertical_scroll_offset(-2.6e8).show(ui, |ui| { ui.label(\"x\"); });",
         "egui::Grid::new(\"g\").max_col_width(inf).spacing([4.0, -2.0]).min_row_height(-1.0).show(ui, |ui| { ui.label(\"x\"); });",
         "egui::Window::new(\"w\").min_width(-5.0).max_width(inf).max_size(egui::vec2(inf, inf)).default_pos(egui::pos2(-1.0e30, -inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
         "egui::Panel::left(\"p\").min_size(-1.0).max_size(inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
         "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(1.5).linear_multiply(2.0).lerp_to_gamma(Color32::BLUE, 1.25)));",
         "Frame::new().multiply_with_opacity(1.5).inner_margin(-3.0).stroke(egui::Stroke::new(-1.0, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
-        "ui.add(Button::new(\"b\").min_size(egui::vec2(-5.0, nan)).gap(-2.0).stroke(egui::Stroke::new(inf, Color32::RED)));",
+        "ui.add(Button::new(\"b\").min_size(egui::vec2(-5.0, nan)).gap(-2.0).stroke(egui::Stroke::new(-1.0, Color32::RED)));",
         "ui.add(egui::ProgressBar::new(nan));",
         "ui.label(RichText::new(\"big\").size(4000.0));",
         "let mut v = 1.0; ui.add(egui::Slider::new(&mut v, 0.0..=(1.0_f64 / 0.0)).logarithmic(true));",
@@ -461,9 +501,8 @@ fn numbers_egui_accepts_are_accepted() {
 #[test]
 fn number_constants_reach_the_same_checks() {
     run_ok(
-        "ui.set_max_width(f32::INFINITY);\n\
-         ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(f32::INFINITY));\n\
-         egui::ScrollArea::vertical().max_height(f32::INFINITY).vertical_scroll_offset(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });\n\
+        "ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(f32::INFINITY));\n\
+         egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
          let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));\n\
          let mut w = 1.0; ui.add(egui::Slider::new(&mut w, 0.0..=f64::INFINITY).logarithmic(true));\n\
          egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX / 32.0, -f32::MAX)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
@@ -471,9 +510,13 @@ fn number_constants_reach_the_same_checks() {
     for (body, message) in [
         (
             "ui.add_space(f32::NAN);",
-            "`add_space` expects a number (not NaN)",
+            "`add_space` expects a number from -67108864 to 67108864 (not NaN)",
         ),
         ("ui.set_width(f32::NAN);", "`set_width` expects a size"),
+        (
+            "ui.set_max_width(f32::INFINITY);",
+            "`set_max_width` expects a size (a number from 0 to 67108864)",
+        ),
         (
             "ui.set_max_width(f32::NEG_INFINITY);",
             "`set_max_width` expects a size",
@@ -492,6 +535,91 @@ fn number_constants_reach_the_same_checks() {
         ),
     ] {
         assert_diag(body, message, None);
+    }
+}
+
+/// The one place the bridge is stricter than compiled egui: the layout guard. Each of these
+/// runs in compiled egui (in a debug build, alone, in a top-down `ui`), but a sum of them, or
+/// the next widget, would not; the bridge keeps a `Ui` within 2^28 points (268435456) and
+/// takes a space, size or spacing of at most 2^26 points (67108864) at a time.
+#[test]
+fn stricter_than_compiled_egui() {
+    type View = fn(&mut egui::Ui);
+    let compiled: &[(&str, View)] = &[
+        ("ui.set_max_width(f32::INFINITY);", |ui| {
+            ui.set_max_width(f32::INFINITY)
+        }),
+        ("ui.add_space(1.0e30);", |ui| ui.add_space(1.0e30)),
+        ("ui.add_space(f32::INFINITY);", |ui| {
+            ui.add_space(f32::INFINITY)
+        }),
+        ("ui.allocate_space(egui::vec2(1.0e30, 0.0));", |ui| {
+            ui.allocate_space(egui::vec2(1.0e30, 0.0));
+        }),
+        (
+            "egui::Grid::new(\"m\").min_col_width(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });",
+            |ui| {
+                egui::Grid::new("m")
+                    .min_col_width(f32::INFINITY)
+                    .show(ui, |ui| {
+                        ui.label("x");
+                    });
+            },
+        ),
+        (
+            "egui::Panel::left(\"q\").exact_size(-f32::MAX).show_inside(ui, |ui| { ui.label(\"x\"); });",
+            |ui| {
+                egui::Panel::left("q").exact_size(-f32::MAX).show(ui, |ui| {
+                    ui.label("x");
+                });
+            },
+        ),
+        (
+            "egui::ScrollArea::vertical().vertical_scroll_offset(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .vertical_scroll_offset(f32::MAX)
+                    .show(ui, |ui| {
+                        ui.label("x");
+                    });
+            },
+        ),
+        (
+            "ui.add(egui::ProgressBar::new(0.5).desired_width(f32::INFINITY));",
+            |ui| {
+                ui.add(egui::ProgressBar::new(0.5).desired_width(f32::INFINITY));
+            },
+        ),
+        (
+            "for _ in 0..40 { ui.add_space(1.0e7); } ui.label(\"x\");",
+            |ui| {
+                for _ in 0..40 {
+                    ui.add_space(1.0e7);
+                }
+                ui.label("x");
+            },
+        ),
+    ];
+    for (body, view) in compiled {
+        let ctx = egui::Context::default();
+        for frame in 0..2 {
+            let out = ctx.run_ui(common::input(frame, vec![]), view);
+            common::frame_text(out);
+        }
+        let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
+        let src = format!("pub fn v(ui: &mut egui::Ui) {{\n{body}\n}}\n");
+        engine.upsert_module("m", &src).unwrap();
+        let backend = EguiBackend::current();
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(common::input(0, vec![]), |ui| {
+            let r = backend.run_view(&engine, "m", "v", ui, vec![]);
+            let e = r.expect_err(body).one_line();
+            assert!(
+                e.contains("67108864") || e.contains("268435456"),
+                "{body}: {e}"
+            );
+        });
+        common::frame_text(out);
     }
 }
 

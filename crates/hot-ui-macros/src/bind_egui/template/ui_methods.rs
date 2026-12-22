@@ -8,6 +8,14 @@
 /// Calls `ui` method `m` with `args`.
 pub fn hot_ui_method(
     m: UiM,
+    args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<hot_ui::RtVal<EguiBackend>, ::std::string::String> {
+    hot_guarded(ctx, m.name(), |ctx| hot_ui_method_unguarded(m, args, ctx))
+}
+
+fn hot_ui_method_unguarded(
+    m: UiM,
     mut args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<hot_ui::RtVal<EguiBackend>, ::std::string::String> {
@@ -96,7 +104,13 @@ pub fn hot_ui_method(
         }
         UiM::AddSpace => {
             n(1)?;
-            ui.add_space(hot_num(a, c, 0, HotNum::NotNan)?);
+            let amount = hot_num(a, c, 0, HotNum::Space)?;
+            if HotGridUi::is_grid(ui) {
+                return ::std::result::Result::Err(::std::string::String::from(
+                    "`add_space` in a `Grid`'s own `ui`: egui asserts against it (a grid places its cells itself; put the space in a cell, `ui.vertical(|ui| ui.add_space(..))`)",
+                ));
+            }
+            ui.add_space(amount);
             unit()
         }
         UiM::EndRow => {
@@ -106,7 +120,7 @@ pub fn hot_ui_method(
         }
         UiM::SetRowHeight => {
             n(1)?;
-            ui.set_row_height(hot_f32_any(a, c, 0)?);
+            ui.set_row_height(hot_num(a, c, 0, HotNum::Step)?);
             unit()
         }
         UiM::Add => {
@@ -116,7 +130,7 @@ pub fn hot_ui_method(
         }
         UiM::AddSized => {
             n(2)?;
-            let size = hot_num2(a, c, 0, HotNum::Extent)?;
+            let size = hot_num2(a, c, 0, HotNum::Size)?;
             let w = hot_take_widget(&mut args, c, 1)?;
             resp(hot_widget_show(w, ui, HotAdd::Sized(size), c)?)
         }
@@ -134,42 +148,42 @@ pub fn hot_ui_method(
         }
         UiM::SetMinWidth => {
             n(1)?;
-            ui.set_min_width(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_min_width(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetMaxWidth => {
             n(1)?;
-            ui.set_max_width(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_max_width(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetWidth => {
             n(1)?;
-            ui.set_width(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_width(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetMinHeight => {
             n(1)?;
-            ui.set_min_height(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_min_height(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetMaxHeight => {
             n(1)?;
-            ui.set_max_height(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_max_height(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetHeight => {
             n(1)?;
-            ui.set_height(hot_num(a, c, 0, HotNum::Extent)?);
+            ui.set_height(hot_num(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetMinSize => {
             n(1)?;
-            ui.set_min_size(hot_num2(a, c, 0, HotNum::Extent)?);
+            ui.set_min_size(hot_num2(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::SetMaxSize => {
             n(1)?;
-            ui.set_max_size(hot_num2(a, c, 0, HotNum::Extent)?);
+            ui.set_max_size(hot_num2(a, c, 0, HotNum::Size)?);
             unit()
         }
         UiM::TakeAvailableWidth => {
@@ -287,7 +301,7 @@ pub fn hot_ui_method(
         }
         UiM::AllocateSpace => {
             n(1)?;
-            let (id, rect) = ui.allocate_space(hot_num2(a, c, 0, HotNum::Extent)?);
+            let (id, rect) = ui.allocate_space(hot_num2(a, c, 0, HotNum::Size)?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_val(id),
                 hot_val(rect),
@@ -296,7 +310,7 @@ pub fn hot_ui_method(
         UiM::AllocateExactSize => {
             n(2)?;
             let (rect, r) =
-                ui.allocate_exact_size(hot_num2(a, c, 0, HotNum::Extent)?, hot_opaque(a, c, 1, "a Sense")?);
+                ui.allocate_exact_size(hot_num2(a, c, 0, HotNum::Size)?, hot_opaque(a, c, 1, "a Sense")?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_val(rect),
                 hot_val(r),
@@ -304,7 +318,7 @@ pub fn hot_ui_method(
         }
         UiM::AllocateResponse => {
             n(2)?;
-            resp(ui.allocate_response(hot_num2(a, c, 0, HotNum::Extent)?, hot_opaque(a, c, 1, "a Sense")?))
+            resp(ui.allocate_response(hot_num2(a, c, 0, HotNum::Size)?, hot_opaque(a, c, 1, "a Sense")?))
         }
         UiM::TextStyleHeight => {
             n(1)?;
@@ -404,7 +418,15 @@ pub fn hot_ui_with_closure(
         UiM::CenteredAndJustified => inner(ui.centered_and_justified(|u| run(u))),
         UiM::Group => inner(ui.group(|u| run(u))),
         UiM::Scope => inner(ui.scope(|u| run(u))),
-        UiM::Indent => inner(ui.indent(hot_salt(args, c, 0)?, |u| run(u))),
+        UiM::Indent => {
+            let salt = hot_salt(args, c, 0)?;
+            if !ui.layout().is_vertical() {
+                return ::std::result::Result::Err(::std::string::String::from(
+                    "`indent` in a horizontal layout: egui asserts that only a vertical layout is indented (indent inside `ui.vertical(|ui| ..)`)",
+                ));
+            }
+            inner(ui.indent(salt, |u| run(u)))
+        }
         UiM::PushId => inner(ui.push_id(hot_salt(args, c, 0)?, |u| run(u))),
         UiM::WithLayout => inner(ui.with_layout(hot_opaque(args, c, 0, "a Layout")?, |u| run(u))),
         UiM::AddEnabledUi => inner(ui.add_enabled_ui(hot_bool(args, c, 0)?, |u| run(u))),
