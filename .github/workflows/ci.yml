@@ -151,3 +151,6 @@ jobs:
       - run: cargo test
       - run: cargo test --no-default-features
       - run: cargo test --features hot-ui
+      # egui's own debug assertions are off in this example's dev profile; this test has a
+      # profile with them on, so it builds egui once more.
+      - run: cargo test --profile egui-asserts --test egui_assertions -- --ignored
