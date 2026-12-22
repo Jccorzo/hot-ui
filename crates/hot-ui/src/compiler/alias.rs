@@ -248,6 +248,17 @@ fn let_stmt(name: &str, init: ExprIr) -> StmtIr {
     }
 }
 
+fn deref(e: ExprIr) -> ExprIr {
+    let span = e.span;
+    mk(
+        ExprKind::Unary {
+            op: UnOp::Deref,
+            expr: Box::new(e),
+        },
+        span,
+    )
+}
+
 fn at(mut e: ExprIr, span: Span) -> ExprIr {
     e.span = span;
     e
@@ -1851,7 +1862,14 @@ impl Rw {
     fn mem_place(&mut self, e: &ExprIr, env: &Env, out: &mut Vec<StmtIr>) -> Option<ExprIr> {
         let p = match &e.kind {
             ExprKind::RefMut(inner) if !is_partial_slice(inner) => self.expr(inner, env),
-            ExprKind::Path(p) if p.len() == 1 => alias(env, &p[0])?.place.clone(),
+            ExprKind::Path(p) if p.len() == 1 => match env.get(&p[0]) {
+                Some(a) if !a.rename => a.place.clone(),
+                // A `&mut` that is no alias: an untyped closure parameter (Rust gives
+                // `std::mem` nothing else by name), a place when its call gave one, which
+                // `*r = ..` writes (and diagnoses when it holds a copy).
+                None => return Some(deref(var(&p[0], e.span))),
+                Some(a) => return Some(deref(at(a.place.clone(), e.span))),
+            },
             _ => return None,
         };
         is_place(&p).then(|| self.hoist(&p, out))
