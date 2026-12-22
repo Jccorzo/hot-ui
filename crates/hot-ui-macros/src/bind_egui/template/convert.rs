@@ -171,7 +171,10 @@ pub fn hot_arg<S: ArgSource + ?Sized, T>(
 // `hot_layout_fault`): a number that moves or grows the layout (a space, a size, a gap, a
 // spacing) is at most `HOT_MAX_STEP` either way, so one call cannot carry a `Ui` far past the
 // range the guard keeps it in; compiled egui takes larger ones as long as nothing is drawn
-// where they lead.
+// where they lead. A number that only bounds the layout (a maximum: `set_max_width`,
+// `Panel::max_size`, `TextEdit::desired_width`, ...) moves nothing: any is taken, and
+// `f32::INFINITY` means "no limit" as in egui (for the `Ui`'s own maxima, see
+// `hot_no_limit`).
 //
 // The domains (`HotNum`) were measured on egui 0.38.1, compiled, in a debug build: each
 // parameter fed values from `-inf` to `inf` (and bisected to the edge) in each layout
@@ -208,8 +211,9 @@ pub enum HotNum {
     /// From `-HOT_MAX_STEP` to [`HOT_MAX_STEP`], NaN taken (`Button::gap`, `min_size`,
     /// `Grid::spacing`, `set_row_height`, a panel's sizes).
     Step,
-    /// [`HotNum::Step`], or `f32::INFINITY` ("no limit": `Panel::max_size`).
-    StepOrInf,
+    /// A maximum: `>= 0`, `f32::INFINITY` for no limit (`set_max_width`: egui asserts on a
+    /// negative one). It moves nothing, so none is too large.
+    Max,
     /// From `-2^28` to `2^28`, not NaN: a scroll offset (egui places the content at it for a
     /// frame before it clamps it; the layout guard's range).
     Offset,
@@ -227,6 +231,21 @@ pub enum HotNum {
     LetterSpacing,
 }
 
+/// "No limit" as a maximum of a `Ui` reaches egui (see [`hot_no_limit`]): 2^18 points, some
+/// hundred screens, and where an `f32` still holds egui's rounding of 1/32 point exactly.
+pub const HOT_NO_LIMIT: f32 = 262_144.0;
+
+/// The maximum egui gets for `max` (`set_max_width`, `set_max_height`, `set_max_size`): one
+/// past [`HOT_MAX_STEP`], `f32::INFINITY` included, is "no limit" and becomes
+/// [`HOT_NO_LIMIT`]. In a truly unbounded `Ui`, a widget that fills the space (a separator, a
+/// progress bar, a centered layout) leaves the `Ui` at infinity, and the next slider, grid or
+/// scroll area panics in egui: in the host's code too, which no check around a guest call can
+/// see. A large finite limit shows the same, and what it reads back as (`available_size`) is
+/// a size every other call takes.
+pub fn hot_no_limit(max: f32) -> f32 {
+    if max > HOT_MAX_STEP { HOT_NO_LIMIT } else { max }
+}
+
 impl HotNum {
     /// Whether egui takes `f` here.
     pub fn ok(self, f: f32) -> bool {
@@ -236,7 +255,7 @@ impl HotNum {
             HotNum::Size => (0.0..=HOT_MAX_STEP).contains(&f),
             HotNum::Space => f.abs() <= HOT_MAX_STEP,
             HotNum::Step => !(f.abs() > HOT_MAX_STEP),
-            HotNum::StepOrInf => !(f.abs() > HOT_MAX_STEP) || f == f32::INFINITY,
+            HotNum::Max => f >= 0.0,
             HotNum::Offset => f.abs() <= 268_435_456.0,
             HotNum::Coord => f <= HOT_MAX_COORD,
             HotNum::Gap => f <= HOT_MAX_COORD && f != f32::NEG_INFINITY,
@@ -244,6 +263,16 @@ impl HotNum {
             HotNum::NotNegInf => f != f32::NEG_INFINITY,
             HotNum::Factor => f.is_finite() && f >= 0.0,
             HotNum::LetterSpacing => !(f.abs() >= 2_147_483_648.0),
+        }
+    }
+
+    /// Whether `f` is refused only by the layout guard's step limit (egui itself would take
+    /// it here).
+    pub fn past_step(self, f: f32) -> bool {
+        match self {
+            HotNum::Size => f > HOT_MAX_STEP,
+            HotNum::Space | HotNum::Step => f.abs() > HOT_MAX_STEP,
+            _ => false,
         }
     }
 
@@ -255,7 +284,7 @@ impl HotNum {
             HotNum::Size => "a size (a number from 0 to 67108864)",
             HotNum::Space => "a number from -67108864 to 67108864 (not NaN)",
             HotNum::Step => "a number from -67108864 to 67108864",
-            HotNum::StepOrInf => "a number from -67108864 to 67108864, or `f32::INFINITY`",
+            HotNum::Max => "a maximum (a number >= 0, or `f32::INFINITY` for no limit)",
             HotNum::Offset => "an offset from -268435456 to 268435456",
             HotNum::Coord => "a coordinate (a number up to `f32::MAX / 32`, not NaN)",
             HotNum::Gap => "a gap (a number up to `f32::MAX / 32`, not NaN or -inf)",
@@ -277,6 +306,30 @@ pub fn hot_num<S: ArgSource + ?Sized>(
     hot_arg(args, call, i, domain.what(), |h| {
         h.as_float().map(|f| f as f32).filter(|f| domain.ok(*f))
     })
+    .map_err(|e| hot_step_why(e, args, i, domain, |h| h.as_float().map(|f| f as f32)))
+}
+
+/// `e`, with why when argument `i` is refused only by the layout guard's step limit.
+fn hot_step_why<S: ArgSource + ?Sized>(
+    e: ::std::string::String,
+    args: &S,
+    i: usize,
+    domain: HotNum,
+    parts: impl FnOnce(&hot_ui::HotVal) -> ::std::option::Option<f32>,
+) -> ::std::string::String {
+    match args.data(i).and_then(parts) {
+        ::std::option::Option::Some(f) if domain.past_step(f) => {
+            let to = if f.is_infinite() {
+                ::std::string::String::from("at infinity")
+            } else {
+                format!("{f:e} points on")
+            };
+            format!(
+                "{e} ({f:e}): it moves the layout by that much, and would place the next widget {to}; the bridge takes at most {HOT_MAX_STEP:.0} points at a time and keeps a `Ui` within {HOT_MAX_LAYOUT:.0} (`f32::INFINITY` as \"no limit\" is for a maximum, such as `set_max_width`)"
+            )
+        }
+        _ => e,
+    }
 }
 
 /// A `Vec2` argument (a `Vec2` or a pair of numbers), both parts in `domain`.
@@ -292,6 +345,12 @@ pub fn hot_num2<S: ArgSource + ?Sized>(
     };
     hot_arg(args, call, i, &what, |h| {
         hot_to_vec2_any(h).filter(|v| domain.ok(v.x) && domain.ok(v.y))
+    })
+    .map_err(|e| {
+        hot_step_why(e, args, i, domain, |h| {
+            let v = hot_to_vec2_any(h)?;
+            ::std::option::Option::Some(if domain.past_step(v.x) { v.x } else { v.y })
+        })
     })
 }
 

@@ -153,7 +153,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::SetMaxWidth => {
             n(1)?;
-            ui.set_max_width(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_max_width(hot_no_limit(hot_num(a, c, 0, HotNum::Max)?));
             unit()
         }
         UiM::SetWidth => {
@@ -168,7 +168,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::SetMaxHeight => {
             n(1)?;
-            ui.set_max_height(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_max_height(hot_no_limit(hot_num(a, c, 0, HotNum::Max)?));
             unit()
         }
         UiM::SetHeight => {
@@ -183,7 +183,8 @@ fn hot_ui_method_unguarded(
         }
         UiM::SetMaxSize => {
             n(1)?;
-            ui.set_max_size(hot_num2(a, c, 0, HotNum::Size)?);
+            let max = hot_num2(a, c, 0, HotNum::Max)?;
+            ui.set_max_size(__egui::vec2(hot_no_limit(max.x), hot_no_limit(max.y)));
             unit()
         }
         UiM::TakeAvailableWidth => {

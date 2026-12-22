@@ -243,7 +243,7 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "ui.set_max_height(-1.0);",
-            "`set_max_height` expects a size",
+            "`set_max_height` expects a maximum",
         ),
         (
             "ui.allocate_space(egui::vec2(-10.0, 1.0));",
@@ -326,7 +326,10 @@ fn numbers_egui_panics_on_are_diagnostics() {
             "ui.set_width(nan);",
             "`set_width` expects a size (a number from 0 to 67108864)",
         ),
-        ("ui.set_max_width(-inf);", "`set_max_width` expects a size"),
+        (
+            "ui.set_max_width(-inf);",
+            "`set_max_width` expects a maximum (a number >= 0, or `f32::INFINITY` for no limit)",
+        ),
         (
             "Frame::new().multiply_with_opacity(-0.5).show(ui, |ui| { ui.label(\"x\"); });",
             "`multiply_with_opacity` expects a factor (a finite number >= 0)",
@@ -458,9 +461,10 @@ fn numbers_egui_panics_on_are_diagnostics() {
 #[test]
 fn numbers_egui_accepts_are_accepted() {
     for body in [
-        "ui.set_max_width(6.0e7);",
-        "ui.set_max_height(6.0e7);",
-        "ui.set_max_size(egui::vec2(6.0e7, 6.0e7));",
+        "ui.set_max_width(inf); ui.label(\"x\"); ui.add(egui::Label::new(\"long text \".repeat(50)).wrap());",
+        "ui.set_max_height(inf); ui.label(\"x\");",
+        "ui.set_max_size(egui::vec2(inf, 1.0e30)); let _ = ui.button(\"x\");",
+        "egui::ScrollArea::horizontal().show(ui, |ui| { let w = ui.available_width(); ui.set_max_width(w); ui.label(\"x\"); });",
         "ui.add_space(-4.0);",
         "ui.add_space(-6.0e7);",
         "ui.add_space(6.0e7);",
@@ -502,6 +506,7 @@ fn numbers_egui_accepts_are_accepted() {
 fn number_constants_reach_the_same_checks() {
     run_ok(
         "ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(f32::INFINITY));\n\
+         ui.scope(|ui| { ui.set_max_width(f32::INFINITY); ui.set_max_size(egui::vec2(f32::INFINITY, f32::INFINITY)); ui.label(\"x\"); });\n\
          egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
          let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));\n\
          let mut w = 1.0; ui.add(egui::Slider::new(&mut w, 0.0..=f64::INFINITY).logarithmic(true));\n\
@@ -514,12 +519,8 @@ fn number_constants_reach_the_same_checks() {
         ),
         ("ui.set_width(f32::NAN);", "`set_width` expects a size"),
         (
-            "ui.set_max_width(f32::INFINITY);",
-            "`set_max_width` expects a size (a number from 0 to 67108864)",
-        ),
-        (
             "ui.set_max_width(f32::NEG_INFINITY);",
-            "`set_max_width` expects a size",
+            "`set_max_width` expects a maximum",
         ),
         (
             "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=f64::INFINITY));",
@@ -539,16 +540,14 @@ fn number_constants_reach_the_same_checks() {
 }
 
 /// The one place the bridge is stricter than compiled egui: the layout guard. Each of these
-/// runs in compiled egui (in a debug build, alone, in a top-down `ui`), but a sum of them, or
-/// the next widget, would not; the bridge keeps a `Ui` within 2^28 points (268435456) and
-/// takes a space, size or spacing of at most 2^26 points (67108864) at a time.
+/// runs in compiled egui (in a debug build, in a top-down `ui`), but a sum of them, or the
+/// next widget, would not; the bridge keeps a `Ui` within 2^28 points (268435456) and takes a
+/// space, size or spacing of at most 2^26 points (67108864) at a time. No maximum is refused:
+/// it moves nothing (`tests/maxima.rs`).
 #[test]
 fn stricter_than_compiled_egui() {
     type View = fn(&mut egui::Ui);
     let compiled: &[(&str, View)] = &[
-        ("ui.set_max_width(f32::INFINITY);", |ui| {
-            ui.set_max_width(f32::INFINITY)
-        }),
         ("ui.add_space(1.0e30);", |ui| ui.add_space(1.0e30)),
         ("ui.add_space(f32::INFINITY);", |ui| {
             ui.add_space(f32::INFINITY)
@@ -618,6 +617,13 @@ fn stricter_than_compiled_egui() {
                 e.contains("67108864") || e.contains("268435456"),
                 "{body}: {e}"
             );
+            // A size of infinity says where it would lead.
+            if body.contains("(f32::INFINITY)") {
+                assert!(
+                    e.contains("would place the next widget at infinity"),
+                    "{body}: {e}"
+                );
+            }
         });
         common::frame_text(out);
     }

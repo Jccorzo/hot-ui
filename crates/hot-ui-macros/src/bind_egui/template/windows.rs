@@ -222,7 +222,7 @@ pub fn hot_window_call(
             NodeM::ShowSeparatorLine => p.show_separator_line(hot_bool(a, c, 0)?),
             NodeM::DefaultSize => p.default_size(hot_num(a, c, 0, HotNum::Step)?),
             NodeM::MinSize => p.min_size(hot_num(a, c, 0, HotNum::Step)?),
-            NodeM::MaxSize => p.max_size(hot_num(a, c, 0, HotNum::StepOrInf)?),
+            NodeM::MaxSize => p.max_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
             NodeM::ExactSize => p.exact_size(hot_num(a, c, 0, HotNum::Step)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),
             NodeM::DragToOpen => p.drag_to_open(hot_bool(a, c, 0)?),
