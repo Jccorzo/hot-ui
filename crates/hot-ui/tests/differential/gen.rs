@@ -30,6 +30,8 @@ pub struct W { pub k: i64, pub s: S, pub ss: Vec<S> }
 pub enum E { A, B(i64), C { v: Vec<i64> } }
 impl S {
     pub fn inc(&mut self) { self.n += 10; self.xs.push(self.n); }
+    pub fn grow(&mut self, k: i64) -> i64 { self.n += k; self.o = Some(self.n); self.n }
+    pub fn stash(&mut self) { if let Some(k) = self.o.take() { self.xs.push(k); } }
     pub fn bumped(mut self) -> S { self.n += 100; self.name.push('b'); self }
 }
 pub fn mk_s(seed: i64) -> S { S { n: seed, xs: vec![seed, seed + 1], name: format!("s{seed}"), o: Some(seed * 10) } }
@@ -163,6 +165,7 @@ pub const TARGETS: &[&str] = &[
     "opt_payload",
     "tuple",
     "slice",
+    "slice_from",
 ];
 
 struct Root {
@@ -323,6 +326,13 @@ fn target(t: &str, k: Kind, helper: bool) -> Option<Tgt> {
             decls: vec![vec_decl],
             roots: vec![vk_root()],
             place: format!("{}[1..3][0]", rx("vk")),
+            has_i: false,
+            sib: None,
+        },
+        "slice_from" => Tgt {
+            decls: vec![vec_decl],
+            roots: vec![vk_root()],
+            place: format!("{}[1..][1]", rx("vk")),
             has_i: false,
             sib: None,
         },
@@ -593,6 +603,76 @@ pub const OPS: &[Op] = &[
         name: "rebind",
         text: "let w2 = @rf;\nw2.name.push('w');",
     },
+    Op {
+        kind: Kind::Vec,
+        name: "elem_helper",
+        text: "bump(@m.last_mut().unwrap());",
+    },
+    Op {
+        kind: Kind::Vec,
+        name: "elem_assign",
+        text: "*@m.get_mut(0).unwrap() += 20;",
+    },
+    Op {
+        kind: Kind::Vec,
+        name: "from_slice",
+        text: "for q in &mut @m[1..] { *q += 30; }",
+    },
+    Op {
+        kind: Kind::Vec,
+        name: "to_slice",
+        text: "@EX += @m[..2].iter().sum::<i64>();\nif let Some(q) = @m[1..].first_mut() { *q += @EX; }",
+    },
+    Op {
+        kind: Kind::Vec,
+        name: "slice_helper",
+        text: "bump(&mut @m[1..][0]);",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "take",
+        text: "let tk = @m.take();\n@EX += tk.unwrap_or(-1);",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "replace",
+        text: "let tk = @m.replace(6);\n@EX += tk.unwrap_or(-1);",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "insert",
+        text: "let q = @m.insert(8);\n*q += 1;",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "get_or_insert",
+        text: "*@m.get_or_insert(5) += 1;",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "refill",
+        text: "@m.take();\n*@m.get_or_insert_with(|| 30) += 1;",
+    },
+    Op {
+        kind: Kind::Opt,
+        name: "filled_helper",
+        text: "bump(@m.get_or_insert(5));",
+    },
+    Op {
+        kind: Kind::Strct,
+        name: "method_ret",
+        text: "@EX += @m.grow(2);",
+    },
+    Op {
+        kind: Kind::Strct,
+        name: "method_opt",
+        text: "@m.stash();\n@m.stash();",
+    },
+    Op {
+        kind: Kind::Strct,
+        name: "field_take",
+        text: "let tk = @m.o.take();\n@EX += tk.unwrap_or(-1);\n@m.o.get_or_insert(3);",
+    },
 ];
 
 struct Access {
@@ -654,6 +734,9 @@ pub const BINDERS: &[&str] = &[
     "match_opt",
     "match_struct",
     "let_ref_mut_struct",
+    "for_from",
+    "slice_last_mut",
+    "get_or_insert",
 ];
 
 /// The kind of place binder `b` needs for an op on `out`.
@@ -662,8 +745,10 @@ fn binder_in(b: &str, out: Kind) -> Option<Kind> {
         "direct" | "let_ref" | "outside" | "rebind" | "fn_param" | "fn_param2"
         | "closure_typed" | "closure_apply" | "closure_untyped" => Some(out),
         "for_iter_mut" | "for_mut_ref" | "for_enumerate" | "for_slice" | "get_mut"
-        | "first_mut" | "last_mut" | "unwrap_get_mut" => (out == Kind::Int).then_some(Kind::Vec),
-        "if_let_some" | "as_mut" | "ref_mut" | "match_opt" => {
+        | "first_mut" | "last_mut" | "unwrap_get_mut" | "for_from" | "slice_last_mut" => {
+            (out == Kind::Int).then_some(Kind::Vec)
+        }
+        "if_let_some" | "as_mut" | "ref_mut" | "match_opt" | "get_or_insert" => {
             (out == Kind::Int).then_some(Kind::Opt)
         }
         "match_struct" | "let_ref_mut_struct" => (out != Kind::Strct).then_some(Kind::Strct),
@@ -745,6 +830,11 @@ fn bind(b: &str, place: &str, in_kind: Kind, out: Kind, id: &str, root: &str) ->
             format!("for (j, r) in {place}.iter_mut().enumerate() {{\nif j == 1 {{\n@HOLE\n}}\n}}")
         }
         "for_slice" => format!("for r in &mut {place}[0..2] {{\n@HOLE\n}}"),
+        "for_from" => format!("for r in {place}[1..].iter_mut() {{\n@HOLE\n}}"),
+        "slice_last_mut" => {
+            format!("if let Some(r) = {place}[..2].last_mut() {{\n@HOLE\n}}")
+        }
+        "get_or_insert" => format!("let r = {place}.get_or_insert(2);\n@HOLE"),
         "get_mut" => format!("if let Some(r) = {place}.get_mut(1) {{\n@HOLE\n}}"),
         "first_mut" => format!("if let Some(r) = {place}.first_mut() {{\n@HOLE\n}}"),
         "last_mut" => format!("if let Some(r) = {place}.last_mut() {{\n@HOLE\n}}"),
@@ -1364,10 +1454,10 @@ pub fn initial_mut() -> Vec<MutCombo> {
         cross(&[1, 3, 4], 21),
         // binder x interference x exit
         cross(&[1, 5, 4], 22),
-        // target x binder x op (the slice target only pairwise: one cause dominates it)
+        // target x binder x op (the slice targets only pairwise: one cause dominates them)
         cross(&[0, 1, 2], 23)
             .into_iter()
-            .filter(|c| TARGETS[c.0[0]] != "slice")
+            .filter(|c| !TARGETS[c.0[0]].starts_with("slice"))
             .collect(),
     ];
     for set in sets {
@@ -1412,10 +1502,13 @@ pub fn val_ops(ty: &str) -> &'static [(&'static str, &'static str)] {
         "strct" => &[
             ("fields", "@q.n += 1;\n@q.xs.push(7);"),
             ("method", "@q.inc();"),
+            ("method_ret", "@q.n += @q.clone().grow(3);\n@q.grow(2);"),
             ("by_self", "@q = @q.bumped();"),
         ],
         "opt" => &[
             ("none", "@q = None;"),
+            ("take", "@q.take();"),
+            ("fill", "@q.replace(3);\n*@q.get_or_insert(1) += 1;"),
             ("inner", "if let Some(k) = &mut @q { *k += 1; }"),
             ("map", "@q = @q.map(|v| v * 3);"),
         ],

@@ -1,12 +1,14 @@
 # Cases rustc rejected at the last regeneration, by first error.
-# generated 12758, kept 10303, rejected 2455
-# feasible dimension pairs 4290, uncovered by kept cases 82
+# generated 15521, kept 12446, rejected 3075
+# feasible dimension pairs 5293, uncovered by kept cases 129
 # uncovered: target=field ctx=closure_sib
 # uncovered: target=nested ctx=closure_sib
 # uncovered: target=vec_struct ctx=closure_sib
 # uncovered: target=tuple ctx=closure_sib
+# uncovered: binder=fn_param ctx=move_twice
 # uncovered: binder=fn_param ctx=closure_sib
 # uncovered: binder=fn_param2 ctx=closure_sib
+# uncovered: binder=closure_typed ctx=move_twice
 # uncovered: binder=closure_untyped op=Int.assign
 # uncovered: binder=closure_untyped op=Int.add
 # uncovered: binder=closure_untyped op=Int.read_write
@@ -46,6 +48,20 @@
 # uncovered: binder=closure_untyped op=Strct.take
 # uncovered: binder=closure_untyped op=Strct.inner
 # uncovered: binder=closure_untyped op=Strct.rebind
+# uncovered: binder=closure_untyped op=Vec.elem_helper
+# uncovered: binder=closure_untyped op=Vec.elem_assign
+# uncovered: binder=closure_untyped op=Vec.from_slice
+# uncovered: binder=closure_untyped op=Vec.to_slice
+# uncovered: binder=closure_untyped op=Vec.slice_helper
+# uncovered: binder=closure_untyped op=Opt.take
+# uncovered: binder=closure_untyped op=Opt.replace
+# uncovered: binder=closure_untyped op=Opt.insert
+# uncovered: binder=closure_untyped op=Opt.get_or_insert
+# uncovered: binder=closure_untyped op=Opt.refill
+# uncovered: binder=closure_untyped op=Opt.filled_helper
+# uncovered: binder=closure_untyped op=Strct.method_ret
+# uncovered: binder=closure_untyped op=Strct.method_opt
+# uncovered: binder=closure_untyped op=Strct.field_take
 # uncovered: binder=closure_untyped exit=continue
 # uncovered: binder=closure_untyped exit=continue_label
 # uncovered: binder=closure_untyped intf=value_call
@@ -56,41 +72,75 @@
 # uncovered: binder=get_mut ctx=move_twice
 # uncovered: binder=first_mut ctx=move_twice
 # uncovered: binder=last_mut ctx=move_twice
-# uncovered: binder=if_let_some ctx=closure_sib
-# uncovered: binder=ref_mut ctx=move_twice
 # uncovered: binder=match_struct ctx=move_twice
 # uncovered: binder=let_ref_mut_struct ctx=move_twice
+# uncovered: binder=for_from ctx=move_twice
+# uncovered: binder=slice_last_mut ctx=move_twice
+# uncovered: binder=get_or_insert ctx=closure_sib
 # uncovered: op=Int.side_rhs ctx=closure_sib
+# uncovered: op=Int.derive ctx=closure_sib
+# uncovered: op=Int.rebind ctx=move_twice
 # uncovered: op=Int.replace ctx=closure_sib
+# uncovered: op=Int.swap ctx=closure_sib
 # uncovered: op=Int.take ctx=closure_sib
+# uncovered: op=Vec.push ctx=closure_sib
+# uncovered: op=Vec.insert ctx=move_twice
 # uncovered: op=Vec.index ctx=closure_sib
 # uncovered: op=Vec.assign ctx=closure_sib
 # uncovered: op=Vec.take ctx=move_twice
+# uncovered: op=Vec.take ctx=closure_sib
 # uncovered: op=Vec.retain ctx=closure_sib
 # uncovered: op=Vec.derive ctx=move_twice
 # uncovered: op=Vec.derive ctx=closure_sib
 # uncovered: op=Vec.rebind ctx=move_twice
-# uncovered: op=Str.push_str ctx=move_twice
+# uncovered: op=Vec.rebind ctx=closure_sib
+# uncovered: op=Vec.sibling ctx=move_twice
+# uncovered: op=Str.add ctx=closure_sib
 # uncovered: op=Str.assign ctx=closure_sib
 # uncovered: op=Str.replace ctx=closure_sib
 # uncovered: op=Str.side_rhs ctx=move_twice
 # uncovered: op=Str.side_rhs ctx=closure_sib
 # uncovered: op=Str.rebind ctx=move_twice
-# uncovered: op=Str.sibling ctx=closure_sib
-# uncovered: op=Opt.map ctx=closure_sib
+# uncovered: op=Str.rebind ctx=closure_sib
+# uncovered: op=Opt.none ctx=move_twice
+# uncovered: op=Opt.none ctx=closure_sib
+# uncovered: op=Opt.some ctx=closure_sib
+# uncovered: op=Opt.inner ctx=closure_sib
+# uncovered: op=Opt.helper ctx=move_twice
+# uncovered: op=Opt.if_let ctx=closure_sib
 # uncovered: op=Strct.assign ctx=closure_sib
-# uncovered: op=Strct.take ctx=move_twice
-# uncovered: op=Strct.inner ctx=closure_sib
+# uncovered: op=Strct.push ctx=move_twice
+# uncovered: op=Strct.take ctx=closure_sib
 # uncovered: op=Strct.rebind ctx=move_twice
+# uncovered: op=Strct.rebind ctx=closure_sib
+# uncovered: op=Vec.from_slice ctx=closure_sib
+# uncovered: op=Vec.to_slice ctx=closure_sib
+# uncovered: op=Opt.take ctx=closure_sib
+# uncovered: op=Opt.replace ctx=closure_sib
+# uncovered: op=Opt.insert intf=value_call
+# uncovered: op=Opt.get_or_insert ctx=closure_sib
+# uncovered: op=Opt.filled_helper ctx=closure_sib
+# uncovered: op=Strct.method_ret ctx=closure_sib
+# uncovered: op=Strct.method_opt ctx=closure_sib
+# uncovered: op=Strct.field_take ctx=closure_sib
+# uncovered: ctx=closure_sib exit=continue_label
 # uncovered: ctx=closure_sib exit=break_value
-  1118 error[E0382]: use of moved value: `_`: value used here after move
-   712 error[E0282]: type annotations needed
-   273 error[E0503]: cannot use `_` because it was mutably borrowed: use of borrowed `_`
-   101 error[E0506]: cannot assign to `_` because it is borrowed: `_` is assigned to here but it was already borrowed
-    65 error[E0382]: borrow of moved value: `_`: value borrowed here after move
-    56 error[E0382]: use of moved value: `_`: value moved here, in previous iteration of loop
-    50 error[E0282]: type annotations needed for `_`
-    31 error[E0382]: borrow of partially moved value: `_`: value borrowed here after partial move
-    29 error[E0382]: use of moved value: `_`
-    15 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: move occurs because `_` has type `_`, which does not implement the `_` trait
-     5 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: `_` is moved here
+# uncovered: ctx=closure_sib exit=break_block
+# uncovered: ctx=closure_sib intf=shadow_after
+# uncovered: ctx=closure_sib intf=shadow_pattern
+# uncovered: ctx=closure_sib intf=shadow_closure_param
+# uncovered: ctx=closure_sib intf=value_call
+  1371 error[E0382]: use of moved value: `_`: value used here after move
+   949 error[E0282]: type annotations needed
+   357 error[E0503]: cannot use `_` because it was mutably borrowed: use of borrowed `_`
+   126 error[E0506]: cannot assign to `_` because it is borrowed: `_` is assigned to here but it was already borrowed
+    67 error[E0382]: borrow of moved value: `_`: value borrowed here after move
+    52 error[E0282]: type annotations needed for `_`
+    50 error[E0382]: use of moved value: `_`: value moved here, in previous iteration of loop
+    33 error[E0382]: borrow of partially moved value: `_`: value borrowed here after partial move
+    32 error[E0382]: use of moved value: `_`
+    18 error[E0308]: mismatched types: expected `_`, found `_`
+    14 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: move occurs because `_` has type `_`, which does not implement the `_` trait
+     3 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: `_` is moved here
+     2 error[E0382]: use of moved value: `_`: value moved into closure here, in previous iteration of loop, value used here after move
+     1 error[E0502]: cannot borrow `_` as mutable because it is also borrowed as immutable: mutable borrow occurs here
