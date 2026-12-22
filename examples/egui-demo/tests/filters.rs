@@ -75,7 +75,6 @@ fn every_ui_method_goes_through_the_context_filter() {
 
 /// A refused method is not offered as a "did you mean" hint.
 #[test]
-#[ignore = "engine: the hint for an unknown window method comes from `known_window_methods`, unfiltered"]
 fn a_refused_method_is_not_a_hint() {
     let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
     engine.set_context_filter(|kind, m| !(kind == ContextKind::Window && m == "hyperlink"));
@@ -86,7 +85,6 @@ fn a_refused_method_is_not_a_hint() {
 
 /// The refusal names the receiver as written (`ui`), not the engine's word for it.
 #[test]
-#[ignore = "engine: the refusal says `window.label()` for `ui.label()`"]
 fn a_refusal_names_the_ui() {
     let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
     engine.set_context_filter(|kind, m| !(kind == ContextKind::Window && m == "label"));

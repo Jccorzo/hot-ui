@@ -571,3 +571,34 @@ pub fn f(ui: &mut Ui, state: &mut State) {
     let (_, _, log) = run(&e, "f");
     assert_eq!(log, vec!["edited 3"]);
 }
+
+/// Under a context filter a refused window method reads as absent: it is not a "did you mean"
+/// hint, and its refusal names the receiver as the guest wrote it.
+#[test]
+fn a_refused_window_method_is_no_hint_and_its_refusal_names_the_receiver() {
+    let src = format!(
+        "{TYPES}\npub fn typo(ui: &mut Ui, state: &mut State) {{ ui.checkbx(&mut state.on, \"x\"); }}\n\
+         pub fn direct(ui: &mut Ui, state: &mut State) {{ ui.checkbox(&mut state.on, \"x\"); }}\n\
+         pub fn inner(ui: &mut Ui, state: &mut State) {{ ui.group(|w| {{ w.checkbox(&mut state.on, \"x\"); }}); }}"
+    );
+    let with = |refused: &'static str| {
+        let mut e = HotEngine::new(EvalLimits::DEFAULT);
+        e.set_context_filter(move |kind, m| !(kind == hot_ui::ContextKind::Window && m == refused));
+        e.upsert_module("m", &src).expect("upserts");
+        e
+    };
+    let e = with("checkbox");
+    let d = try_run(&e, "typo").0.expect_err("unknown");
+    assert!(
+        !d.hint.clone().unwrap_or_default().contains("checkbox"),
+        "{d:?}"
+    );
+    let d = try_run(&e, "direct").0.expect_err("refused");
+    assert!(d.message.contains("`ui.checkbox()` is not allowed"), "{d}");
+    let d = try_run(&e, "inner").0.expect_err("refused");
+    assert!(d.message.contains("`w.checkbox()` is not allowed"), "{d}");
+    // Allowed, it is the hint.
+    let e = with("label");
+    let d = try_run(&e, "typo").0.expect_err("unknown");
+    assert!(d.hint.unwrap_or_default().contains("checkbox"));
+}

@@ -208,6 +208,10 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// Whether the running engine has an outside filter.
     fn outside_filtered(&self) -> bool;
 
+    /// Whether the running engine's context filter lets guest code call `method` of the window
+    /// (`window`) or the app context (see [`crate::HotEngine::set_context_filter`]).
+    fn context_allows(&self, window: bool, method: &str) -> bool;
+
     /// Runs a closure value with `args`.
     fn call_rt_closure(
         &mut self,
@@ -709,12 +713,7 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => {
-            let hint = match backend.known_window_methods() {
-                Some(names) => {
-                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
-                }
-                None => rt.method_hint(method),
-            };
+            let hint = context_hint(rt, method, true, backend.known_window_methods());
             rt.err_hint(
                 span,
                 format!(
@@ -725,6 +724,32 @@ pub(crate) fn eval_window_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             )
         }
         Err(m) => rt.err(span, m),
+    }
+}
+
+/// A "did you mean" hint for an unknown method of the window (`window`) or the app context:
+/// among `known` (or the methods hints are made of, without a list), only the ones the context
+/// filter allows, as a refused method reads as absent.
+fn context_hint<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &R,
+    typo: &str,
+    window: bool,
+    known: Option<Vec<&'static str>>,
+) -> Option<String> {
+    let hint = |s: &str| format!("Did you mean '.{s}()'?");
+    match known {
+        Some(names) => closest_match(
+            typo,
+            names.into_iter().filter(|m| rt.context_allows(window, m)),
+        )
+        .map(hint),
+        None => {
+            let h = rt.method_hint(typo)?;
+            let name = h
+                .strip_prefix("Did you mean '.")
+                .and_then(|r| r.strip_suffix("()'?"))?;
+            rt.context_allows(window, name).then_some(h)
+        }
     }
 }
 
@@ -745,12 +770,7 @@ pub(crate) fn eval_cx_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     match out {
         Ok(Some(v)) => Ok(v),
         Ok(None) => {
-            let hint = match backend.known_cx_methods() {
-                Some(names) => {
-                    closest_match(method, names).map(|s| format!("Did you mean '.{s}()'?"))
-                }
-                None => rt.method_hint(method),
-            };
+            let hint = context_hint(rt, method, false, backend.known_cx_methods());
             rt.err_hint(
                 span,
                 format!("unknown method `.{method}()` on {}", backend.cx_type_name()),

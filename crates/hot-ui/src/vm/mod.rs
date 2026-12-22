@@ -624,6 +624,32 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         });
     }
 
+    /// The refusal of `method` of the window (`window`) or app context by the context filter,
+    /// naming the receiver as the guest wrote it (`who`), else by its type.
+    #[cold]
+    fn refused_context_method(
+        &self,
+        span: Span,
+        window: bool,
+        who: Option<&str>,
+        method: &str,
+    ) -> Flow {
+        let ty = if window {
+            self.backend.window_type_name()
+        } else {
+            self.backend.cx_type_name()
+        };
+        let call = match who {
+            Some(w) => format!("`{w}.{method}()`"),
+            None => format!("`.{method}()` of `{ty}`"),
+        };
+        Flow::Err(self.mk_diag(
+            span,
+            format!("{call} is not allowed: this engine does not let guest code reach it"),
+            None,
+        ))
+    }
+
     /// Whether the engine running the current frame lets guest code call `method` of the window
     /// (`window`) or app context.
     fn context_allows(&self, window: bool, method: &str) -> bool {
@@ -1716,6 +1742,21 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             continue;
                         }
                         let recv = self.pop();
+                        if let RtVal::Cx | RtVal::Window = &recv {
+                            let window = matches!(recv, RtVal::Window);
+                            if !self.context_allows(window, &desc.name) {
+                                // Named as the guest wrote the receiver (`ui.label()`).
+                                let who = desc
+                                    .recv_local
+                                    .and_then(|s| proto.slot_names.get(s as usize).cloned());
+                                return Err(self.refused_context_method(
+                                    span,
+                                    window,
+                                    who.as_deref(),
+                                    &desc.name,
+                                ));
+                            }
+                        }
                         let v = self.method_at(
                             recv,
                             &desc.name,
@@ -3842,11 +3883,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         if let RtVal::Cx | RtVal::Window = &recv {
             let window = matches!(recv, RtVal::Window);
             if !self.context_allows(window, method) {
-                let who = if window { "window" } else { "cx" };
-                return self.fail(
-                    span,
-                    format!("`{who}.{method}()` is not allowed: this engine does not let guest code reach it"),
-                );
+                return Err(self.refused_context_method(span, window, None, method));
             }
         }
         match (&recv, method) {
@@ -5061,6 +5098,10 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
 
     fn outside_allows(&self, item: OutsideItem<'_>) -> bool {
         Vm::outside_allows(self, item)
+    }
+
+    fn context_allows(&self, window: bool, method: &str) -> bool {
+        Vm::context_allows(self, window, method)
     }
 
     fn outside_filtered(&self) -> bool {
