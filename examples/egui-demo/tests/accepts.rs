@@ -102,13 +102,21 @@ guest!(ui_sizes {
                 ui.label("sizes");
             });
         }
+        // ("No limit", `f32::INFINITY` or past 2^26, reaches egui as a large finite maximum,
+        // which a text's shape records: `tests/maxima.rs` compares what is on screen.)
         for x in [0.0, 0.25, 1.5, 1.0e6, 6.0e7] {
             ui.scope(|ui| {
                 ui.set_max_width(x);
                 ui.set_max_height(x);
                 ui.label("max");
+                let _ = ui.button("b");
             });
         }
+        egui::ScrollArea::horizontal().id_salt("aw").show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_max_width(w);
+            ui.label("as wide as the scroll area lets it");
+        });
     }
 });
 
