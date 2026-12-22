@@ -18,12 +18,14 @@
 // values (the map is keyed by a token kept in the context's memory, `HotStateScope`), a value
 // stays while its context's memory does (like egui's temporary data, an id no longer used is
 // not forgotten), and the values of a context are freed once its memory is dropped (or
-// cleared). A context used from two threads has a store on each.
+// cleared). A context used from two threads has a store on each (a `HotVal` cannot cross
+// threads): the second thread starts from the `init` values, and the bridge says so once.
 
-/// The token a context's memory keeps (under [`HOT_STATE_SCOPE_ID`]) to name its values in
-/// this thread's map. When the memory goes, so does the token, and the map forgets the values.
-#[derive(Clone, Default)]
-pub struct HotStateScope(::std::sync::Arc<()>);
+/// The token a context's memory keeps (under [`hot_state_scope_id`]) to name its values in
+/// this thread's map, with the thread that made it. When the memory goes, so does the token,
+/// and the map forgets the values.
+#[derive(Clone)]
+pub struct HotStateScope(::std::sync::Arc<::std::thread::ThreadId>);
 
 /// Where a context's memory keeps its [`HotStateScope`].
 pub fn hot_state_scope_id() -> __egui::Id {
@@ -33,7 +35,7 @@ pub fn hot_state_scope_id() -> __egui::Id {
 ::std::thread_local! {
     static HOT_EGUI_STATE: ::std::cell::RefCell<
         ::std::vec::Vec<(
-            ::std::sync::Weak<()>,
+            ::std::sync::Weak<::std::thread::ThreadId>,
             ::std::collections::HashMap<__egui::Id, hot_ui::HotVal>,
         )>,
     > = const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
@@ -45,8 +47,10 @@ fn hot_state_in<R>(
     f: impl ::std::ops::FnOnce(&mut ::std::collections::HashMap<__egui::Id, hot_ui::HotVal>) -> R,
 ) -> R {
     let scope = ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<HotStateScope>(hot_state_scope_id())
-            .clone()
+        d.get_temp_mut_or_insert_with::<HotStateScope>(hot_state_scope_id(), || {
+            HotStateScope(::std::sync::Arc::new(::std::thread::current().id()))
+        })
+        .clone()
     });
     HOT_EGUI_STATE.with(|m| {
         let mut m = m.borrow_mut();
@@ -56,6 +60,9 @@ fn hot_state_in<R>(
         let at = match at {
             ::std::option::Option::Some(at) => at,
             ::std::option::Option::None => {
+                if *scope.0 != ::std::thread::current().id() {
+                    hot_warn_other_thread();
+                }
                 // A context seen for the first time: forget those that are gone.
                 m.retain(|(w, _)| w.strong_count() > 0);
                 m.push((
@@ -67,6 +74,18 @@ fn hot_state_in<R>(
         };
         f(&mut m[at].1)
     })
+}
+
+/// Says once that a context's values stay on the thread that kept them.
+fn hot_warn_other_thread() {
+    static WARNED: ::std::sync::Once = ::std::sync::Once::new();
+    WARNED.call_once(|| {
+        ::std::eprintln!(
+            "hot-ui: `hot_state` values stay on the thread that kept them: this context now runs \
+             on another thread, where its values start from their `init` (run a context's frames \
+             on one thread to keep them)"
+        );
+    });
 }
 
 /// The value kept under `key` in `ui`'s id scope, or `init` (which is then kept).

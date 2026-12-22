@@ -74,41 +74,41 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
         }
         FnM::Vec2New | FnM::Vec2Fn => {
             n(2)?;
-            hot_val(__egui::vec2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
+            hot_val(__egui::vec2(hot_f32_any(args, c, 0)?, hot_f32_any(args, c, 1)?))
         }
         FnM::Vec2Splat => {
             n(1)?;
-            hot_val(__egui::Vec2::splat(hot_f32(args, c, 0)?))
+            hot_val(__egui::Vec2::splat(hot_f32_any(args, c, 0)?))
         }
         FnM::Pos2New | FnM::Pos2Fn => {
             n(2)?;
-            hot_val(__egui::pos2(hot_f32(args, c, 0)?, hot_f32(args, c, 1)?))
+            hot_val(__egui::pos2(hot_f32_any(args, c, 0)?, hot_f32_any(args, c, 1)?))
         }
         FnM::RectFromMinMax => {
             n(2)?;
             hot_val(__egui::Rect::from_min_max(
-                hot_pos2(args, c, 0)?,
-                hot_pos2(args, c, 1)?,
+                hot_pos2_any(args, c, 0)?,
+                hot_pos2_any(args, c, 1)?,
             ))
         }
         FnM::RectFromMinSize => {
             n(2)?;
             hot_val(__egui::Rect::from_min_size(
-                hot_pos2(args, c, 0)?,
-                hot_vec2(args, c, 1)?,
+                hot_pos2_any(args, c, 0)?,
+                hot_vec2_any(args, c, 1)?,
             ))
         }
         FnM::RectFromCenterSize => {
             n(2)?;
             hot_val(__egui::Rect::from_center_size(
-                hot_pos2(args, c, 0)?,
-                hot_vec2(args, c, 1)?,
+                hot_pos2_any(args, c, 0)?,
+                hot_vec2_any(args, c, 1)?,
             ))
         }
         FnM::StrokeNew => {
             n(2)?;
             hot_val(__egui::Stroke::new(
-                hot_f32(args, c, 0)?,
+                hot_f32_any(args, c, 0)?,
                 hot_color(args, c, 1)?,
             ))
         }
@@ -410,10 +410,10 @@ pub fn hot_value_method(
             ValM::B => n(0).and_then(|_| op(byte(col.b()))),
             ValM::A => n(0).and_then(|_| op(byte(col.a()))),
             ValM::GammaMultiply => {
-                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_f32(args, c, 0)?))))
+                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_unit(args, c, 0)?))))
             }
             ValM::LinearMultiply => {
-                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_f32(args, c, 0)?))))
+                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_unit(args, c, 0)?))))
             }
             ValM::ToOpaque => n(0).and_then(|_| op(opaque(col.to_opaque()))),
             ValM::Additive => n(0).and_then(|_| op(opaque(col.additive()))),
@@ -422,7 +422,7 @@ pub fn hot_value_method(
             ValM::LerpToGamma => n(2).and_then(|_| {
                 op(opaque(col.lerp_to_gamma(
                     hot_color(args, c, 0)?,
-                    hot_f32(args, c, 1)?,
+                    hot_unit(args, c, 1)?,
                 )))
             }),
             ValM::Blend => n(1).and_then(|_| op(opaque(col.blend(hot_color(args, c, 0)?)))),

@@ -261,11 +261,8 @@ pub fn hot_value_kind(v: &hot_ui::HotVal) -> ::std::string::String {
     }
 }
 
-/// The range of argument `i` of `call` (`0..=10`, `0.0..=1.0`).
-///
-/// The engine hands an integer range over as the list of its numbers, so `0..=100` reaches
-/// the bridge as 101 integers (and a range longer than the engine's list limit fails before
-/// the call); the first and last are the bounds.
+/// The range of argument `i` of `call` (`0..=10`, `0.0..=1.0`): both ends finite (a
+/// `Slider` maps its whole range onto its width).
 pub fn hot_range<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
@@ -275,26 +272,48 @@ pub fn hot_range<S: ArgSource + ?Sized>(
         args,
         call,
         i,
-        "an inclusive range (`0..=10`, `0.0..=1.0`)",
+        "an inclusive range with finite ends (`0..=10`, `0.0..=1.0`)",
+        |v| hot_to_range(v).filter(|r| r.is_finite()),
+    )
+}
+
+/// [`hot_range`] whose ends may also be infinite (`DragValue::range(0.0..=f64::INFINITY)`, a
+/// lower bound only), not NaN.
+pub fn hot_range_or_inf<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<HotRange, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "an inclusive range (`0..=10`, `0.0..=f64::INFINITY`)",
         hot_to_range,
     )
 }
 
 /// The bounds of an inclusive range (`0..=10`, `0.0..=1.0`, the engine's range value read with
-/// `HotVal::as_range`, or a host's `RangeInclusive<f64>`). An exclusive range (`0..10`) is
-/// not one: `Slider::new` and `DragValue::range` take a `RangeInclusive`, as compiled.
+/// `HotVal::as_range`, or a host's `RangeInclusive<f64>`), neither end NaN. An exclusive range
+/// (`0..10`) is not one: `Slider::new` and `DragValue::range` take a `RangeInclusive`, as
+/// compiled. The ends may be in either order (egui reverses the widget).
 pub fn hot_to_range(v: &hot_ui::HotVal) -> ::std::option::Option<HotRange> {
-    if let ::std::option::Option::Some((lo, hi, inclusive)) = v.as_range() {
+    let r = if let ::std::option::Option::Some((lo, hi, inclusive)) = v.as_range() {
         if !inclusive {
             return ::std::option::Option::None;
         }
-        return ::std::option::Option::Some(match (lo, hi) {
+        match (lo, hi) {
             (hot_ui::HotVal::Int(a), hot_ui::HotVal::Int(b)) => HotRange::Int(*a, *b),
             (a, b) => HotRange::Float(a.as_float()?, b.as_float()?),
-        });
+        }
+    } else {
+        let r = v.downcast_opaque::<::std::ops::RangeInclusive<f64>>()?;
+        HotRange::Float(*r.start(), *r.end())
+    };
+    match r {
+        HotRange::Float(a, b) if a.is_nan() || b.is_nan() => ::std::option::Option::None,
+        r => ::std::option::Option::Some(r),
     }
-    let r = v.downcast_opaque::<::std::ops::RangeInclusive<f64>>()?;
-    ::std::option::Option::Some(HotRange::Float(*r.start(), *r.end()))
 }
 
 /// An inclusive range of a slider or drag value.
@@ -307,6 +326,14 @@ pub enum HotRange {
 }
 
 impl HotRange {
+    /// Whether both ends are finite.
+    pub fn is_finite(self) -> bool {
+        match self {
+            HotRange::Int(..) => true,
+            HotRange::Float(a, b) => a.is_finite() && b.is_finite(),
+        }
+    }
+
     /// The range in `i64`.
     pub fn ints(self) -> ::std::ops::RangeInclusive<i64> {
         match self {
@@ -534,7 +561,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.speed(v))
                 }
                 NodeM::Range => {
-                    let r = hot_range(a, c, 0)?;
+                    let r = hot_range_or_inf(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| match r {
                         HotRange::Int(..) => d.range(r.ints()),
                         HotRange::Float(..) => d.range(r.floats()),
@@ -569,7 +596,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.update_while_editing(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_vec2(a, c, 0)?;
+                    let v = hot_size2(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.min_size(v))
                 }
                 _ => return ::std::result::Result::Err(unknown("DragValue")),
@@ -590,7 +617,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.password(v))
                 }
                 NodeM::DesiredWidth => {
-                    let v = hot_f32(a, c, 0)?;
+                    let v = hot_extent_or_inf(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.desired_width(v))
                 }
                 NodeM::DesiredRows => {
@@ -643,7 +670,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.horizontal_align(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_vec2(a, c, 0)?;
+                    let v = hot_size2(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.min_size(v))
                 }
                 NodeM::Prefix => {

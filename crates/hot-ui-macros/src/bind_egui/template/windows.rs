@@ -157,16 +157,16 @@ pub fn hot_window_call(
                 NodeM::DefaultPos => w.window.default_pos(hot_pos2(a, c, 0)?),
                 NodeM::FixedPos => w.window.fixed_pos(hot_pos2(a, c, 0)?),
                 NodeM::CurrentPos => w.window.current_pos(hot_pos2(a, c, 0)?),
-                NodeM::DefaultSize => w.window.default_size(hot_vec2(a, c, 0)?),
-                NodeM::FixedSize => w.window.fixed_size(hot_vec2(a, c, 0)?),
-                NodeM::DefaultWidth => w.window.default_width(hot_f32(a, c, 0)?),
-                NodeM::DefaultHeight => w.window.default_height(hot_f32(a, c, 0)?),
-                NodeM::MinWidth => w.window.min_width(hot_f32(a, c, 0)?),
-                NodeM::MinHeight => w.window.min_height(hot_f32(a, c, 0)?),
-                NodeM::MaxWidth => w.window.max_width(hot_f32(a, c, 0)?),
-                NodeM::MaxHeight => w.window.max_height(hot_f32(a, c, 0)?),
-                NodeM::MinSize => w.window.min_size(hot_vec2(a, c, 0)?),
-                NodeM::MaxSize => w.window.max_size(hot_vec2(a, c, 0)?),
+                NodeM::DefaultSize => w.window.default_size(hot_size2(a, c, 0)?),
+                NodeM::FixedSize => w.window.fixed_size(hot_size2(a, c, 0)?),
+                NodeM::DefaultWidth => w.window.default_width(hot_extent(a, c, 0)?),
+                NodeM::DefaultHeight => w.window.default_height(hot_extent(a, c, 0)?),
+                NodeM::MinWidth => w.window.min_width(hot_extent(a, c, 0)?),
+                NodeM::MinHeight => w.window.min_height(hot_extent(a, c, 0)?),
+                NodeM::MaxWidth => w.window.max_width(hot_extent_or_inf(a, c, 0)?),
+                NodeM::MaxHeight => w.window.max_height(hot_extent_or_inf(a, c, 0)?),
+                NodeM::MinSize => w.window.min_size(hot_size2(a, c, 0)?),
+                NodeM::MaxSize => w.window.max_size(hot_size2_or_inf(a, c, 0)?),
                 NodeM::Anchor => {
                     hot_arity(a, c, 2)?;
                     w.window
@@ -220,10 +220,10 @@ pub fn hot_window_call(
             }
             NodeM::Resizable => p.resizable(hot_bool(a, c, 0)?),
             NodeM::ShowSeparatorLine => p.show_separator_line(hot_bool(a, c, 0)?),
-            NodeM::DefaultSize => p.default_size(hot_f32(a, c, 0)?),
-            NodeM::MinSize => p.min_size(hot_f32(a, c, 0)?),
-            NodeM::MaxSize => p.max_size(hot_f32(a, c, 0)?),
-            NodeM::ExactSize => p.exact_size(hot_f32(a, c, 0)?),
+            NodeM::DefaultSize => p.default_size(hot_extent(a, c, 0)?),
+            NodeM::MinSize => p.min_size(hot_extent(a, c, 0)?),
+            NodeM::MaxSize => p.max_size(hot_extent_or_inf(a, c, 0)?),
+            NodeM::ExactSize => p.exact_size(hot_extent(a, c, 0)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),
             NodeM::DragToOpen => p.drag_to_open(hot_bool(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Panel")),
@@ -269,7 +269,7 @@ pub fn hot_window_call(
             NodeM::DefaultPos => ar.default_pos(hot_pos2(a, c, 0)?),
             NodeM::FixedPos => ar.fixed_pos(hot_pos2(a, c, 0)?),
             NodeM::CurrentPos => ar.current_pos(hot_pos2(a, c, 0)?),
-            NodeM::DefaultSize => ar.default_size(hot_vec2(a, c, 0)?),
+            NodeM::DefaultSize => ar.default_size(hot_size2(a, c, 0)?),
             NodeM::Pivot => ar.pivot(hot_opaque(a, c, 0, "an Align2")?),
             NodeM::Anchor => {
                 hot_arity(a, c, 2)?;
@@ -324,7 +324,7 @@ pub fn hot_window_call(
                 hot_arity(a, c, 4)?;
                 hot_expect_ui(a, c, 0)?;
                 let place = hot_place(a, c, 1, "`&mut usize`")?;
-                let len = hot_usize(a, c, 2)?;
+                let len = hot_list_len(a, c, 2)?;
                 let closure = hot_closure(a, c, 3)?;
                 let (ui, backend, cx) = hot_split_ctx(ctx, c)?;
                 let err = ::std::cell::RefCell::new(::std::option::Option::None);
@@ -359,8 +359,8 @@ pub fn hot_window_call(
                 return hot_after_closure(NodeOut::Value(hot_opaque_val(r)), err.into_inner());
             }
             NodeM::SelectedText => cb.selected_text(hot_widget_text(a, c, 0)?),
-            NodeM::Width => cb.width(hot_f32(a, c, 0)?),
-            NodeM::Height => cb.height(hot_f32(a, c, 0)?),
+            NodeM::Width => cb.width(hot_extent(a, c, 0)?),
+            NodeM::Height => cb.height(hot_extent(a, c, 0)?),
             NodeM::WrapMode => cb.wrap_mode(hot_enum(a, c, 0, "TextWrapMode")?),
             NodeM::Wrap => cb.wrap(),
             NodeM::Truncate => cb.truncate(),
@@ -398,8 +398,8 @@ pub fn hot_window_call(
             }
             NodeM::Open => p.open(hot_bool(a, c, 0)?),
             NodeM::CloseBehavior => p.close_behavior(hot_enum(a, c, 0, "PopupCloseBehavior")?),
-            NodeM::Gap => p.gap(hot_f32(a, c, 0)?),
-            NodeM::Width => p.width(hot_f32(a, c, 0)?),
+            NodeM::Gap => p.gap(hot_extent(a, c, 0)?),
+            NodeM::Width => p.width(hot_extent(a, c, 0)?),
             NodeM::AtPointer => p.at_pointer(),
             NodeM::AtPosition => p.at_position(hot_pos2(a, c, 0)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),

@@ -164,46 +164,156 @@ pub fn hot_arg<S: ArgSource + ?Sized, T>(
         .ok_or_else(|| hot_arg_error(args, call, i, what))
 }
 
-/// An `f32` argument (an integer or a float).
+// Numbers. Every `f32` reader refuses NaN and numbers past `HOT_MAX_F32` (1e9), and refuses
+// `+inf` unless its name says `_or_inf` (egui reads `f32::INFINITY` as "no limit" for a
+// maximum size or a desired width); the `f64` readers refuse NaN and the infinities:
+// egui `debug_assert!`s on non-finite numbers in many places, and a debug build is the dev
+// loop. A number with a domain has a reader that checks it: `hot_extent` (`>= 0`), `hot_unit`
+// (`0.0..=1.0`), `hot_text_size`, `hot_size2` and the ranges (`places.rs`).
+
+/// The largest magnitude of an `f32` the bridge hands egui: a coordinate, a size, an offset.
+/// egui adds and subtracts them (a position plus a size, an offset times a factor), and near
+/// `f32::MAX` that overflows to an infinity and then to NaN, which egui asserts on.
+pub const HOT_MAX_F32: f32 = 1e9;
+
+/// `h` as an `f32` between `-HOT_MAX_F32` and `HOT_MAX_F32` (an integer or a float).
+pub fn hot_to_f32(h: &hot_ui::HotVal) -> ::std::option::Option<f32> {
+    h.as_float()
+        .map(|f| f as f32)
+        .filter(|f| f.abs() <= HOT_MAX_F32)
+}
+
+/// [`hot_to_f32`], or `+inf`.
+pub fn hot_to_f32_or_inf(h: &hot_ui::HotVal) -> ::std::option::Option<f32> {
+    h.as_float()
+        .map(|f| f as f32)
+        .filter(|f| f.abs() <= HOT_MAX_F32 || *f == f32::INFINITY)
+}
+
+/// Whether both parts of `v` are within [`HOT_MAX_F32`].
+fn hot_vec_ok(x: f32, y: f32) -> bool {
+    x.abs() <= HOT_MAX_F32 && y.abs() <= HOT_MAX_F32
+}
+
+/// Any number as an `f32`, NaN and the infinities included: for a value that is only data
+/// (`vec2(..)`, `Rect::from_min_max(..)`), checked where it reaches egui, as compiled code
+/// may build `vec2(f32::INFINITY, f32::INFINITY)` for a maximum size.
+pub fn hot_f32_any<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, "a number", |h| h.as_float().map(|f| f as f32))
+}
+
+/// `impl Into<Pos2>` with any parts (checked by the caller).
+pub fn hot_pos2_any<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
+    hot_arg(args, call, i, "a Pos2", |h| match h.downcast_opaque::<__egui::Pos2>() {
+        ::std::option::Option::Some(p) => ::std::option::Option::Some(*p),
+        ::std::option::Option::None => hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y)),
+    })
+}
+
+/// `impl Into<Vec2>` with any parts (checked by the caller).
+pub fn hot_vec2_any<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
+    hot_arg(args, call, i, "a Vec2", hot_to_vec2_any)
+}
+
+/// An `f32` argument (an integer or a float) between -1e9 and 1e9.
 pub fn hot_f32<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a number", |h| {
-        h.as_float().map(|f| f as f32)
-    })
+    hot_arg(args, call, i, "a number between -1e9 and 1e9", hot_to_f32)
 }
 
-/// An `f64` argument.
+/// A finite `f64` argument.
 pub fn hot_f64<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f64, ::std::string::String> {
-    hot_arg(args, call, i, "a number", hot_ui::HotVal::as_float)
+    hot_arg(args, call, i, "a finite number", |h| {
+        h.as_float().filter(|f| f.is_finite())
+    })
 }
 
-/// A width or height (egui asserts on a negative one): a number `>= 0`.
+/// A width or height (egui asserts on a negative one): a finite number `>= 0`.
 pub fn hot_extent<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a size (a number >= 0)", |h| {
-        h.as_float().map(|f| f as f32).filter(|f| *f >= 0.0)
+    hot_arg(args, call, i, "a size (a number from 0 to 1e9)", |h| {
+        hot_to_f32(h).filter(|f| *f >= 0.0)
     })
 }
 
-/// A size (egui asserts on a negative one): a `Vec2` with both parts `>= 0`.
+/// A maximum width or height: a number `>= 0`, or `f32::INFINITY` for no limit.
+pub fn hot_extent_or_inf<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "a size (a number from 0 to 1e9, or `f32::INFINITY`)",
+        |h| hot_to_f32_or_inf(h).filter(|f| *f >= 0.0),
+    )
+}
+
+/// An opacity or a factor of `0.0..=1.0` (egui asserts it is in there).
+pub fn hot_unit<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<f32, ::std::string::String> {
+    hot_arg(args, call, i, "a number from 0.0 to 1.0", |h| {
+        hot_to_f32(h).filter(|f| (0.0..=1.0).contains(f))
+    })
+}
+
+/// A size (egui asserts on a negative one): a finite `Vec2` with both parts `>= 0`.
 pub fn hot_size2<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(args, call, i, "a size (a Vec2 with both parts >= 0)", |h| {
+    hot_arg(args, call, i, "a size (a Vec2 with both parts from 0 to 1e9)", |h| {
         hot_to_vec2(h).filter(|v| v.x >= 0.0 && v.y >= 0.0)
     })
+}
+
+/// A maximum size: a `Vec2` with both parts `>= 0`, each finite or `f32::INFINITY`.
+pub fn hot_size2_or_inf<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
+    hot_arg(
+        args,
+        call,
+        i,
+        "a size (a Vec2 with both parts from 0 to 1e9, or `f32::INFINITY`)",
+        |h| {
+            hot_to_vec2_any(h).filter(|v| {
+                [v.x, v.y]
+                    .iter()
+                    .all(|f| *f >= 0.0 && (*f <= HOT_MAX_F32 || *f == f32::INFINITY))
+            })
+        },
+    )
 }
 
 /// A number of decimals of a `DragValue` or `Slider` (egui asserts it is below 100).
@@ -233,6 +343,23 @@ pub fn hot_grid_index<S: ArgSource + ?Sized>(
         h.as_int()
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n <= HOT_MAX_GRID_INDEX)
+    })
+}
+
+/// The longest list `ComboBox::show_index` shows: egui makes one row per index, each time the
+/// popup is open.
+pub const HOT_MAX_LIST_LEN: usize = 1 << 16;
+
+/// A list length, at most [`HOT_MAX_LIST_LEN`].
+pub fn hot_list_len<S: ArgSource + ?Sized>(
+    args: &S,
+    call: &str,
+    i: usize,
+) -> ::std::result::Result<usize, ::std::string::String> {
+    hot_arg(args, call, i, "a length (0 to 65536)", |h| {
+        h.as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n <= HOT_MAX_LIST_LEN)
     })
 }
 
@@ -383,7 +510,7 @@ pub fn hot_rich_text<S: ArgSource + ?Sized>(
     )
 }
 
-/// A float pair (`(1.0, 2.0)`, `[1.0, 2.0]`).
+/// A float pair (`(1.0, 2.0)`, `[1.0, 2.0]`), the parts as `f32` (not checked).
 fn hot_float_pair(h: &hot_ui::HotVal) -> ::std::option::Option<(f32, f32)> {
     let items: &[hot_ui::HotVal] = match h {
         hot_ui::HotVal::Tuple(t) => t,
@@ -396,12 +523,17 @@ fn hot_float_pair(h: &hot_ui::HotVal) -> ::std::option::Option<(f32, f32)> {
     }
 }
 
-/// `impl Into<Vec2>`: a `Vec2`, or a pair of numbers.
-pub fn hot_to_vec2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2> {
+/// `impl Into<Vec2>` with any parts, the infinities and NaN included (checked by the caller).
+pub fn hot_to_vec2_any(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2> {
     if let ::std::option::Option::Some(v) = h.downcast_opaque::<__egui::Vec2>() {
         return ::std::option::Option::Some(*v);
     }
     hot_float_pair(h).map(|(x, y)| __egui::vec2(x, y))
+}
+
+/// `impl Into<Vec2>`: a `Vec2`, or a pair of numbers; both parts within [`HOT_MAX_F32`].
+pub fn hot_to_vec2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Vec2> {
+    hot_to_vec2_any(h).filter(|v| hot_vec_ok(v.x, v.y))
 }
 
 /// A `Vec2` argument.
@@ -410,15 +542,16 @@ pub fn hot_vec2<S: ArgSource + ?Sized>(
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Vec2, ::std::string::String> {
-    hot_arg(args, call, i, "a Vec2", hot_to_vec2)
+    hot_arg(args, call, i, "a Vec2 (both parts between -1e9 and 1e9)", hot_to_vec2)
 }
 
-/// `impl Into<Pos2>`: a `Pos2`, or a pair of numbers.
+/// `impl Into<Pos2>`: a `Pos2`, or a pair of numbers; both parts within [`HOT_MAX_F32`].
 pub fn hot_to_pos2(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Pos2> {
-    if let ::std::option::Option::Some(p) = h.downcast_opaque::<__egui::Pos2>() {
-        return ::std::option::Option::Some(*p);
-    }
-    hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y))
+    let p = match h.downcast_opaque::<__egui::Pos2>() {
+        ::std::option::Option::Some(p) => *p,
+        ::std::option::Option::None => hot_float_pair(h).map(|(x, y)| __egui::pos2(x, y))?,
+    };
+    ::std::option::Option::Some(p).filter(|p| hot_vec_ok(p.x, p.y))
 }
 
 /// A `Pos2` argument.
@@ -427,7 +560,7 @@ pub fn hot_pos2<S: ArgSource + ?Sized>(
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Pos2, ::std::string::String> {
-    hot_arg(args, call, i, "a Pos2", hot_to_pos2)
+    hot_arg(args, call, i, "a Pos2 (both parts between -1e9 and 1e9)", hot_to_pos2)
 }
 
 /// A `Color32` argument.
@@ -441,15 +574,15 @@ pub fn hot_color<S: ArgSource + ?Sized>(
     })
 }
 
-/// `impl Into<Stroke>`: a `Stroke`, or `(width, color)`.
+/// `impl Into<Stroke>`: a `Stroke`, or `(width, color)`; the width from 0 to 1e9.
 pub fn hot_to_stroke(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Stroke> {
     if let ::std::option::Option::Some(s) = h.downcast_opaque::<__egui::Stroke>() {
-        return ::std::option::Option::Some(*s);
+        return ::std::option::Option::Some(*s).filter(|s| (0.0..=HOT_MAX_F32).contains(&s.width));
     }
     match h {
         hot_ui::HotVal::Tuple(t) => match &t[..] {
             [w, c] => ::std::option::Option::Some(__egui::Stroke::new(
-                w.as_float()? as f32,
+                hot_to_f32(w).filter(|w| *w >= 0.0)?,
                 *c.downcast_opaque::<__egui::Color32>()?,
             )),
             _ => ::std::option::Option::None,
@@ -464,16 +597,25 @@ pub fn hot_stroke<S: ArgSource + ?Sized>(
     call: &str,
     i: usize,
 ) -> ::std::result::Result<__egui::Stroke, ::std::string::String> {
-    hot_arg(args, call, i, "a Stroke or (width, Color32)", hot_to_stroke)
+    hot_arg(
+        args,
+        call,
+        i,
+        "a Stroke or (width, Color32), the width from 0 to 1e9",
+        hot_to_stroke,
+    )
 }
 
 /// `impl Into<Margin>`: a `Margin`, an integer (`i8`), a float or a `Vec2`.
 pub fn hot_to_margin(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::Margin> {
     match h {
         hot_ui::HotVal::Int(n) => i8::try_from(*n).ok().map(__egui::Margin::from),
-        hot_ui::HotVal::Float(f) => ::std::option::Option::Some(__egui::Margin::from(*f as f32)),
+        hot_ui::HotVal::Float(f) if f.is_finite() => {
+            ::std::option::Option::Some(__egui::Margin::from(*f as f32))
+        }
         hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::Margin>().copied().or_else(|| {
             o.downcast_ref::<__egui::Vec2>()
+                .filter(|v| v.is_finite())
                 .map(|v| __egui::Margin::from(*v))
         }),
         _ => ::std::option::Option::None,
@@ -493,7 +635,7 @@ pub fn hot_margin<S: ArgSource + ?Sized>(
 pub fn hot_to_corner_radius(h: &hot_ui::HotVal) -> ::std::option::Option<__egui::CornerRadius> {
     match h {
         hot_ui::HotVal::Int(n) => u8::try_from(*n).ok().map(__egui::CornerRadius::from),
-        hot_ui::HotVal::Float(f) => {
+        hot_ui::HotVal::Float(f) if f.is_finite() => {
             ::std::option::Option::Some(__egui::CornerRadius::from(*f as f32))
         }
         hot_ui::HotVal::Opaque(o) => o.downcast_ref::<__egui::CornerRadius>().copied(),

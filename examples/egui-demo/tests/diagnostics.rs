@@ -109,7 +109,7 @@ fn unknown_function() {
 fn wrong_argument_type() {
     assert_diag(
         "ui.add_space(\"wide\");",
-        "`add_space` expects a number as argument 1, got str",
+        "`add_space` expects a number between -1e9 and 1e9 as argument 1, got str",
         None,
     );
     assert_diag(
@@ -235,7 +235,7 @@ fn values_egui_asserts_on_are_diagnostics() {
     for (body, message) in [
         (
             "ui.set_width(-1.0);",
-            "`set_width` expects a size (a number >= 0)",
+            "`set_width` expects a size (a number from 0 to 1e9)",
         ),
         (
             "ui.set_min_height(-1.0);",
@@ -247,7 +247,7 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "ui.allocate_space(egui::vec2(-10.0, 1.0));",
-            "`allocate_space` expects a size (a Vec2 with both parts >= 0)",
+            "`allocate_space` expects a size (a Vec2 with both parts from 0 to 1e9)",
         ),
         (
             "ui.add_sized([-1.0, 1.0], Button::new(\"x\"));",
@@ -283,7 +283,7 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..10));",
-            "`Slider::new` expects an inclusive range (`0..=10`, `0.0..=1.0`) as argument 2",
+            "`Slider::new` expects an inclusive range with finite ends (`0..=10`, `0.0..=1.0`) as argument 2",
         ),
         (
             "ui.label(RichText::new(\"x\").size(-1.0));",
@@ -303,6 +303,191 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
     ] {
         assert_diag(body, message, None);
+    }
+}
+
+/// The guest's NaN, infinity (`1.0 / 0.0`) and numbers past `f32`'s useful range are
+/// diagnostics wherever egui would assert on them, compute NaN from them, or loop over them.
+#[test]
+fn numbers_out_of_domain_are_diagnostics() {
+    let nan = "let nan = 0.0_f32 / 0.0; let inf = 1.0_f32 / 0.0;";
+    for (body, message) in [
+        (
+            "ui.add_space(nan);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "ui.add_space(inf);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "ui.add_space(1e30);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "ui.set_width(inf);",
+            "`set_width` expects a size (a number from 0 to 1e9)",
+        ),
+        (
+            "ui.set_max_width(nan);",
+            "`set_max_width` expects a size (a number from 0 to 1e9, or `f32::INFINITY`)",
+        ),
+        ("ui.set_max_width(-inf);", "`set_max_width` expects a size"),
+        (
+            "ui.set_opacity(nan);",
+            "`set_opacity` expects a number from 0.0 to 1.0",
+        ),
+        (
+            "ui.set_opacity(1.5);",
+            "`set_opacity` expects a number from 0.0 to 1.0",
+        ),
+        (
+            "ui.multiply_opacity(-0.5);",
+            "`multiply_opacity` expects a number from 0.0 to 1.0",
+        ),
+        (
+            "Frame::new().multiply_with_opacity(-0.5).show(ui, |ui| { ui.label(\"x\"); });",
+            "`multiply_with_opacity` expects a number from 0.0 to 1.0",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(2.0)));",
+            "`gamma_multiply` expects a number from 0.0 to 1.0",
+        ),
+        (
+            "egui::ScrollArea::vertical().vertical_scroll_offset(nan).show(ui, |ui| { ui.label(\"x\"); });",
+            "`vertical_scroll_offset` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "egui::ScrollArea::vertical().vertical_scroll_offset(3.0e38).show(ui, |ui| { ui.label(\"x\"); });",
+            "`vertical_scroll_offset` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=(inf as f64)));",
+            "`Slider::new` expects an inclusive range with finite ends",
+        ),
+        (
+            "let mut v = 0.0; ui.add(egui::DragValue::new(&mut v).range((nan as f64)..=1.0));",
+            "`range` expects an inclusive range (`0..=10`, `0.0..=f64::INFINITY`)",
+        ),
+        (
+            "egui::Window::new(\"w\").default_pos(egui::pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_pos` expects a Pos2 (both parts between -1e9 and 1e9)",
+        ),
+        (
+            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`fixed_pos` expects a Pos2",
+        ),
+        (
+            "egui::Window::new(\"w\").anchor(egui::Align2::CENTER_CENTER, egui::vec2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`anchor` expects a Vec2 (both parts between -1e9 and 1e9)",
+        ),
+        (
+            "egui::Window::new(\"w\").max_size(egui::vec2(nan, inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`max_size` expects a size (a Vec2 with both parts from 0 to 1e9, or `f32::INFINITY`)",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").color(Color32::RED)); egui::Frame::new().stroke(egui::Stroke::new(nan, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
+            "`stroke` expects",
+        ),
+        (
+            "let mut i = 0; egui::ComboBox::from_id_salt(\"c\").show_index(ui, &mut i, 100000000, |i| format!(\"{i}\"));",
+            "`show_index` expects a length (0 to 65536)",
+        ),
+    ] {
+        assert_diag(&format!("{nan} {body}"), message, None);
+    }
+}
+
+/// `f32::INFINITY` means "no limit" to egui for a maximum size and a desired width: those
+/// accept it (here as `1.0 / 0.0`), and the frame runs.
+#[test]
+fn infinity_is_accepted_where_egui_means_no_limit() {
+    run_ok(
+        "let inf = 1.0_f32 / 0.0;\n\
+         ui.set_max_width(inf);\n\
+         ui.set_max_height(inf);\n\
+         ui.set_max_size(egui::vec2(inf, inf));\n\
+         ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(inf));\n\
+         egui::ScrollArea::vertical().max_height(inf).max_width(inf).show(ui, |ui| { ui.label(\"x\"); });\n\
+         egui::Grid::new(\"g\").max_col_width(inf).show(ui, |ui| { ui.label(\"x\"); });\n\
+         egui::Window::new(\"w\").max_width(inf).max_height(inf).max_size(egui::vec2(inf, inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });\n\
+         egui::Panel::left(\"p\").max_size(inf).show_inside(ui, |ui| { ui.label(\"x\"); });\n\
+         let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=(1.0_f64 / 0.0)));\n\
+         let mut w = 1.0; ui.add(egui::DragValue::new(&mut w).range((-1.0_f64 / 0.0)..=0.0));",
+    );
+}
+
+/// The same with the constants written as in compiled code (`f32::INFINITY`, `f32::NAN`,
+/// `f32::MAX`).
+#[test]
+fn number_constants_reach_the_same_checks() {
+    run_ok(
+        "ui.set_max_width(f32::INFINITY);\n\
+         ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(f32::INFINITY));\n\
+         egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
+         let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));",
+    );
+    for (body, message) in [
+        (
+            "ui.add_space(f32::NAN);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "ui.add_space(f32::INFINITY);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        (
+            "ui.add_space(f32::MAX);",
+            "`add_space` expects a number between -1e9 and 1e9",
+        ),
+        ("ui.set_width(f32::INFINITY);", "`set_width` expects a size"),
+        (
+            "ui.set_max_width(f32::NAN);",
+            "`set_max_width` expects a size",
+        ),
+        (
+            "ui.set_max_width(f32::NEG_INFINITY);",
+            "`set_max_width` expects a size",
+        ),
+        (
+            "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=f64::INFINITY));",
+            "`Slider::new` expects an inclusive range with finite ends",
+        ),
+        (
+            "let mut v = 0.0; ui.add(egui::DragValue::new(&mut v).range(f64::NAN..=1.0));",
+            "`range` expects an inclusive range",
+        ),
+        (
+            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`fixed_pos` expects a Pos2",
+        ),
+        (
+            "ui.set_opacity(f32::NAN);",
+            "`set_opacity` expects a number from 0.0 to 1.0",
+        ),
+    ] {
+        assert_diag(body, message, None);
+    }
+}
+
+/// Runs `body` as the body of `fn v(ui: &mut egui::Ui)` over two frames; it must not fail.
+fn run_ok(body: &str) {
+    let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
+    let src = format!(
+        "use egui::{{Button, Color32, Frame, RichText}};\npub fn v(ui: &mut egui::Ui) {{\n{body}\n}}\n"
+    );
+    engine.upsert_module("m", &src).unwrap();
+    let backend = EguiBackend::current();
+    let ctx = egui::Context::default();
+    for frame in 0..2 {
+        let mut result = None;
+        let out = ctx.run_ui(common::input(frame, vec![]), |ui| {
+            result = Some(backend.run_view(&engine, "m", "v", ui, vec![]));
+        });
+        common::frame_text(out);
+        if let Err(d) = result.unwrap() {
+            panic!("frame {frame}: {}", d.one_line());
+        }
     }
 }
 

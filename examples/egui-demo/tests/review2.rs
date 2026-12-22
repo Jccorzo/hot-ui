@@ -37,7 +37,6 @@ fn host_panic(body: &str) -> Option<String> {
 /// number argument (`hot_f32`, `hot_f64`, `hot_vec2`, `hot_pos2`) takes NaN and infinities,
 /// and these reach egui `debug_assert!`s: a debug build (the dev loop) panics in the frame.
 #[test]
-#[ignore = "review2: NaN/infinite/negative numbers reach egui debug_asserts through the bridge"]
 fn review2_non_finite_numbers_reach_egui_asserts() {
     let mut panicked = Vec::new();
     for body in [
@@ -51,8 +50,17 @@ fn review2_non_finite_numbers_reach_egui_asserts() {
         "Window::new(\"w\").anchor(Align2::CENTER_CENTER, vec2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
         "Area::new(Id::new(\"a\")).fixed_pos(pos2(nan, nan)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
     ] {
-        if let Some(msg) = host_panic(body) {
-            panicked.push(format!("{body}\n    -> {}", msg.lines().next().unwrap_or("")));
+        // The same with the numbers written as constants (`f32::NAN`, `f64::INFINITY`).
+        let constants = body
+            .replace("inf64", "f64::INFINITY")
+            .replace("nan", "f32::NAN");
+        for body in [body.to_string(), constants] {
+            if let Some(msg) = host_panic(&body) {
+                panicked.push(format!(
+                    "{body}\n    -> {}",
+                    msg.lines().next().unwrap_or("")
+                ));
+            }
         }
     }
     assert!(panicked.is_empty(), "host panics:\n{}", panicked.join("\n"));

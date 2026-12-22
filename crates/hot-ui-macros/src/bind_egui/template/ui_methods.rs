@@ -106,7 +106,7 @@ pub fn hot_ui_method(
         }
         UiM::SetRowHeight => {
             n(1)?;
-            ui.set_row_height(hot_f32(a, c, 0)?);
+            ui.set_row_height(hot_extent(a, c, 0)?);
             unit()
         }
         UiM::Add => {
@@ -139,7 +139,7 @@ pub fn hot_ui_method(
         }
         UiM::SetMaxWidth => {
             n(1)?;
-            ui.set_max_width(hot_extent(a, c, 0)?);
+            ui.set_max_width(hot_extent_or_inf(a, c, 0)?);
             unit()
         }
         UiM::SetWidth => {
@@ -154,7 +154,7 @@ pub fn hot_ui_method(
         }
         UiM::SetMaxHeight => {
             n(1)?;
-            ui.set_max_height(hot_extent(a, c, 0)?);
+            ui.set_max_height(hot_extent_or_inf(a, c, 0)?);
             unit()
         }
         UiM::SetHeight => {
@@ -169,7 +169,7 @@ pub fn hot_ui_method(
         }
         UiM::SetMaxSize => {
             n(1)?;
-            ui.set_max_size(hot_size2(a, c, 0)?);
+            ui.set_max_size(hot_size2_or_inf(a, c, 0)?);
             unit()
         }
         UiM::TakeAvailableWidth => {
@@ -209,12 +209,12 @@ pub fn hot_ui_method(
         }
         UiM::SetOpacity => {
             n(1)?;
-            ui.set_opacity(hot_f32(a, c, 0)?);
+            ui.set_opacity(hot_unit(a, c, 0)?);
             unit()
         }
         UiM::MultiplyOpacity => {
             n(1)?;
-            ui.multiply_opacity(hot_f32(a, c, 0)?);
+            ui.multiply_opacity(hot_unit(a, c, 0)?);
             unit()
         }
         UiM::Opacity => {
