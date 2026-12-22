@@ -3,4 +3,4 @@ Ok(())
 == tree
 div#compiled(Ledger)
 == diagnostics
-golden.rs:8:19: unknown method `.double()` on struct
+golden.rs:8:19: `Meter::double` cannot run here: it takes `self`; a hot view can call associated functions without `self` (`Type::name(..)`)

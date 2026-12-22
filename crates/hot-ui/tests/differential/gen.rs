@@ -1004,6 +1004,9 @@ pub const BINDERS: &[&str] = &[
     "enum_int",
     "enum_vec",
     "nested_struct",
+    "for_struct",
+    "for_struct_ref",
+    "for_struct_enum",
 ];
 
 /// Whether `k` is the kind of a field of `S`.
@@ -1041,7 +1044,9 @@ fn binder_in(b: &str, out: Kind) -> Option<Kind> {
         "get_or_insert" => (out == Kind::Int).then_some(Kind::Opt),
         "some_some" => (out == Kind::Int).then_some(Kind::OptOpt),
         "some_struct" | "some_struct_ref_mut" => s_field(out).then_some(Kind::OptS),
-        "nested_struct" => s_field(out).then_some(Kind::VecS),
+        "nested_struct" | "for_struct" | "for_struct_ref" | "for_struct_enum" => {
+            s_field(out).then_some(Kind::VecS)
+        }
         "enum_int" => (out == Kind::Int).then_some(Kind::Enm),
         "enum_vec" => (out == Kind::Vec).then_some(Kind::Enm),
         "match_struct" | "let_ref_mut_struct" => s_field(out).then_some(Kind::Strct),
@@ -1174,6 +1179,15 @@ fn bind(
         "nested_struct" => {
             format!("if let [S {{ {fld}: r, .. }}, ..] = &mut {place}[..] {{\n@HOLE\n}}")
         }
+        "for_struct" => {
+            format!("for S {{ {fld}: r, .. }} in {place}.iter_mut() {{\n@HOLE\n}}")
+        }
+        "for_struct_ref" => {
+            format!("for S {{ {fld}: r, .. }} in &mut {place} {{\n@HOLE\n}}")
+        }
+        "for_struct_enum" => format!(
+            "for (j, S {{ {fld}: r, .. }}) in {place}.iter_mut().enumerate() {{\nif j == 1 {{\n@HOLE\n}}\n}}"
+        ),
         "enum_int" => format!("if let E::D(r, _) = &mut {place} {{\n@HOLE\n}}"),
         "enum_vec" => {
             format!("match &mut {place} {{\nE::D(_, r) => {{\n@HOLE\n}}\n_ => {{}}\n}}")

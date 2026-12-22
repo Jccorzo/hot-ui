@@ -508,6 +508,43 @@ impl Lower<'_> {
         })
     }
 
+    /// Whether receiver `r` is a `&mut` to the value: `&mut self`, `self: &mut Self`,
+    /// `self: &mut Card`. A receiver behind a pointer (`self: Box<Self>`) is refused.
+    fn receiver_by_mut_ref(&self, r: &syn::Receiver) -> LResult<bool> {
+        if r.colon_token.is_none() {
+            return Ok(r.reference.is_some() && r.mutability.is_some());
+        }
+        fn plain(mut ty: &syn::Type) -> &syn::Type {
+            while let syn::Type::Paren(syn::TypeParen { elem, .. })
+            | syn::Type::Group(syn::TypeGroup { elem, .. }) = ty
+            {
+                ty = elem;
+            }
+            ty
+        }
+        let (inner, by_mut) = match plain(&r.ty) {
+            syn::Type::Reference(t) => (plain(&t.elem), t.mutability.is_some()),
+            t => (t, false),
+        };
+        let itself = match inner {
+            syn::Type::Path(p) if p.qself.is_none() => p.path.segments.last().is_some_and(|s| {
+                !["Box", "Rc", "Arc", "Pin"].contains(&s.ident.to_string().as_str())
+            }),
+            _ => false,
+        };
+        if !itself {
+            return self.err(
+                r.ty.span(),
+                format!(
+                    "a method that takes `self: {}` is not supported in a hot view: take `self`, \
+                     `&self` or `&mut self`",
+                    tokens_text(&r.ty)
+                ),
+            );
+        }
+        Ok(by_mut)
+    }
+
     /// `kind`, a loop, with its label if it has one.
     fn labeled(&self, label: Option<&syn::Label>, kind: ExprKind, span: Span) -> ExprKind {
         match label {
@@ -552,16 +589,26 @@ impl Lower<'_> {
                     .map(|a| self.expr(a))
                     .collect::<LResult<_>>()?,
             },
-            syn::Expr::MethodCall(m) => ExprKind::MethodCall {
-                recv: Box::new(self.expr(&m.receiver)?),
-                method: m.method.to_string(),
-                args: m
-                    .args
-                    .iter()
-                    .map(|a| self.expr(a))
-                    .collect::<LResult<_>>()?,
-                turbofish: m.turbofish.as_ref().map(tokens_text),
-            },
+            syn::Expr::MethodCall(m) => {
+                let method = m.method.to_string();
+                // `5i64.checked_sub(7)`: the type written there, in the turbofish's place.
+                let written = SIGNED_SUBS
+                    .contains(&method.as_str())
+                    .then(|| {
+                        written_signed(&m.receiver).or_else(|| written_signed(m.args.first()?))
+                    })
+                    .flatten();
+                ExprKind::MethodCall {
+                    recv: Box::new(self.expr(&m.receiver)?),
+                    method,
+                    args: m
+                        .args
+                        .iter()
+                        .map(|a| self.expr(a))
+                        .collect::<LResult<_>>()?,
+                    turbofish: m.turbofish.as_ref().map(tokens_text).or(written),
+                }
+            }
             syn::Expr::Field(f) => ExprKind::Field {
                 base: Box::new(self.expr(&f.base)?),
                 member: match &f.member {
@@ -668,6 +715,17 @@ impl Lower<'_> {
                     .map(|p| self.pat(p))
                     .collect::<LResult<_>>()?;
                 let mut body = self.expr(&c.body)?;
+                let marks: Vec<StmtIr> =
+                    c.inputs.iter().filter_map(|p| int_mark(p, None)).collect();
+                if !marks.is_empty() {
+                    let mut names = Vec::new();
+                    body.method_names(&mut names);
+                    if names.iter().any(|(m, _)| SIGNED_SUBS.contains(&m.as_str())) {
+                        let (span, tail) = (body.span, Some(Box::new(body)));
+                        let kind = ExprKind::Block(BlockIr { stmts: marks, tail });
+                        body = ExprIr { kind, span };
+                    }
+                }
                 // `async |args| body` is `|args| async move { body }`.
                 if c.asyncness.is_some() {
                     let captures = free_variables(&[], &body);
@@ -890,23 +948,27 @@ impl Lower<'_> {
         let n = b.stmts.len();
         for (ix, s) in b.stmts.iter().enumerate() {
             match s {
-                syn::Stmt::Local(l) => out.stmts.push(StmtIr::Let {
-                    pat: self.pat(&l.pat)?,
-                    init: match &l.init {
-                        Some(init) => {
-                            let mut e = self.expr(&init.expr)?;
-                            if let syn::Pat::Type(t) = &l.pat {
-                                collect_into(&mut e, &t.ty);
+                syn::Stmt::Local(l) => {
+                    out.stmts.push(StmtIr::Let {
+                        pat: self.pat(&l.pat)?,
+                        init: match &l.init {
+                            Some(init) => {
+                                let mut e = self.expr(&init.expr)?;
+                                if let syn::Pat::Type(t) = &l.pat {
+                                    collect_into(&mut e, &t.ty);
+                                }
+                                Some(e)
                             }
-                            Some(e)
-                        }
-                        None => None,
-                    },
-                    diverge: match l.init.as_ref().and_then(|i| i.diverge.as_ref()) {
-                        Some((_, d)) => Some(Box::new(self.expr(d)?)),
-                        None => None,
-                    },
-                }),
+                            None => None,
+                        },
+                        diverge: match l.init.as_ref().and_then(|i| i.diverge.as_ref()) {
+                            Some((_, d)) => Some(Box::new(self.expr(d)?)),
+                            None => None,
+                        },
+                    });
+                    out.stmts
+                        .extend(int_mark(&l.pat, l.init.as_ref().map(|i| &*i.expr)));
+                }
                 syn::Stmt::Expr(e, semi) => {
                     let lowered = self.expr(e)?;
                     if semi.is_none() && ix + 1 == n {
@@ -1257,6 +1319,11 @@ impl Lower<'_> {
             return self.err(at, format!("integer literal is too large: `{text}`"));
         };
         let suffix = i.suffix();
+        // `10f64`: a float written without a point.
+        if matches!(suffix, "f32" | "f64") {
+            let v = magnitude as f64;
+            return Ok(LitIr::Float(if negated { -v } else { v }));
+        }
         let bounds: Option<(u128, u128)> = match suffix {
             "i8" => Some((i8::MAX as u128, 1 << 7)),
             "i16" => Some((i16::MAX as u128, 1 << 15)),
@@ -1360,7 +1427,7 @@ fn lower_fn_mode(
                 params.push(ParamIr {
                     name: "self".to_string(),
                     kind: ParamKind::Value,
-                    by_mut_ref: r.reference.is_some() && r.mutability.is_some(),
+                    by_mut_ref: l.receiver_by_mut_ref(r)?,
                 });
             }
             syn::FnArg::Receiver(r) => {
@@ -1398,6 +1465,10 @@ fn lower_fn_mode(
         }
     }
     let mut body = l.block(block)?;
+    destructure.extend(sig.inputs.iter().filter_map(|i| match i {
+        syn::FnArg::Typed(t) => typed_int_mark(&t.pat, &t.ty),
+        syn::FnArg::Receiver(_) => None,
+    }));
     if let (syn::ReturnType::Type(_, ty), Some(tail)) = (&sig.output, body.tail.as_deref_mut()) {
         collect_into(tail, ty);
     }
@@ -1489,6 +1560,69 @@ pub fn type_shape(ty: &syn::Type) -> (String, bool) {
         syn::Type::Group(g) => type_shape(&g.elem),
         _ => (String::new(), false),
     }
+}
+
+/// The integer methods whose result depends on whether the type is signed, for operands that are
+/// not negative.
+pub(crate) const SIGNED_SUBS: &[&str] = &["checked_sub", "saturating_sub"];
+
+/// `ty` (or what it is a reference to), when it is a signed integer type.
+fn signed_type(ty: &syn::Type) -> Option<String> {
+    let (name, _) = type_shape(ty);
+    is_signed(&name).then_some(name)
+}
+
+/// Whether `name` is a signed integer type.
+pub(crate) fn is_signed(name: &str) -> bool {
+    matches!(name, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+/// The signed integer type `e` is written with: a suffixed literal (`5i64`, `-5i64`) or a cast
+/// (`x as i64`).
+fn written_signed(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Paren(p) => written_signed(&p.expr),
+        syn::Expr::Group(g) => written_signed(&g.expr),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => written_signed(&u.expr),
+        syn::Expr::Cast(c) => signed_type(&c.ty),
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(i),
+            ..
+        }) => is_signed(i.suffix()).then(|| i.suffix().to_string()),
+        _ => None,
+    }
+}
+
+/// The mark ([`INT_TYPE`]) for the variable `pat` binds, when the source gives it a signed
+/// integer type: by its annotation, or by how `init` is written.
+fn int_mark(pat: &syn::Pat, init: Option<&syn::Expr>) -> Option<StmtIr> {
+    match pat {
+        syn::Pat::Type(t) => typed_int_mark(&t.pat, &t.ty),
+        syn::Pat::Ident(i) => mark_int(i, written_signed(init?)?),
+        _ => None,
+    }
+}
+
+fn typed_int_mark(pat: &syn::Pat, ty: &syn::Type) -> Option<StmtIr> {
+    match pat {
+        syn::Pat::Ident(i) => mark_int(i, signed_type(ty)?),
+        _ => None,
+    }
+}
+
+fn mark_int(i: &syn::PatIdent, ty: String) -> Option<StmtIr> {
+    if i.subpat.is_some() {
+        return None;
+    }
+    let span = span_of(i.span());
+    let e = |kind| ExprIr { kind, span };
+    Some(StmtIr::Expr(e(ExprKind::Call {
+        func: Box::new(e(ExprKind::Path(vec![INT_TYPE.to_string()]))),
+        args: vec![
+            e(ExprKind::Path(vec![i.ident.to_string()])),
+            e(ExprKind::Lit(LitIr::Str(ty))),
+        ],
+    })))
 }
 
 fn path_segments(p: &syn::Path) -> Vec<String> {

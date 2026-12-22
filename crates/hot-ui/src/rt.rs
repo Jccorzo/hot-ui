@@ -113,6 +113,12 @@ pub(crate) const BUILTIN_METHODS: &[&str] = &[
     "eq_ignore_ascii_case",
     "wrapping_add",
     "wrapping_sub",
+    "pow",
+    "rem_euclid",
+    "signum",
+    "abs_diff",
+    "powi",
+    "powf",
     "when",
     "when_some",
     "when_none",
@@ -1809,7 +1815,7 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
 
     // Numeric methods.
     if let Some(i) = val.int_value() {
-        if let Some(out) = int_method(i, method, &args) {
+        if let Some(out) = int_method(i, method, &args, turbofish) {
             return out
                 .map(RtVal::Data)
                 .map_err(|m| Flow::Err(rt.diag(span, m, None)));
@@ -1822,6 +1828,22 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
             "is_finite" if args.is_empty() => return Ok(RtVal::Data(HotVal::Bool(f.is_finite()))),
             "is_infinite" if args.is_empty() => {
                 return Ok(RtVal::Data(HotVal::Bool(f.is_infinite())))
+            }
+            "signum" if args.is_empty() => return Ok(RtVal::Data(HotVal::Float(f.signum()))),
+            "powi" | "powf" | "rem_euclid" => {
+                let Some(o) = args.first().and_then(RtVal::as_f64) else {
+                    return Err(Flow::Err(rt.diag(
+                        span,
+                        format!("`.{method}()` expects a number"),
+                        None,
+                    )));
+                };
+                let out = match method {
+                    "powi" => f.powi(o as i32),
+                    "powf" => f.powf(o),
+                    _ => f.rem_euclid(o),
+                };
+                return Ok(RtVal::Data(HotVal::Float(out)));
             }
             "round" => return Ok(RtVal::Data(HotVal::Float(f.round()))),
             "floor" => return Ok(RtVal::Data(HotVal::Float(f.floor()))),
@@ -2084,10 +2106,13 @@ pub(crate) fn int_binop(op: BinOp, a: i64, b: i64) -> Option<Result<HotVal, &'st
 /// A built-in method of the integers, on one of the engine's integers: `None` when `method` is
 /// not one of them. Two operands that fit in `i64` keep the behaviour of the earlier releases;
 /// an operand above `i64::MAX` is unsigned, as in [`int_op`].
+///
+/// `ty` is the signed type the source gives the operands of a subtraction, when it does.
 fn int_method<B: UiBackend>(
     i: i128,
     method: &str,
     args: &[RtVal<B>],
+    ty: Option<&str>,
 ) -> Option<Result<HotVal, String>> {
     let arg = |k: usize| {
         args.get(k)
@@ -2096,6 +2121,20 @@ fn int_method<B: UiBackend>(
             .ok_or_else(|| format!("`.{method}()` expects an integer argument"))
     };
     let wide = |o: i128| i > i128::from(i64::MAX) || o > i128::from(i64::MAX);
+    // A negative operand is of a signed type. Two that are not negative can be of either, and
+    // subtract as unsigned ones (`len.checked_sub(1)`).
+    let signed = |o: i128| (i < 0 || o < 0) && !wide(o);
+    // The bounds of the type, when it is known.
+    let range = ty.filter(|_| crate::lower::SIGNED_SUBS.contains(&method));
+    let range = range.and_then(|ty| match ty {
+        "i8" => Some((i8::MIN.into(), i8::MAX.into())),
+        "i16" => Some((i16::MIN.into(), i16::MAX.into())),
+        "i32" => Some((i32::MIN.into(), i32::MAX.into())),
+        "i64" | "isize" => Some((i64::MIN.into(), i64::MAX.into())),
+        // As far as the engine's integers go.
+        "i128" => Some((i64::MIN.into(), u64::MAX.into())),
+        _ => None,
+    });
     let run = || -> Result<HotVal, String> {
         Ok(match method {
             "abs" if i < 0 => int_neg(i)?,
@@ -2111,7 +2150,38 @@ fn int_method<B: UiBackend>(
                 }
                 int_val(i.clamp(lo, hi))
             }
-            "saturating_sub" => int_val((i - arg(0)?).max(0)),
+            "saturating_sub" | "checked_sub" if range.is_some() => {
+                let ((lo, hi), d) = (range.unwrap_or_default(), i - arg(0)?);
+                match method {
+                    "saturating_sub" => int_val(d.clamp(lo, hi)),
+                    _ if (lo..=hi).contains(&d) => HotVal::some(int_val(d)),
+                    _ => HotVal::none(),
+                }
+            }
+            "pow" => {
+                let n =
+                    u32::try_from(arg(0)?).map_err(|_| "`.pow(n)` expects a `u32`".to_string())?;
+                let out = match i64::try_from(i) {
+                    Ok(i) => i.checked_pow(n).map(HotVal::Int),
+                    Err(_) => (i as u64).checked_pow(n).map(HotVal::from_u64),
+                };
+                out.ok_or(overflow_msg(BinOp::Mul))?
+            }
+            "rem_euclid" => match arg(0)? {
+                0 => return Err("attempt to calculate the remainder with a divisor of zero".into()),
+                -1 if i == i128::from(i64::MIN) => return Err(overflow_msg(BinOp::Rem).into()),
+                o => int_val(i.rem_euclid(o)),
+            },
+            "signum" => int_val(i.signum()),
+            "abs_diff" => int_val((i - arg(0)?).abs()),
+            "saturating_sub" => {
+                let o = arg(0)?;
+                if signed(o) {
+                    HotVal::Int((i as i64).saturating_sub(o as i64))
+                } else {
+                    int_val((i - o).max(0))
+                }
+            }
             "saturating_add" => {
                 let o = arg(0)?;
                 if wide(o) {
@@ -2137,7 +2207,11 @@ fn int_method<B: UiBackend>(
             }
             "checked_sub" => {
                 let o = arg(0)?;
-                if i >= o {
+                if signed(o) {
+                    (i as i64)
+                        .checked_sub(o as i64)
+                        .map_or_else(HotVal::none, |v| HotVal::some(HotVal::Int(v)))
+                } else if i >= o {
                     HotVal::some(int_val(i - o))
                 } else {
                     HotVal::none()
@@ -2174,6 +2248,10 @@ fn int_method<B: UiBackend>(
             | "checked_mul"
             | "checked_div"
             | "checked_rem"
+            | "pow"
+            | "rem_euclid"
+            | "signum"
+            | "abs_diff"
     )
     .then(run)
 }
@@ -2451,6 +2529,16 @@ pub(crate) fn cast_hot(h: &HotVal, ty: &str) -> Result<Option<HotVal>, String> {
             .as_float()
             .map(|f| Some(HotVal::Float(f)))
             .ok_or_else(cannot);
+    }
+    // Only a `u8` is cast to `char` in Rust (`98u8 as char`), and a `char` itself.
+    if ty == "char" {
+        return match h {
+            HotVal::Char(_) => Ok(None),
+            h => match h.int_value().and_then(|v| u8::try_from(v).ok()) {
+                Some(b) => Ok(Some(HotVal::Char(char::from(b)))),
+                None => Err(cannot()),
+            },
+        };
     }
     if !is_int_type(ty) {
         return Ok(None);

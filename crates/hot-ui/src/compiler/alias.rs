@@ -108,7 +108,18 @@ pub(crate) fn rewrite_fn(
             },
         );
     }
-    Rw { next: 0, declared }.block(body, &env)
+    let mut bound = HashMap::new();
+    for p in params {
+        *bound.entry(p.name.clone()).or_default() += 1;
+    }
+    count_bindings(body, &mut bound);
+    Rw {
+        next: 0,
+        declared,
+        bound,
+        known: Vec::new(),
+    }
+    .block(body, &env)
 }
 
 /// Where the parts a pattern binds are.
@@ -136,6 +147,159 @@ enum Scrut {
 struct Rw<'d> {
     next: usize,
     declared: &'d dyn Fn(&str) -> bool,
+    /// How many bindings of each name the function has.
+    bound: HashMap<String, usize>,
+    /// What the branch being rewritten knows of receivers whose method is a built-in's name some
+    /// interpreted type declares too (see [`Rw::branch`]): whether the value is a built-in one.
+    known: Vec<(Known, bool)>,
+}
+
+/// A receiver [`Rw::known`] tells the type of.
+#[derive(PartialEq)]
+enum Known {
+    /// Of this call, by its address in the source being rewritten.
+    Call(*const ExprIr),
+    /// The place of this path (see [`place_path`]), rooted at a variable bound once.
+    Path(String),
+}
+
+/// The intrinsic that tells whether the value at a path below a variable is plain data of a
+/// built-in type (`__hot_is_builtin(rows, "\n[]\nsel")`), without moving or copying the variable.
+pub(crate) const IS_BUILTIN: &str = "__hot_is_builtin";
+
+/// The intrinsic that fails when a place is not there, where a `&mut` to it is taken.
+pub(crate) const CHECK_PLACE: &str = "__hot_check_place";
+
+/// How many receivers of unknown type one expression or block may have two versions for.
+const MAX_BRANCHES: usize = 8;
+
+/// Whether `s` is what [`Rw::filler`] does to an `Option`, or evaluates the value matched.
+fn fills(s: &StmtIr) -> bool {
+    matches!(s, StmtIr::Let { pat: PatIr::Ident { name, .. }, .. }
+        if name.starts_with("__hot_filled") || name.starts_with("__hot_tmp"))
+}
+
+/// Counts the bindings of each name in `b`.
+fn count_bindings(b: &BlockIr, out: &mut HashMap<String, usize>) {
+    fn pat(p: &PatIr, out: &mut HashMap<String, usize>) {
+        let mut names = BTreeSet::new();
+        p.bound_names(&mut names);
+        for n in names {
+            *out.entry(n).or_default() += 1;
+        }
+    }
+    fn stmts(b: &BlockIr, out: &mut HashMap<String, usize>) {
+        for s in &b.stmts {
+            if let StmtIr::Let { pat: p, .. } = s {
+                pat(p, out);
+            }
+        }
+    }
+    let whole = mk(ExprKind::Block(b.clone()), Span::default());
+    visit_expr(&whole, &mut |e| match &e.kind {
+        ExprKind::Block(b) | ExprKind::Loop(b) => stmts(b, out),
+        ExprKind::If { then: b, .. } | ExprKind::While { body: b, .. } => stmts(b, out),
+        ExprKind::IfLet { pat: p, then, .. } => {
+            pat(p, out);
+            stmts(then, out);
+        }
+        ExprKind::IfChain { conds, then, .. } => {
+            for c in conds {
+                if let CondIr::Let { pat: p, .. } = c {
+                    pat(p, out);
+                }
+            }
+            stmts(then, out);
+        }
+        ExprKind::Match { arms, .. } => arms.iter().for_each(|a| pat(&a.pat, out)),
+        ExprKind::For { pat: p, body, .. } => {
+            pat(p, out);
+            stmts(body, out);
+        }
+        ExprKind::Closure { params, .. } => params.iter().for_each(|p| pat(p, out)),
+        _ => {}
+    });
+}
+
+/// Whether `e` is a call this pass rewrites when its receiver is a list or an `Option`, by its
+/// name and argument count.
+fn is_rewritten(method: &str, argc: usize) -> bool {
+    matches!(
+        (method, argc),
+        (
+            "insert" | "get_or_insert" | "get_or_insert_with" | "get_mut",
+            1
+        ) | ("first_mut" | "last_mut" | "as_mut" | "iter_mut", 0)
+    )
+}
+
+/// The calls [`is_rewritten`] names that `e` reaches a place through, innermost first.
+fn reached_through<'e>(e: &'e ExprIr, out: &mut Vec<&'e ExprIr>) {
+    match &e.kind {
+        ExprKind::MethodCall {
+            recv, method, args, ..
+        } => {
+            reached_through(recv, out);
+            if is_rewritten(method, args.len()) {
+                out.push(e);
+            }
+        }
+        ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => reached_through(base, out),
+        ExprKind::RefMut(x)
+        | ExprKind::Unary {
+            op: UnOp::Deref,
+            expr: x,
+        } => reached_through(x, out),
+        _ => {}
+    }
+}
+
+/// The root and the path below it of place `p`, its indexes left out: `w`, and `rows`, `[]`,
+/// `sel` for `w.rows[i].sel`, each after a newline (no name has one).
+fn place_path(p: &ExprIr) -> Option<(String, String)> {
+    match &strip_deref(p).kind {
+        ExprKind::Path(p) if p.len() == 1 => Some((p[0].clone(), String::new())),
+        ExprKind::Field { base, member } => {
+            let (root, path) = place_path(base)?;
+            Some((root, format!("{path}\n{member}")))
+        }
+        ExprKind::Index { base, .. } => {
+            let (root, path) = place_path(base)?;
+            Some((root, format!("{path}\n[]")))
+        }
+        _ => None,
+    }
+}
+
+/// A path of more than one segment (`Vec::new`): a function, not a variable.
+fn is_fn_path(e: &ExprIr) -> bool {
+    matches!(&e.kind, ExprKind::Path(p) if p.len() > 1)
+}
+
+/// `|| f()` for the function `f` names.
+fn closure_of(f: &ExprIr) -> ExprIr {
+    let call = ExprKind::Call {
+        func: Box::new(f.clone()),
+        args: Vec::new(),
+    };
+    mk(
+        ExprKind::Closure {
+            params: Arc::new(Vec::new()),
+            body: Arc::new(mk(call, f.span)),
+            captures: Arc::new(Vec::new()),
+            moves: false,
+            by_ref: Arc::new(Vec::new()),
+        },
+        f.span,
+    )
+}
+
+/// The methods that keep their arguments as data.
+fn keeps_args(method: &str) -> bool {
+    matches!(
+        method,
+        "push" | "insert" | "push_back" | "push_front" | "replace" | "get_or_insert"
+    )
 }
 
 /// `e` where a place is wanted, what must run before it (the `let`s of temporaries a rewrite
@@ -330,6 +494,16 @@ fn strip_deref(mut e: &ExprIr) -> &ExprIr {
     e
 }
 
+/// Whether place `p` goes through a list element or the payload of an `Option`.
+fn can_be_missing(p: &ExprIr) -> bool {
+    match &p.kind {
+        ExprKind::Index { .. } => true,
+        ExprKind::Field { base, member } => member == SOME_PAYLOAD || can_be_missing(base),
+        ExprKind::Unary { expr, .. } => can_be_missing(expr),
+        _ => false,
+    }
+}
+
 /// Whether `e` names a place: a variable, or a field or element below one.
 fn is_place(e: &ExprIr) -> bool {
     match &strip_deref(e).kind {
@@ -477,11 +651,12 @@ fn split(pat: &PatIr, base: &ExprIr, all: bool, binds: &mut Binds) -> Result<Pat
                 let ix = match rest {
                     Some(r) if i > r => {
                         let from_end = (ps.len() - i) as i64;
+                        // (Added, not subtracted: the pattern may not match.)
                         mk(
                             ExprKind::Binary {
-                                op: BinOp::Sub,
+                                op: BinOp::Add,
                                 lhs: Box::new(call_method(base.clone(), "len", Vec::new())),
-                                rhs: Box::new(int(from_end, base.span)),
+                                rhs: Box::new(int(-from_end, base.span)),
                             },
                             base.span,
                         )
@@ -663,7 +838,7 @@ impl Rw<'_> {
             ExprKind::Path(p) if p.len() == 1 => (iter, false),
             _ => return None,
         };
-        if enumerate != matches!(pat, PatIr::Tuple(_)) {
+        if enumerate && !matches!(pat, PatIr::Tuple(ps) if ps.len() == 2) {
             return None;
         }
         while let ExprKind::Unary {
@@ -809,10 +984,170 @@ impl Rw<'_> {
         format!("__hot_{what}{}", self.next)
     }
 
+    /// Whether the receiver of call `x` ([`is_rewritten`]) is a list or an `Option`, not a value
+    /// of a type with a method of its own by that name; `None` when only running it tells.
+    fn builtin(&mut self, x: &ExprIr, env: &Env) -> Option<bool> {
+        let ExprKind::MethodCall { recv, method, .. } = &x.kind else {
+            return Some(false);
+        };
+        if !(self.declared)(method) {
+            return Some(true);
+        }
+        let call = Known::Call(x);
+        if let Some((_, b)) = self.known.iter().rev().find(|(k, _)| *k == call) {
+            return Some(*b);
+        }
+        let path = Known::Path(self.receiver_path(recv, env)?.2?);
+        let found = self.known.iter().rev().find(|(k, _)| *k == path);
+        found.map(|(_, b)| *b)
+    }
+
+    /// The place `recv` is: its root and path, and its key when that stands for one place type
+    /// in the whole function.
+    fn receiver_path(
+        &mut self,
+        recv: &ExprIr,
+        env: &Env,
+    ) -> Option<(String, String, Option<String>)> {
+        let p = lift(self.expr(recv, env), &mut Vec::new());
+        let (root, path) = place_path(&p)?;
+        let once = root.starts_with("__hot_") || self.bound.get(&root).is_none_or(|n| *n <= 1);
+        let key = once.then(|| format!("{root}{path}"));
+        Some((root, path, key))
+    }
+
+    /// The first of `calls` whose receiver's type is not known.
+    fn unknown<'e>(&mut self, calls: &[&'e ExprIr], env: &Env) -> Option<&'e ExprIr> {
+        calls
+            .iter()
+            .copied()
+            .find(|x| self.builtin(x, env).is_none())
+    }
+
+    /// `make` where the receiver of `x`, a call of a method a built-in type and an interpreted
+    /// one both have, is of either: a version for each, chosen by the value when it runs.
+    fn branch(
+        &mut self,
+        x: &ExprIr,
+        env: &Env,
+        span: Span,
+        make: &mut dyn FnMut(&mut Self) -> ExprIr,
+    ) -> ExprIr {
+        let ExprKind::MethodCall { recv, method, .. } = &x.kind else {
+            return make(self);
+        };
+        let n = self.known.len();
+        let place = self.receiver_path(recv, env);
+        let Some((root, path, key)) = place else {
+            // Not a place: nothing to rewrite.
+            self.known.push((Known::Call(x), false));
+            let out = make(self);
+            self.known.truncate(n);
+            return out;
+        };
+        if n >= MAX_BRANCHES {
+            return refused(
+                format!(
+                    "too many calls of `.{method}()` whose receivers may be a built-in value or \
+                     one of a type that declares `{method}`: split this into smaller functions"
+                ),
+                span,
+            );
+        }
+        let mut version = |this: &mut Self, builtin: bool| {
+            this.known.push(match &key {
+                Some(k) => (Known::Path(k.clone()), builtin),
+                None => (Known::Call(x), builtin),
+            });
+            let out = make(this);
+            this.known.truncate(n);
+            out
+        };
+        let then = version(self, true);
+        let els = version(self, false);
+        let cond = ExprKind::Call {
+            func: Box::new(var(IS_BUILTIN, span)),
+            args: vec![var(&root, span), mk(ExprKind::Lit(LitIr::Str(path)), span)],
+        };
+        mk(
+            ExprKind::If {
+                cond: Box::new(mk(cond, span)),
+                then: BlockIr {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(then)),
+                },
+                els: Some(Box::new(els)),
+            },
+            span,
+        )
+    }
+
+    /// The calls whose results `e` uses as places (or keeps `&mut` arguments of): `e` is
+    /// rewritten by what their receivers are.
+    fn place_calls<'e>(&self, e: &'e ExprIr, env: &Env, out: &mut Vec<&'e ExprIr>) {
+        match &e.kind {
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } => {
+                // A method that only reads works on a copy as well.
+                let m = method.as_str();
+                let reads = crate::rt::BUILTIN_METHODS.contains(&m)
+                    && !super::codegen::MUT_METHODS.contains(&m)
+                    && !super::codegen::is_option_edit(m, args.len())
+                    && !(self.declared)(m);
+                if ACCESSORS.contains(&m) {
+                    reached_through(e, out);
+                } else if !reads || matches!(m, "unwrap" | "expect") {
+                    reached_through(recv, out);
+                }
+                args.iter().for_each(|a| reached_through(a, out));
+                let place = |a: &ExprIr| {
+                    matches!(a.kind, ExprKind::RefMut(_))
+                        || a.as_var().is_some_and(|n| alias(env, n).is_some())
+                };
+                if keeps_args(m) && args.iter().any(place) {
+                    out.push(e);
+                }
+            }
+            ExprKind::Call { args, .. } => args.iter().for_each(|a| reached_through(a, out)),
+            ExprKind::RefMut(_) => reached_through(e, out),
+            ExprKind::IfLet { expr, .. } | ExprKind::Match { expr, .. } => {
+                reached_through(expr, out)
+            }
+            ExprKind::IfChain { conds, .. } => {
+                if let Some(CondIr::Let { expr, .. }) = conds.first() {
+                    reached_through(expr, out);
+                }
+            }
+            ExprKind::For { iter, .. } => reached_through(iter, out),
+            _ => {}
+        }
+    }
+
     fn block(&mut self, b: &BlockIr, env: &Env) -> BlockIr {
+        self.block_from(b, 0, env)
+    }
+
+    /// The statements of `b` from `at` on, with its value.
+    fn block_from(&mut self, b: &BlockIr, at: usize, env: &Env) -> BlockIr {
         let mut env = env.clone();
         let mut stmts = Vec::with_capacity(b.stmts.len());
-        for s in &b.stmts {
+        for (k, s) in b.stmts.iter().enumerate().skip(at) {
+            // `let r = x.insert(v)`: what `r` is, and so what the rest of the block does with
+            // it, goes by what `x` is.
+            if let StmtIr::Let { init: Some(i), .. } = s {
+                let mut calls = Vec::new();
+                reached_through(i, &mut calls);
+                if let Some(x) = self.unknown(&calls, &env) {
+                    let rest = self.branch(x, &env, i.span, &mut |this| {
+                        mk(ExprKind::Block(this.block_from(b, k, &env)), i.span)
+                    });
+                    return BlockIr {
+                        stmts,
+                        tail: Some(Box::new(rest)),
+                    };
+                }
+            }
             match s {
                 StmtIr::Expr(e) => stmts.push(StmtIr::Expr(self.expr(e, &env))),
                 StmtIr::Let { pat, init, diverge } => {
@@ -963,7 +1298,13 @@ impl Rw<'_> {
                 let p = lift(self.expr(inner, env), &mut lifted);
                 is_place(&p).then(|| {
                     out.extend(lifted);
-                    (self.hoist(&p, out), None)
+                    let p = self.hoist(&p, out);
+                    let check = can_be_missing(&p).then(|| {
+                        let func = Box::new(var(CHECK_PLACE, init.span));
+                        let args = vec![p.clone()];
+                        mk(ExprKind::Call { func, args }, init.span)
+                    });
+                    (p, check)
                 })
             }
             ExprKind::Path(p) if p.len() == 1 => alias(env, &p[0]).map(|a| (a.place.clone(), None)),
@@ -1003,7 +1344,7 @@ impl Rw<'_> {
         if !matches!(
             method.as_str(),
             "insert" | "get_or_insert" | "get_or_insert_with"
-        ) || (self.declared)(method)
+        ) || self.builtin(e, env) != Some(true)
         {
             return None;
         }
@@ -1119,7 +1460,7 @@ impl Rw<'_> {
         else {
             return None;
         };
-        if !ACCESSORS.contains(&method.as_str()) {
+        if !ACCESSORS.contains(&method.as_str()) || self.builtin(e, env) != Some(true) {
             return None;
         }
         let mut hoists = Vec::new();
@@ -1169,9 +1510,9 @@ impl Rw<'_> {
             ("last_mut", []) => {
                 let last = mk(
                     ExprKind::Binary {
-                        op: BinOp::Sub,
+                        op: BinOp::Add,
                         lhs: Box::new(call_method(r.clone(), "len", Vec::new())),
-                        rhs: Box::new(int(1, span)),
+                        rhs: Box::new(int(-1, span)),
                     },
                     span,
                 );
@@ -1272,6 +1613,17 @@ impl Rw<'_> {
                 all: false,
             };
         }
+        // `let (ref mut p, q) = f();`: into a temporary of its own.
+        if has_ref_mut && !matches!(v.kind, ExprKind::Refused(_)) {
+            let t = self.temp("tmp");
+            let p = var(&t, e.span);
+            return Scrut::Place {
+                hoists: vec![let_stmt(&t, v)],
+                value: p.clone(),
+                base: Base::Place(p),
+                all: false,
+            };
+        }
         Scrut::Plain(v)
     }
 
@@ -1322,6 +1674,13 @@ impl Rw<'_> {
 
     /// `e` where it is a value kept or stored (`what`): a `&mut` there would be a copy.
     fn value(&mut self, e: &ExprIr, env: &Env, what: &str) -> ExprIr {
+        if matches!(e.kind, ExprKind::MethodCall { .. }) {
+            let mut calls = Vec::new();
+            reached_through(e, &mut calls);
+            if let Some(x) = self.unknown(&calls, env) {
+                return self.branch(x, env, e.span, &mut |this| this.value(e, env, what));
+            }
+        }
         // A `&mut` name kept in data would be a copy of what it points to.
         if let Some(n) = e.as_var().filter(|n| alias(env, n).is_some()) {
             return refused(
@@ -1369,6 +1728,14 @@ impl Rw<'_> {
                 }
             }
         }
+        // `f(*x)`: a copy of what `x` points to, never `x`'s place (which a bare name would be).
+        if let ExprKind::Unary {
+            op: UnOp::Deref, ..
+        } = &e.kind
+        {
+            let v = self.expr(e, env);
+            return if v.as_var().is_some() { deref(v) } else { v };
+        }
         if let Some((hoists, p)) = self.returned_place(e, env) {
             let p = wrap_hoists(hoists, p, e.span);
             return mk(ExprKind::RefMut(Box::new(p)), e.span);
@@ -1382,6 +1749,11 @@ impl Rw<'_> {
 
     fn expr(&mut self, e: &ExprIr, env: &Env) -> ExprIr {
         let span = e.span;
+        let mut calls = Vec::new();
+        self.place_calls(e, env, &mut calls);
+        if let Some(x) = self.unknown(&calls, env) {
+            return self.branch(x, env, span, &mut |this| this.expr(e, env));
+        }
         let kind = match &e.kind {
             ExprKind::Path(p) if p.len() == 1 => match env.get(&p[0]) {
                 Some(a) => return at(a.place.clone(), span),
@@ -1410,6 +1782,17 @@ impl Rw<'_> {
             },
             ExprKind::Call { func, args } => {
                 if let ExprKind::Path(p) = &func.kind {
+                    if p.len() == 1 && p[0] == crate::ir::INT_TYPE {
+                        let name = args[0].as_var().and_then(|n| env.get(n));
+                        return match name.map(|a| &a.place) {
+                            None => e.clone(),
+                            Some(p) if p.as_var().is_some() => {
+                                let (func, args) = (func.clone(), vec![p.clone(), args[1].clone()]);
+                                mk(ExprKind::Call { func, args }, span)
+                            }
+                            Some(_) => mk(ExprKind::Tuple(Vec::new()), span),
+                        };
+                    }
                     if let Some(which) = mem_fn(p) {
                         return self.mem_call(which, args, env, span);
                     }
@@ -1440,7 +1823,7 @@ impl Rw<'_> {
                 args,
                 turbofish,
             } => {
-                if ACCESSORS.contains(&method.as_str()) {
+                if ACCESSORS.contains(&method.as_str()) && self.builtin(e, env) != Some(false) {
                     return refused(
                         format!(
                             "`.{method}()` reaches into a value only when its result is matched \
@@ -1455,13 +1838,12 @@ impl Rw<'_> {
                     return wrap_hoists(hoists, place, span);
                 }
                 // What these keep is data: a `&mut` handed to one would be a copy.
-                let keeps = matches!(
-                    method.as_str(),
-                    "push" | "insert" | "push_back" | "push_front" | "replace" | "get_or_insert"
-                );
+                let keeps = keeps_args(method) && self.builtin(e, env) != Some(false);
                 let mut items = vec![self.expr(recv, env)];
                 for a in args {
-                    items.push(if keeps {
+                    items.push(if method == "get_or_insert_with" && is_fn_path(a) {
+                        closure_of(a)
+                    } else if keeps {
                         self.value(a, env, "an element of a list")
                     } else {
                         self.arg(a, env)
@@ -1515,9 +1897,20 @@ impl Rw<'_> {
                         span,
                     );
                 }
+                // Written through: a `&mut` of a built-in method (an interpreted function gives
+                // none).
+                let mut calls = Vec::new();
+                reached_through(target, &mut calls);
+                let known = self.known.len();
+                self.known
+                    .extend(calls.into_iter().map(|x| (Known::Call(x), true)));
                 let mut lifted = Vec::new();
                 let target = Box::new(lift(self.expr(target, env), &mut lifted));
-                let mut value = Box::new(self.value(value, env, "an assigned value"));
+                self.known.truncate(known);
+                let mut value = Box::new(match &e.kind {
+                    ExprKind::AssignOp { .. } if value.as_var().is_none() => self.expr(value, env),
+                    _ => self.value(value, env, "an assigned value"),
+                });
                 let mut hoists = Vec::new();
                 if !lifted.is_empty() {
                     // Rust evaluates the value first, then the place it goes to.
@@ -1605,6 +1998,15 @@ impl Rw<'_> {
                                     base,
                                     all,
                                 } => {
+                                    if !out.is_empty() && h.iter().any(fills) {
+                                        return refused(
+                                            "an `Option` filled, or a `ref mut` binding of a call's \
+                                             result, in a later condition of an \
+                                             `if` chain is not supported in a hot view: nest \
+                                             the `if`s",
+                                            span,
+                                        );
+                                    }
                                     hoists.extend(h);
                                     let mut binds = Binds::new();
                                     match bind(pat, &base, all, &mut binds) {
@@ -1868,7 +2270,14 @@ impl Rw<'_> {
             ExprKind::For { pat, iter, body } => {
                 let mut pre = Vec::new();
                 let returned = self.returned_place(iter, env);
-                let by_mut = returned.is_some() || is_mut_iter(iter, env);
+                let mut calls = Vec::new();
+                reached_through(iter, &mut calls);
+                let own = calls.iter().any(|x| {
+                    matches!(&x.kind, ExprKind::MethodCall { recv, method, .. }
+                        if method == "iter_mut" && self.receiver_path(recv, env).is_some())
+                        && self.builtin(x, env) == Some(false)
+                });
+                let by_mut = !own && (returned.is_some() || is_mut_iter(iter, env));
                 let iter = match (&iter.kind, returned) {
                     // `for x in o.as_mut().unwrap()`.
                     (_, Some((hoists, p))) => {
@@ -1880,24 +2289,38 @@ impl Rw<'_> {
                     }
                     _ => lift(self.expr(iter, env), &mut pre),
                 };
+                // A method of a declared type: its result, not a loop over a place.
+                let iter = match own {
+                    true => {
+                        let (span, tail) = (iter.span, Some(Box::new(iter)));
+                        let stmts = Vec::new();
+                        mk(ExprKind::Block(BlockIr { stmts, tail }), span)
+                    }
+                    false => iter,
+                };
                 let (mut inner, out_pat) = self.scope(env, pat, strip_ref_mut(pat), Vec::new());
                 if by_mut {
-                    let item = match pat {
+                    // `(i, x)` of `.enumerate()`, or the element's own pattern.
+                    let counted = matches!(&iter.kind, ExprKind::MethodCall { method, .. }
+                        if method == "enumerate");
+                    let (count, item) = match pat {
+                        PatIr::Tuple(ps) if counted && ps.len() == 2 => (Some(&ps[0]), &ps[1]),
+                        _ => (None, pat),
+                    };
+                    let mut names = BTreeSet::new();
+                    item.bound_names(&mut names);
+                    let name = match item {
                         PatIr::Ident { name, sub: None } => Some(name),
-                        PatIr::Tuple(ps) if ps.len() == 2 => match &ps[1] {
-                            PatIr::Ident { name, sub: None } => Some(name),
-                            _ => None,
-                        },
                         _ => None,
                     };
-                    if let Some(n) = item.filter(|n| is_binding(n)) {
+                    if names.iter().any(|n| is_binding(n)) {
                         // The element is the list's own place, `list[i]`: whatever the body
                         // hands out of it (a widget added later, a kept `move` closure) is
                         // the element's, at any depth of nested loops.
                         if let Some(lp) = self.index_loop(&iter, pat, span) {
                             let i = self.temp("i");
                             let mut stmts = Vec::new();
-                            if let PatIr::Tuple(ps) = &out_pat {
+                            if let (Some(_), PatIr::Tuple(ps)) = (count, &out_pat) {
                                 stmts.push(StmtIr::Let {
                                     pat: ps[0].clone(),
                                     init: Some(var(&i, span)),
@@ -1915,20 +2338,35 @@ impl Rw<'_> {
                                     span,
                                 ),
                             };
-                            inner.insert(
-                                n.clone(),
-                                Alias {
-                                    place: mk(
-                                        ExprKind::Index {
-                                            base: Box::new(lp.list.clone()),
-                                            index: Box::new(at),
-                                        },
-                                        span,
-                                    ),
-                                    wrap: true,
-                                    rename: false,
-                                },
-                            );
+                            let element = index(lp.list.clone(), at);
+                            // Each name of the pattern stands for its part of the element.
+                            let mut binds = Binds::new();
+                            let rest = match split(item, &element, true, &mut binds) {
+                                Ok(p) => p,
+                                Err(msg) => return refused(msg, span),
+                            };
+                            for (n, place) in binds {
+                                inner.insert(
+                                    n,
+                                    Alias {
+                                        place,
+                                        wrap: true,
+                                        rename: false,
+                                    },
+                                );
+                            }
+                            // What it copies out (`&mut (a, b)`).
+                            let mut copied = BTreeSet::new();
+                            rest.bound_names(&mut copied);
+                            if !copied.is_empty() {
+                                let mut pat = strip_ref_mut(&rest);
+                                self.shield(&mut inner, &mut pat);
+                                stmts.push(StmtIr::Let {
+                                    pat,
+                                    init: Some(element),
+                                    diverge: None,
+                                });
+                            }
                             let body = self.block(body, &inner);
                             stmts.push(StmtIr::Expr(mk(ExprKind::Block(body), span)));
                             let lp_for = mk(
@@ -1960,17 +2398,19 @@ impl Rw<'_> {
                                 span,
                             );
                         }
-                        let place = inner
-                            .get(n)
-                            .map_or_else(|| var(n, span), |a| a.place.clone());
-                        inner.insert(
-                            n.clone(),
-                            Alias {
-                                place,
-                                wrap: true,
-                                rename: false,
-                            },
-                        );
+                        if let Some(n) = name {
+                            let place = inner
+                                .get(n)
+                                .map_or_else(|| var(n, span), |a| a.place.clone());
+                            inner.insert(
+                                n.clone(),
+                                Alias {
+                                    place,
+                                    wrap: true,
+                                    rename: false,
+                                },
+                            );
+                        }
                     }
                 }
                 let kind = ExprKind::For {

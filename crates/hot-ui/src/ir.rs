@@ -134,6 +134,10 @@ pub enum StmtIr {
     Expr(ExprIr),
 }
 
+/// The mark `__hot_int(n, "i64")`, a statement: variable `n` is declared with this signed integer
+/// type in the source. It runs nothing.
+pub(crate) const INT_TYPE: &str = "__hot_int";
+
 /// An expression with its position.
 #[derive(Clone, Debug)]
 pub struct ExprIr {
@@ -554,7 +558,10 @@ impl HotFnIr {
         walk_block(&self.body, &mut |e| {
             if let ExprKind::Call { func, .. } = &e.kind {
                 if let ExprKind::Path(p) = &func.kind {
-                    out.push((p.clone(), e.span));
+                    // (Not the marks the lowering leaves.)
+                    if !p[0].starts_with("__hot_") {
+                        out.push((p.clone(), e.span));
+                    }
                 }
             }
         });

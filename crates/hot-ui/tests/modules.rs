@@ -397,3 +397,67 @@ fn migrating_a_value_reads_field_types_through_imports() {
         ))
     );
 }
+
+/// A module compiled before another declared a method with a built-in's name calls that method
+/// once it is there, and the built-in ones in it stay what they are, also when it goes again.
+#[test]
+fn a_method_with_a_built_in_name_that_arrives_later_is_called() {
+    let uses = r#"
+use crate::shapes::mk;
+pub fn ours() -> i64 { let mut z = mk(); let mut c = || z.update(3); c(); c(); z.n }
+pub fn strings() -> String { let mut s = String::from("a"); let mut c = || s.push('b'); c(); c(); s }
+"#;
+    let without = "pub struct Z { pub n: i64 }\npub fn mk() -> Z { Z { n: 1 } }\n";
+    let with = format!(
+        "{without}impl Z {{ pub fn update(&mut self, k: i64) {{ self.n += k; }} \
+         pub fn push(&mut self, c: char) {{ self.n += 100; }} }}"
+    );
+    let mut e = engine(&[("shapes", without), ("uses", uses)]);
+    for _ in 0..2 {
+        assert_eq!(show_data(&e, "uses", "strings"), "\"abb\"");
+        fails_data(&e, "uses", "ours");
+        upsert(&mut e, "shapes", &with);
+        assert_eq!(show_data(&e, "uses", "strings"), "\"abb\"");
+        assert_eq!(show_data(&e, "uses", "ours"), "7");
+        upsert(&mut e, "shapes", without);
+    }
+}
+
+/// A method whose receiver is behind a pointer does not run: the call says why, by its form.
+#[test]
+fn a_receiver_behind_a_pointer_is_refused() {
+    for form in [
+        "Box<Self>",
+        "Rc<Self>",
+        "std::sync::Arc<Self>",
+        "Pin<&mut Self>",
+        "&Rc<Self>",
+        "Box<Z>",
+    ] {
+        let src = format!(
+            "pub struct Z {{ pub n: i64 }}\nimpl Z {{\n    pub fn a(self: {form}) -> i64 {{ 1 }}\n}}\n\
+             pub fn f() -> i64 {{ let z = Z {{ n: 1 }}; z.a() }}"
+        );
+        let e = engine(&[("m", &src)]);
+        let d = fails_data(&e, "m", "f");
+        let said = d.message.replace(' ', "");
+        let want = format!("`self:{}`", form.replace(' ', ""));
+        assert!(said.contains("`Z::a`cannotrunhere"), "{form}: {d}");
+        assert!(said.contains(&want), "{form}: {d}");
+    }
+}
+
+/// What a subtraction from an empty list's length says.
+#[test]
+fn a_length_that_goes_below_zero_is_a_diagnostic() {
+    let e = engine(&[(
+        "m",
+        "pub fn f() -> i64 { let v: Vec<i64> = vec![]; let mut t = 0; for _ in 0..v.len() - 1 { t += 1; } t }\n\
+         pub fn g() -> i64 { let v: Vec<i64> = vec![]; let n = v.iter().count(); (|| n - 1)() as i64 }",
+    )]);
+    for f in ["f", "g"] {
+        let d = fails_data(&e, "m", f);
+        assert!(d.message.contains("subtraction from a length"), "{f}: {d}");
+        assert!(d.message.contains("saturating_sub"), "{f}: {d}");
+    }
+}
