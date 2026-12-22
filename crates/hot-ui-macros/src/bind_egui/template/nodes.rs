@@ -34,7 +34,7 @@ pub enum NodeKind {
     /// `Frame::new()` and friends.
     Frame(__egui::Frame),
     /// `ScrollArea::vertical()` and friends.
-    ScrollArea(HotScrollArea),
+    ScrollArea(__egui::ScrollArea),
     /// `CollapsingHeader::new(..)`.
     CollapsingHeader(__egui::CollapsingHeader<'static>),
     /// `Grid::new(..)`.

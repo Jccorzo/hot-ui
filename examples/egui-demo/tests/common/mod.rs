@@ -234,3 +234,54 @@ pub fn drive<T>(steps: &[Step], mut view: impl FnMut(&mut Ui) -> T) -> (Vec<Stri
     }
     (frames, values)
 }
+
+/// A view body: a name, its source and itself compiled.
+pub type Body = (&'static str, &'static str, fn(&mut Ui));
+
+/// `name => |ui| { .. }` items: the name, the body's source and the body compiled.
+macro_rules! bodies {
+    ($( $name:literal => |$ui:ident| { $($body:tt)* } ),* $(,)?) => {
+        &[ $( ($name, stringify!($($body)*), |$ui: &mut egui::Ui| { $($body)* }) ),* ]
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use bodies;
+
+/// Views that trip a `debug_assert!` of egui's and nothing more: with the assertions off, egui
+/// draws them.
+#[allow(deprecated)]
+pub const DEBUG_ONLY: &[Body] = bodies![
+    "a negative size" => |ui| { ui.set_min_width(-1.0); ui.label("a"); },
+    "a negative maximum" => |ui| { ui.set_max_width(-20.0); ui.label("a"); },
+    "a negative allocation" => |ui| { ui.allocate_space(egui::vec2(-1.0, 10.0)); ui.label("a"); },
+    "add_space in a grid" => |ui| {
+        egui::Grid::new("g").show(ui, |ui| { ui.label("a"); ui.add_space(4.0); ui.label("b"); });
+    },
+    "a union across layers" => |ui| {
+        let a = ui.label("a");
+        let r = egui::Area::new(egui::Id::new("area")).show(ui.ctx(), |ui| { ui.label("in"); });
+        let _ = a.union(r.response);
+    },
+    "a hundred decimals" => |ui| {
+        let mut v = 0.5;
+        ui.add(egui::DragValue::new(&mut v).fixed_decimals(100));
+    },
+    "a negative factor" => |ui| {
+        ui.colored_label(egui::Color32::RED.gamma_multiply(-1.0), "a");
+    },
+    "two grids right to left" => |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            egui::Grid::new("o").show(ui, |ui| {
+                egui::Grid::new("i").show(ui, |ui| { ui.label("c"); });
+            });
+        });
+    },
+    "one id on two layers" => |ui| {
+        egui::Window::new("w").show(ui.ctx(), |ui| { ui.label("a"); });
+        egui::Window::new("w").order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| { ui.label("b"); });
+    },
+    "no maximum width, centered" => |ui| {
+        ui.vertical_centered(|ui| { ui.set_max_width(f32::INFINITY); ui.separator(); ui.label("c"); });
+    },
+];

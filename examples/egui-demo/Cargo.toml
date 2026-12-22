@@ -34,3 +34,22 @@ eframe = { version = "=0.38.1", optional = true, default-features = false, featu
 name = "egui-demo"
 path = "src/main.rs"
 required-features = ["app"]
+
+# egui checks its own invariants with `debug_assert!`: a view under edit that trips one would take
+# the running app down. Off for egui's crates only, `src/` keeps its own checks.
+[profile.dev.package]
+egui = { debug-assertions = false, overflow-checks = false }
+epaint = { debug-assertions = false, overflow-checks = false }
+emath = { debug-assertions = false, overflow-checks = false }
+ecolor = { debug-assertions = false, overflow-checks = false }
+
+# With egui's assertions on, to see what they say about a view:
+# cargo test --profile egui-asserts --test egui_assertions -- --ignored
+[profile.egui-asserts]
+inherits = "dev"
+
+[profile.egui-asserts.package]
+egui = { debug-assertions = true, overflow-checks = true }
+epaint = { debug-assertions = true, overflow-checks = true }
+emath = { debug-assertions = true, overflow-checks = true }
+ecolor = { debug-assertions = true, overflow-checks = true }

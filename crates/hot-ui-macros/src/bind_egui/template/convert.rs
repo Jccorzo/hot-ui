@@ -164,115 +164,53 @@ pub fn hot_arg<S: ArgSource + ?Sized, T>(
         .ok_or_else(|| hot_arg_error(args, call, i, what))
 }
 
-// Numbers. A reader refuses the numbers that make egui panic (its `debug_assert!`s, in a
-// debug build: the dev loop) for the parameter it reads, and accepts everything else as
-// compiled egui does: negative spacing, opacities above 1 (egui clamps them), `f32::INFINITY`
-// as "no limit", NaN where egui ignores it. The one exception is the layout guard (see
-// `hot_layout_fault`): a number that moves or grows the layout (a space, a size, a gap, a
-// spacing) is at most `HOT_MAX_STEP` either way, so one call cannot carry a `Ui` far past the
-// range the guard keeps it in; compiled egui takes larger ones as long as nothing is drawn
-// where they lead. A number that only bounds the layout (a maximum: `set_max_width`,
-// `Panel::max_size`, `TextEdit::desired_width`, ...) moves nothing: any is taken, and
-// `f32::INFINITY` means "no limit" as in egui (for the `Ui`'s own maxima, see
-// `hot_no_limit`).
+// Numbers. The bridge's promise is about egui with its own debug assertions off (a Cargo profile
+// override for `egui`, `epaint`, `emath` and `ecolor`): nothing a view passes panics, aborts or
+// stalls the host there, or breaks it for the frames after. Measured on egui 0.38.1 by running
+// every call with every check of the bridge switched off, almost any number is harmless in that
+// configuration: an infinite or huge size draws nothing useful for a frame and egui recovers.
+// So a reader takes what compiled egui takes, and refuses only
 //
-// The domains (`HotNum`) were measured on egui 0.38.1, compiled, in a debug build: each
-// parameter fed values from `-inf` to `inf` (and bisected to the edge) in each layout
-// direction, followed by a label and a button. Where the edge depends on state that is only
-// known later (which axes a `ScrollArea` scrolls, the parent's layout) the node checks it at
-// `show` instead. Not refused: a finite size or position so large that later content
-// overflows (text placed past 2^31 pixels overflows egui's glyph atlas; sums of sizes near
-// `f32::MAX` overflow to infinity) depends on what is drawn after it and on how positions add
-// up, so no rule on the value alone is exact: the layout guard checks the `Ui` itself.
-// Tests: `tests/sweep.rs` (no refused-by-egui value reaches egui) and `tests/accepts.rs`
-// (compiled and interpreted accept the same values and draw the same).
+// - what would still panic, abort or stall ([`hot_text_size`], [`hot_text_cost`],
+//   [`hot_grid_row`], [`hot_list_len`]),
+// - what egui would keep for good: a floating container's position or size that is not finite
+//   ([`HotNum::Place`], [`HotNum::AreaSize`]) and a NaN scroll offset; the content of one is
+//   checked after each call instead (`hot_guarded`),
+// - NaN where egui asserts against it ([`HotNum::NotNan`]): it means nothing to egui, so
+//   refusing it costs nothing, and it says where the mistake is.
+//
+// With egui's assertions on, interpreted code trips them exactly where compiled code does.
+// Tests: `tests/contract.rs` (each refusal is needed), `tests/sweep.rs` (no panic, whatever is
+// passed), `tests/accepts.rs` (compiled and interpreted accept the same and draw the same).
 
-/// `f32::MAX / 32`: the largest position egui places a window, area or popup at, and the
-/// largest scroll offset on an axis that does not scroll.
-pub const HOT_MAX_COORD: f32 = f32::MAX / 32.0;
+/// How far out a floating container (`Window`, `Area`, `Modal`, `Popup`) may be placed or
+/// reach, in points (`f32::MAX / 256`). Past it egui's arithmetic on the container overflows to
+/// infinity, then NaN, and egui keeps the NaN as the container's position: it never shows again.
+pub const HOT_FAR: f32 = f32::MAX / 256.0;
 
-/// The largest space, size, gap or spacing one call may move or grow a layout by, in points
-/// (2^26). With the layout guard's range (`HOT_MAX_LAYOUT`) it bounds where a `Ui` can stand
-/// even after the call that the guard refuses.
-pub const HOT_MAX_STEP: f32 = 67_108_864.0;
-
-/// The domain of a numeric parameter: which numbers egui takes there.
+/// The domain of a numeric parameter: which numbers the bridge passes to egui there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotNum {
     /// Any number, NaN and the infinities included.
     Any,
-    /// Finite (a frame's stroke width).
-    Finite,
-    /// From 0 to [`HOT_MAX_STEP`] (`set_width`, `allocate_space`, `Spinner::size`: egui
-    /// refuses a negative size; the layout guard a larger one).
-    Size,
-    /// From `-HOT_MAX_STEP` to [`HOT_MAX_STEP`], not NaN (`add_space`, `Grid::min_col_width`).
-    Space,
-    /// From `-HOT_MAX_STEP` to [`HOT_MAX_STEP`], NaN taken (`Button::gap`, `min_size`,
-    /// `Grid::spacing`, `set_row_height`, a panel's sizes).
-    Step,
-    /// A maximum: `>= 0`, `f32::INFINITY` for no limit (`set_max_width`: egui asserts on a
-    /// negative one). It moves nothing, so none is too large.
-    Max,
-    /// From `-2^28` to `2^28`, not NaN: a scroll offset (egui places the content at it for a
-    /// frame before it clamps it; the layout guard's range).
-    Offset,
-    /// Not NaN, at most `f32::MAX / 32`, any negative number (positions, anchors).
-    Coord,
-    /// A popup's gap: [`HotNum::Coord`], not `-inf`.
-    Gap,
-    /// Not below `-f32::MAX / 32` (NaN taken: default sizes of windows and areas).
-    AtLeast32,
-    /// Not `-inf` (`Window::default_height`, a panel's sizes).
-    NotNegInf,
-    /// Finite and `>= 0` (colour factors: egui asserts so; above 1 brightens).
-    Factor,
-    /// Between `-2^31` and `2^31` (`extra_letter_spacing`: egui converts it to an integer).
-    LetterSpacing,
-}
-
-/// "No limit" as a maximum of a `Ui` reaches egui (see [`hot_no_limit`]): 2^18 points, some
-/// hundred screens, and where an `f32` still holds egui's rounding of 1/32 point exactly.
-pub const HOT_NO_LIMIT: f32 = 262_144.0;
-
-/// The maximum egui gets for `max` (`set_max_width`, `set_max_height`, `set_max_size`): one
-/// past [`HOT_MAX_STEP`], `f32::INFINITY` included, is "no limit" and becomes
-/// [`HOT_NO_LIMIT`]. In a truly unbounded `Ui`, a widget that fills the space (a separator, a
-/// progress bar, a centered layout) leaves the `Ui` at infinity, and the next slider, grid or
-/// scroll area panics in egui: in the host's code too, which no check around a guest call can
-/// see. A large finite limit shows the same, and what it reads back as (`available_size`) is
-/// a size every other call takes.
-pub fn hot_no_limit(max: f32) -> f32 {
-    if max > HOT_MAX_STEP { HOT_NO_LIMIT } else { max }
+    /// Any but NaN (sizes, spaces, factors, scroll offsets).
+    NotNan,
+    /// Where a floating container goes (a position, an anchor's offset, a popup's gap): within
+    /// [`HOT_FAR`] either way.
+    Place,
+    /// The size a floating container starts with: any down to `-HOT_FAR` (NaN is egui's own
+    /// "default").
+    AreaSize,
 }
 
 impl HotNum {
-    /// Whether egui takes `f` here.
+    /// Whether `f` is in the domain.
     pub fn ok(self, f: f32) -> bool {
         match self {
             HotNum::Any => true,
-            HotNum::Finite => f.is_finite(),
-            HotNum::Size => (0.0..=HOT_MAX_STEP).contains(&f),
-            HotNum::Space => f.abs() <= HOT_MAX_STEP,
-            HotNum::Step => !(f.abs() > HOT_MAX_STEP),
-            HotNum::Max => f >= 0.0,
-            HotNum::Offset => f.abs() <= 268_435_456.0,
-            HotNum::Coord => f <= HOT_MAX_COORD,
-            HotNum::Gap => f <= HOT_MAX_COORD && f != f32::NEG_INFINITY,
-            HotNum::AtLeast32 => !(f < -HOT_MAX_COORD),
-            HotNum::NotNegInf => f != f32::NEG_INFINITY,
-            HotNum::Factor => f.is_finite() && f >= 0.0,
-            HotNum::LetterSpacing => !(f.abs() >= 2_147_483_648.0),
-        }
-    }
-
-    /// Whether `f` is refused only by the layout guard's step limit (egui itself would take
-    /// it here).
-    pub fn past_step(self, f: f32) -> bool {
-        match self {
-            HotNum::Size => f > HOT_MAX_STEP,
-            HotNum::Space | HotNum::Step => f.abs() > HOT_MAX_STEP,
-            _ => false,
+            HotNum::NotNan => !f.is_nan(),
+            HotNum::Place => f.abs() <= HOT_FAR,
+            HotNum::AreaSize => !(f < -HOT_FAR),
         }
     }
 
@@ -280,18 +218,9 @@ impl HotNum {
     pub fn what(self) -> &'static str {
         match self {
             HotNum::Any => "a number",
-            HotNum::Finite => "a finite number",
-            HotNum::Size => "a size (a number from 0 to 67108864)",
-            HotNum::Space => "a number from -67108864 to 67108864 (not NaN)",
-            HotNum::Step => "a number from -67108864 to 67108864",
-            HotNum::Max => "a maximum (a number >= 0, or `f32::INFINITY` for no limit)",
-            HotNum::Offset => "an offset from -268435456 to 268435456",
-            HotNum::Coord => "a coordinate (a number up to `f32::MAX / 32`, not NaN)",
-            HotNum::Gap => "a gap (a number up to `f32::MAX / 32`, not NaN or -inf)",
-            HotNum::AtLeast32 => "a number from `-f32::MAX / 32` up",
-            HotNum::NotNegInf => "a number (not -inf)",
-            HotNum::Factor => "a factor (a finite number >= 0)",
-            HotNum::LetterSpacing => "a spacing between -2^31 and 2^31",
+            HotNum::NotNan => "a number (not NaN)",
+            HotNum::Place => "a finite position (within 1e36 points: egui would lose the container for good)",
+            HotNum::AreaSize => "a size (not minus infinity: egui would lose the container for good)",
         }
     }
 }
@@ -306,30 +235,6 @@ pub fn hot_num<S: ArgSource + ?Sized>(
     hot_arg(args, call, i, domain.what(), |h| {
         h.as_float().map(|f| f as f32).filter(|f| domain.ok(*f))
     })
-    .map_err(|e| hot_step_why(e, args, i, domain, |h| h.as_float().map(|f| f as f32)))
-}
-
-/// `e`, with why when argument `i` is refused only by the layout guard's step limit.
-fn hot_step_why<S: ArgSource + ?Sized>(
-    e: ::std::string::String,
-    args: &S,
-    i: usize,
-    domain: HotNum,
-    parts: impl FnOnce(&hot_ui::HotVal) -> ::std::option::Option<f32>,
-) -> ::std::string::String {
-    match args.data(i).and_then(parts) {
-        ::std::option::Option::Some(f) if domain.past_step(f) => {
-            let to = if f.is_infinite() {
-                ::std::string::String::from("at infinity")
-            } else {
-                format!("{f:e} points on")
-            };
-            format!(
-                "{e} ({f:e}): it moves the layout by that much, and would place the next widget {to}; the bridge takes at most {HOT_MAX_STEP:.0} points at a time and keeps a `Ui` within {HOT_MAX_LAYOUT:.0} (`f32::INFINITY` as \"no limit\" is for a maximum, such as `set_max_width`)"
-            )
-        }
-        _ => e,
-    }
 }
 
 /// A `Vec2` argument (a `Vec2` or a pair of numbers), both parts in `domain`.
@@ -345,12 +250,6 @@ pub fn hot_num2<S: ArgSource + ?Sized>(
     };
     hot_arg(args, call, i, &what, |h| {
         hot_to_vec2_any(h).filter(|v| domain.ok(v.x) && domain.ok(v.y))
-    })
-    .map_err(|e| {
-        hot_step_why(e, args, i, domain, |h| {
-            let v = hot_to_vec2_any(h)?;
-            ::std::option::Option::Some(if domain.past_step(v.x) { v.x } else { v.y })
-        })
     })
 }
 
@@ -406,19 +305,6 @@ pub fn hot_pos2_any<S: ArgSource + ?Sized>(
     hot_pos(args, call, i, HotNum::Any)
 }
 
-/// A number of decimals of a `DragValue` or `Slider` (egui asserts it is below 100).
-pub fn hot_decimals<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<usize, ::std::string::String> {
-    hot_arg(args, call, i, "a number of decimals (0 to 99)", |h| {
-        h.as_int()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n < 100)
-    })
-}
-
 /// The largest `Grid::start_row`: egui allocates a row's state for every row before it
 /// (linear time and memory; 1e7 rows take half a second a frame in a debug build, 1e9 run out of
 /// memory).
@@ -455,61 +341,107 @@ pub fn hot_list_len<S: ArgSource + ?Sized>(
     })
 }
 
-/// The most rows `TextEdit::desired_rows` asks for (2^20): its height is rows times the row
-/// height, kept within [`HOT_MAX_STEP`] for text up to 64 points.
-pub const HOT_MAX_TEXT_ROWS: usize = 1 << 20;
-
-/// A number of text rows, at most [`HOT_MAX_TEXT_ROWS`].
-pub fn hot_text_rows<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<usize, ::std::string::String> {
-    hot_arg(args, call, i, "a number of rows (0 to 1048576)", |h| {
-        h.as_int()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n <= HOT_MAX_TEXT_ROWS)
-    })
-}
-
-/// The widest one text may be laid out, in points (2^25): `characters x (2 x size + letter
-/// spacing)` of a `RichText`. egui lays a text out in one row before it wraps, and its glyph
-/// placement overflows past 2^31 pixels (300 characters at a letter spacing of 7.2e6 already
-/// panic it); with the layout guard's range this keeps a text inside that at any zoom up to 16.
-pub const HOT_MAX_TEXT_EXTENT: f32 = 33_554_432.0;
-
-/// `Ok` unless `per_char` points for each character of `t` pass [`HOT_MAX_TEXT_EXTENT`].
-pub fn hot_text_extent(
-    t: &__egui::RichText,
-    per_char: f32,
-    call: &str,
-) -> ::std::result::Result<(), ::std::string::String> {
-    let n = t.text().chars().count() as f32;
-    if n * per_char > HOT_MAX_TEXT_EXTENT {
-        return ::std::result::Result::Err(format!(
-            "`{call}` would make a text of {n} characters about {} points wide: the bridge keeps one text within 33554432 points (egui's text layout overflows past 2^31 pixels)",
-            n * per_char
-        ));
-    }
-    ::std::result::Result::Ok(())
-}
-
-/// The largest text size the bridge passes to egui, in points. egui asserts on a size of 0 or
-/// below and on NaN, and rasterizes a glyph of the size asked, in memory growing with the
-/// square of the size: 4096 takes under two seconds for the first frame in a debug build,
-/// 65536 runs out of memory, and 1e9 panics.
+/// The largest text size the bridge passes to egui, in points. egui rasterizes a glyph at the
+/// size asked, in memory growing with its square: 1e5 runs out of memory and 1e9 panics, in any
+/// build. (Glyphs past 1024 pixels are rasterized and then not drawn.)
 pub const HOT_MAX_TEXT_SIZE: f32 = 4096.0;
 
-/// A text size: a number above 0 and at most [`HOT_MAX_TEXT_SIZE`].
+/// A text size: from 0 to [`HOT_MAX_TEXT_SIZE`] (a negative one makes mirrored glyphs of its
+/// magnitude, at the same cost).
 pub fn hot_text_size<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
     i: usize,
 ) -> ::std::result::Result<f32, ::std::string::String> {
-    hot_arg(args, call, i, "a text size (above 0, at most 4096)", |h| {
+    hot_arg(args, call, i, "a text size (0 to 4096)", |h| {
         h.as_float()
             .map(|f| f as f32)
-            .filter(|f| *f > 0.0 && *f <= HOT_MAX_TEXT_SIZE)
+            .filter(|f| (0.0..=HOT_MAX_TEXT_SIZE).contains(f))
+    })
+}
+
+/// The glyph pixels one text of an explicit size may cost: for each distinct character, its
+/// size in pixels squared. egui rasterizes each on the CPU, at about 5e-5 ms a pixel in a debug
+/// build: under half a second.
+pub const HOT_MAX_TEXT_PIXELS: f64 = 8_388_608.0;
+
+/// The same for all the texts of a pass: about one full font atlas. egui clears a fuller one
+/// every frame, and rasterizes every glyph again.
+pub const HOT_MAX_PASS_PIXELS: f64 = 2.0 * HOT_MAX_TEXT_PIXELS;
+
+/// The distinct text sizes a pass may ask for: every glyph is rasterized anew for each.
+pub const HOT_MAX_TEXT_SIZES: usize = 128;
+
+/// Up to this size in pixels a text's glyphs are not counted: they are cheap, and stay cached.
+const HOT_FREE_TEXT_PX: f32 = 64.0;
+
+/// What the texts of a pass have cost so far. Kept in the context's temporary data.
+#[derive(Clone, Default)]
+struct HotTextPass {
+    /// The viewport and the number of its pass.
+    pass: ::std::option::Option<(__egui::ViewportId, u64)>,
+    sizes: ::std::collections::HashSet<u32>,
+    glyphs: ::std::collections::HashSet<(char, u32)>,
+    pixels: f64,
+}
+
+/// `Ok` unless showing `text` at `size` points would stall the host in egui's glyph
+/// rasterizer, alone or with the texts this pass asked for before.
+pub fn hot_text_cost(
+    text: &str,
+    size: f32,
+    call: &str,
+    ctx: &hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<(), ::std::string::String> {
+    let ectx = match ctx.window.as_deref() {
+        ::std::option::Option::Some(ui) => ::std::option::Option::Some(ui.ctx().clone()),
+        ::std::option::Option::None => hot_context_in_pass(),
+    };
+    let ppp = ectx.as_ref().map_or(1.0, |c| c.pixels_per_point());
+    let px = size * ppp;
+    let mut count = |p: &mut HotTextPass| {
+        p.sizes.insert(px.to_bits());
+        if p.sizes.len() > HOT_MAX_TEXT_SIZES {
+            return ::std::result::Result::Err(format!(
+                "`{call}`: more than {HOT_MAX_TEXT_SIZES} different text sizes in one frame; egui draws every glyph anew for each size, which stalls the app (round the sizes)"
+            ));
+        }
+        if px <= HOT_FREE_TEXT_PX {
+            return ::std::result::Result::Ok(());
+        }
+        let each = f64::from(px) * f64::from(px);
+        let mut distinct = ::std::collections::HashSet::<char>::new();
+        distinct.extend(text.chars().filter(|c| !c.is_whitespace()));
+        if distinct.len() as f64 * each > HOT_MAX_TEXT_PIXELS {
+            let most = (HOT_MAX_TEXT_PIXELS / distinct.len() as f64).sqrt() / f64::from(ppp);
+            return ::std::result::Result::Err(format!(
+                "`{call}`: a text of {} different characters at {size} points: egui draws each glyph on the CPU at that size, which stalls the app; this text can go up to {most:.0} points",
+                distinct.len()
+            ));
+        }
+        for ch in distinct {
+            if p.glyphs.insert((ch, px.to_bits())) {
+                p.pixels += each;
+            }
+        }
+        if p.pixels > HOT_MAX_PASS_PIXELS {
+            return ::std::result::Result::Err(format!(
+                "`{call}`: the large texts of this frame need more glyphs than egui's font atlas holds; it would draw them all again every frame, which stalls the app (make them smaller, or of fewer sizes)"
+            ));
+        }
+        ::std::result::Result::Ok(())
+    };
+    let ::std::option::Option::Some(ectx) = ectx else {
+        // Outside a pass there is no frame to add up over.
+        return count(&mut ::std::default::Default::default());
+    };
+    let pass = ::std::option::Option::Some((ectx.viewport_id(), ectx.cumulative_pass_nr()));
+    ectx.data_mut(|d| {
+        let p = d.get_temp_mut_or_default::<HotTextPass>(__egui::Id::NULL);
+        if p.pass != pass {
+            *p = HotTextPass { pass, ..::std::default::Default::default() };
+        }
+        count(p)
     })
 }
 

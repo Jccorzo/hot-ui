@@ -262,11 +262,6 @@ pub fn hot_response_call(
         RespM::Union => {
             hot_arity(args, c, 1)?;
             let other: __egui::Response = hot_opaque(args, c, 0, "a Response")?;
-            if other.layer_id != r.layer_id {
-                return ::std::result::Result::Err(::std::string::String::from(
-                    "`union` of two responses on different layers (a `Window`, `Area` or popup has its own): egui asserts against it",
-                ));
-            }
             resp(r.union(other))
         }
         RespM::ScrollToMe => {

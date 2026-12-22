@@ -1,5 +1,6 @@
-//! Review 5: the egui bridge's argument validation and layout guard. Each test fails at the
-//! commit it was written against, and is ignored with one line saying why.
+//! Review 5 of the egui bridge: views that panicked, stalled or broke the host, and ordinary
+//! code the bridge refused. Run with egui's debug assertions off, as this example's profile
+//! sets (see `tests/contract.rs` for what the bridge promises there).
 
 #![cfg(feature = "vm")]
 
@@ -12,15 +13,7 @@ use egui::{Context, Ui};
 use egui_demo::EguiBackend;
 use hot_ui::{HotEngine, HotVal};
 
-/// A view body, as guest source and compiled.
-type Body = (&'static str, &'static str, fn(&mut Ui));
-
-/// `name => |ui| { .. }` items: the name, the body's source and the body compiled.
-macro_rules! bodies {
-    ($( $name:literal => |$ui:ident| { $($body:tt)* } ),* $(,)?) => {
-        &[ $( ($name, stringify!($($body)*), |$ui: &mut Ui| { $($body)* }) ),* ]
-    };
-}
+use common::{Body, bodies};
 
 fn engine_of(params: &str, body: &str) -> HotEngine {
     let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
@@ -132,7 +125,6 @@ fn shows_the_same(bodies: &[Body]) {
 }
 
 #[test]
-#[ignore = "review5: a Grid under Align::Max (right-aligned) panics the host with a NaN rect"]
 fn a_grid_in_a_right_aligned_layout_does_not_panic_the_host() {
     let grid = "egui::Grid::new(\"g\").show(ui, |ui| { ui.label(\"a\"); ui.end_row(); });";
     let right = |dir: &str| {
@@ -152,7 +144,6 @@ fn a_grid_in_a_right_aligned_layout_does_not_panic_the_host() {
 }
 
 #[test]
-#[ignore = "review5: a refused view leaves its ui at -inf; the host's own Window then panics"]
 fn a_host_window_survives_a_refused_view() {
     no_host_panic(
         &[
@@ -165,7 +156,6 @@ fn a_host_window_survives_a_refused_view() {
 }
 
 #[test]
-#[ignore = "review5: one id on two layers trips egui's `changed layer_id` debug panic"]
 fn one_id_on_two_layers_does_not_panic_the_host() {
     no_host_panic(
         &[
@@ -186,7 +176,6 @@ const ABORTS: &[&str] = &[
 ];
 
 #[test]
-#[ignore = "review5: an Area, Window or Popup with an id of the ui aborts the whole process"]
 fn a_floating_container_with_an_id_of_the_ui_does_not_abort_the_host() {
     const CHILD: &str = "REVIEW5_CHILD";
     const NAME: &str = "a_floating_container_with_an_id_of_the_ui_does_not_abort_the_host";
@@ -197,7 +186,7 @@ fn a_floating_container_with_an_id_of_the_ui_does_not_abort_the_host() {
     let mut failures = Vec::new();
     for (i, src) in ABORTS.iter().enumerate() {
         let out = std::process::Command::new(std::env::current_exe().expect("this test"))
-            .args(["--ignored", "--exact", NAME])
+            .args(["--exact", NAME])
             .env(CHILD, i.to_string())
             .output()
             .expect("the test runs itself");
@@ -209,7 +198,6 @@ fn a_floating_container_with_an_id_of_the_ui_does_not_abort_the_host() {
 }
 
 #[test]
-#[ignore = "review5: `add_space` in a Grid the host shows is not recognised and panics"]
 fn add_space_in_a_grid_of_the_host_does_not_panic() {
     no_host_panic(
         &["ui.label(\"cell\"); ui.add_space(4.0); ui.label(\"next\");"],
@@ -220,7 +208,6 @@ fn add_space_in_a_grid_of_the_host_does_not_panic() {
 }
 
 #[test]
-#[ignore = "review5: a wrapping justified layout in a Window, Area or Modal panics with NaN"]
 fn a_wrapping_justified_layout_does_not_panic_the_host() {
     no_host_panic(
         &[
@@ -232,7 +219,6 @@ fn a_wrapping_justified_layout_does_not_panic_the_host() {
 }
 
 #[test]
-#[ignore = "review5: unchecked numbers (HotNum::Any, line_height) panic inside an Area or Modal"]
 fn unchecked_numbers_in_a_floating_container_do_not_panic_the_host() {
     no_host_panic(
         &[
@@ -246,20 +232,59 @@ fn unchecked_numbers_in_a_floating_container_do_not_panic_the_host() {
 }
 
 #[test]
-#[ignore = "review5: one label at the largest text size stalls a debug build for many seconds"]
 fn the_largest_text_size_does_not_stall_the_host() {
+    const ABC: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let shown = |zoom: f32, size: f32| {
+        let engine = engine_of(
+            "",
+            &format!("ui.label(egui::RichText::new(\"{ABC}\").size({size:.1}));"),
+        );
+        let mut result = Ok(());
+        frames(zoom, |ui| result = run(&engine, ui, vec![])).expect("no panic");
+        result
+    };
+    // The bound is on the glyphs' pixels: a quarter the area, twice the size.
+    let start = Instant::now();
+    shown(1.0, 400.0).expect("runs");
+    for (zoom, refused) in [(1.0, 410.0), (2.0, 205.0), (1.0, 4096.0)] {
+        let e = shown(zoom, refused).expect_err("too large for its 52 glyphs");
+        assert!(e.contains("52 different characters"), "{e}");
+    }
+    // Three frames of the largest: about 0.5 s each in a debug build.
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+}
+
+/// Many texts of moderate sizes add up to the same stall.
+#[test]
+fn many_text_sizes_in_a_frame_do_not_stall_the_host() {
+    for (src, message) in [
+        (
+            "for i in 0..400 { ui.label(egui::RichText::new(\"ab\").size(14.0 + i as f32 * 0.01)); }",
+            "more than 128 different text sizes",
+        ),
+        (
+            "for i in 0..100 { ui.label(egui::RichText::new(\"abcdefghijklmnop\").size(150.0 + i as f32)); }",
+            "more glyphs than egui's font atlas holds",
+        ),
+    ] {
+        let engine = engine_of("", src);
+        let mut result = Ok(());
+        frames(1.0, |ui| result = run(&engine, ui, vec![])).expect("no panic");
+        let e = result.expect_err(src);
+        assert!(e.contains(message), "{e}");
+    }
+    // The same text at the same size costs once, and each frame starts anew.
     let engine = engine_of(
         "",
-        "ui.label(egui::RichText::new(\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz\").size(4096.0));",
+        "for i in 0..400 { ui.label(egui::RichText::new(\"12:45\").size(200.0)); }",
     );
-    let start = Instant::now();
-    frames(1.0, |ui| run(&engine, ui, vec![]).expect("runs")).expect("no panic");
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "one label took {took:?}");
+    let mut result = Ok(());
+    frames(1.0, |ui| result = run(&engine, ui, vec![])).expect("no panic");
+    assert_eq!(result, Ok(()));
 }
 
 #[test]
-#[ignore = "review5: INFINITY as a fill-the-width size is refused where compiled egui draws it"]
 fn infinity_as_a_size_fills_the_width_as_compiled() {
     shows_the_same(bodies![
         "progress bar" => |ui| {
@@ -285,7 +310,6 @@ fn infinity_as_a_size_fills_the_width_as_compiled() {
 }
 
 #[test]
-#[ignore = "review5: after set_max_width(INFINITY), `is_infinite()` checks and long lines differ"]
 fn no_maximum_width_is_no_limit() {
     shows_the_same(bodies![
         "is_infinite" => |ui| {
@@ -307,7 +331,6 @@ fn no_maximum_width_is_no_limit() {
 }
 
 #[test]
-#[ignore = "review5: RichText::size refuses a long text of short lines (width counted as one line)"]
 fn a_large_log_of_short_lines_takes_a_text_size() {
     let log = "0123456789 abcdefghij 0123456789 abcdefg\n".repeat(38_000);
     let compiled = frames(1.0, |ui| {
@@ -326,10 +349,10 @@ fn a_large_log_of_short_lines_takes_a_text_size() {
     assert_eq!(interpreted, compiled);
 }
 
-/// A save that the layout guard refuses, inside a scroll area the user has scrolled.
+/// A save that fails at run time, inside a scroll area the user has scrolled. (The reviewer's
+/// was `add_space(1.0e8)`, which now runs as compiled.)
 #[cfg(feature = "hot-ui")]
 #[test]
-#[ignore = "review5: a refused edit inside a ScrollArea resets the user's scroll position"]
 fn a_refused_edit_keeps_the_scroll_position() {
     use egui_demo::{sources, views::containers};
     use hot_ui::HotRegistry;
@@ -381,7 +404,10 @@ fn a_refused_edit_keeps_the_scroll_position() {
 
     let good = "for i in 0..rows {\n                ui.label(format!(\"row {i}\"));";
     assert!(source.contains(good));
-    reload(&source.replace(good, &format!("ui.add_space(1.0e8);\n            {good}")));
+    reload(&source.replace(
+        good,
+        &format!("ui.add_space(f32::NAN);\n            {good}"),
+    ));
     frame(40, vec![]);
     assert_eq!(hot_ui::all_diagnostics().len(), 1, "the edit is refused");
     let after = frame(41, vec![]);

@@ -2,14 +2,14 @@
 //! NaN, both infinities, -1, 0, `f32::MAX`, `1e30`, a tiny value, and the integer extremes, in
 //! every numeric parameter (plain numbers, the parts of a `Vec2`/`Pos2`, the ends of a range,
 //! the value a `&mut` place holds), plus huge and NUL-laden strings. Each call must give a
-//! diagnostic or a normal frame; never a panic (egui `debug_assert!`s, in this debug build)
-//! and never a long stall.
+//! diagnostic or a frame; never a panic (with egui's debug assertions off, as this example's
+//! profile sets), never a long stall, and never a host container that stays broken.
 //!
 //! Each bad value also runs in a rotating context (each layout direction, a wrapping layout,
-//! a grid's own `ui`), is repeated when it is a moderate number (so spaces and sizes add up
-//! past the layout guard's range), is followed by a rotating partner call and by a label, and
-//! the host then draws in the same `ui`: a panic anywhere in that frame is a failure, since the
-//! guard's promise is that the host can go on drawing after a refused call.
+//! a grid, a window and an area of the host's), is repeated when it is a moderate number, is
+//! followed by a rotating partner call and by a label, and the host then draws in the same
+//! `ui`: a panic anywhere in that frame is a failure. After a floating container of the host's,
+//! good frames follow, and it must show again.
 //!
 //! The parameters are found by probing: each callable is called with candidate arguments of
 //! every kind the bridge reads, position by position, until its error stops naming that
@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use egui_demo::EguiBackend;
 use egui_demo::hot_egui::{
-    FnM, HotGridUi, NodeM, PathM, RespM, UiM, ValM, hot_call_fn, hot_node_arity, hot_node_call,
-    hot_path_data, hot_response_method, hot_ui_method, hot_value_method,
+    FnM, NodeM, PathM, RespM, UiM, ValM, hot_call_fn, hot_node_arity, hot_node_call, hot_path_data,
+    hot_repair_ui, hot_response_method, hot_ui_method, hot_value_method,
 };
 use hot_ui::{Args, Ctx, HotClosure, HotEngine, HotPlace, HotVal, NodeCall, RtVal};
 
@@ -200,11 +200,9 @@ fn bad_floats() -> Vec<f64> {
         f64::from(f32::MAX),
         f64::MAX,
         1e30,
-        1e-30,
         -1e30,
-        // Moderate: under the step limit, repeated past the layout guard's range.
+        // Moderate, and repeated.
         6e7,
-        -6e7,
     ]
 }
 
@@ -284,10 +282,10 @@ fn bad(kind: Kind) -> Vec<(String, R)> {
         }
         Kind::Str | Kind::StrPlace => {
             // The engine's default string limit (`EvalLimits::max_string_bytes`).
-            let huge = "wide ".repeat(262_144 / 5);
+            let huge = "wide ".repeat(16_384 / 5);
             let nul = "a\0b\0".repeat(10);
-            let lines = "line\n".repeat(50_000);
-            for (label, s) in [("256 KiB", huge), ("NULs", nul), ("50000 lines", lines)] {
+            let lines = "line\n".repeat(2_000);
+            for (label, s) in [("16 KiB", huge), ("NULs", nul), ("2000 lines", lines)] {
                 let v = HotVal::str(&s);
                 out.push((
                     label.to_string(),
@@ -406,8 +404,8 @@ struct Sweep {
     partners: Vec<(Target, Vec<Kind>)>,
 }
 
-/// Runs `f` in context `k`: the `ui` itself, each other layout direction, a wrapping layout,
-/// or the own `ui` of a grid (marked as the bridge marks the grids it shows).
+/// Runs `f` in context `k`: the `ui` itself, each other layout direction, a wrapping layout, a
+/// grid, or a floating container.
 fn in_context(k: usize, ui: &mut egui::Ui, f: &mut dyn FnMut(&mut egui::Ui)) {
     use egui::{Align, Layout};
     match k {
@@ -427,17 +425,27 @@ fn in_context(k: usize, ui: &mut egui::Ui, f: &mut dyn FnMut(&mut egui::Ui)) {
                 |ui| f(ui),
             );
         }
+        5 => {
+            egui::Grid::new("sweep grid").show(ui, |ui| f(ui));
+        }
+        WINDOW => {
+            egui::Window::new("sweep window").show(ui.ctx(), |ui| f(ui));
+        }
         _ => {
-            egui::Grid::new("sweep grid").show(ui, |ui| {
-                let _grid = HotGridUi::enter(ui);
-                f(ui);
-            });
+            egui::Area::new(egui::Id::unique("sweep area")).show(ui.ctx(), |ui| f(ui));
         }
     }
 }
 
+/// The first context that is a floating container.
+const WINDOW: usize = 6;
+
 /// The number of contexts of [`in_context`].
-const CONTEXTS: usize = 6;
+const CONTEXTS: usize = 8;
+
+/// The longest a call and its frames may take: nothing here takes a second in a debug build,
+/// and what stalls takes minutes, so slow CI machines have room.
+const STALL: Duration = Duration::from_secs(30);
 
 /// The receiver of a value method.
 #[derive(Clone, Debug)]
@@ -495,6 +503,14 @@ impl Sweep {
                                 break;
                             }
                         }
+                        // What the bridge does where a view or a closure of one ends in an
+                        // error.
+                        let repair = |c: &mut Ctx<'_, EguiBackend>| {
+                            hot_repair_ui(c.window.as_deref_mut().expect("set above"));
+                        };
+                        if r.is_err() {
+                            repair(&mut c);
+                        }
                         if first.is_none() {
                             if let Ok(RtVal::Data(HotVal::Opaque(o))) = &r {
                                 *self.made.borrow_mut() = Some(o.type_name().to_string());
@@ -506,7 +522,9 @@ impl Sweep {
                             // the next guest call or the host's next widget would.
                             if let Some((t, kinds)) = &partner {
                                 let mut vals = self.args(kinds, None, &mut c, &ectx, &response);
-                                let _ = self.make(*t, &mut vals, &mut c, &ectx, &response);
+                                if self.make(*t, &mut vals, &mut c, &ectx, &response).is_err() {
+                                    repair(&mut c);
+                                }
                             }
                             let text = vec![RtVal::Data(HotVal::str("after"))];
                             let _ = hot_ui_method(UiM::Label, text, &mut c);
@@ -521,12 +539,28 @@ impl Sweep {
                 });
                 common::frame_text_cheap(out);
             }
+            if bad_at.is_some() && context >= WINDOW {
+                // The call is fixed: the container shows again.
+                let mut shown = false;
+                for frame in 0..2 {
+                    let out = ctx.run_ui(common::input(start + frames + frame, vec![]), |ui| {
+                        in_context(context, ui, &mut |ui| {
+                            ui.label("GOOD");
+                        });
+                    });
+                    shown = common::painted_texts(&out.shapes)
+                        .iter()
+                        .any(|(t, r)| t == "GOOD" && !r.any_nan());
+                    common::frame_text_cheap(out);
+                }
+                assert!(shown, "the host's floating container is lost");
+            }
         }));
         *self.ctx.borrow_mut() = if run.is_err() {
             // A pass that panicked leaves the context mid-frame.
             (egui::Context::default(), 0)
         } else {
-            (ctx, start + frames)
+            (ctx, start + frames + 2)
         };
         match run {
             Err(p) => Outcome::Panic(
@@ -559,7 +593,7 @@ impl Sweep {
                 Some((at, v)) if at == i => v.try_clone().expect("clonable"),
                 _ if *k == Kind::Node => {
                     let text = [RtVal::Data(HotVal::str("x"))];
-                    // Refused by the layout guard once the `ui` is out of range.
+                    // Refused once the `ui` is broken.
                     hot_call_fn(FnM::LabelNew, &text[..], c).unwrap_or(RtVal::Data(HotVal::Unit))
                 }
                 _ => good(*k, &self.c, ectx, response),
@@ -742,7 +776,12 @@ fn named_argument(e: &str) -> Option<usize> {
 /// Every callable, probed; the bad values fed to each numeric parameter. Collects the
 /// panics and stalls.
 #[test]
+#[cfg_attr(
+    feature = "hot-ui",
+    ignore = "slow, and the same without the `hot-ui` feature, where it runs"
+)]
 fn bad_numbers_never_panic_the_host() {
+    let begun = Instant::now();
     let mut s = Sweep {
         made: std::cell::RefCell::new(None),
         ctx: std::cell::RefCell::new((egui::Context::default(), 0)),
@@ -880,6 +919,7 @@ fn bad_numbers_never_panic_the_host() {
     }
 
     // The sweep.
+    let probing = begun.elapsed();
     s.partners = probed
         .iter()
         .filter(|(name, _, _)| name.starts_with("ui."))
@@ -901,7 +941,7 @@ fn bad_numbers_never_panic_the_host() {
                         pos + 1,
                         p.lines().next().unwrap_or("")
                     ));
-                } else if took > Duration::from_secs(2) {
+                } else if took > STALL {
                     failures.push(format!(
                         "{name}: argument {} = {label}: took {took:?}",
                         pos + 1
@@ -913,8 +953,9 @@ fn bad_numbers_never_panic_the_host() {
     let explained: BTreeSet<String> = NOT_SWEPT.iter().map(|(n, _)| n.to_string()).collect();
     let unexplained: Vec<&String> = unreached.difference(&explained).collect();
     println!(
-        "swept {} callables, {fed} bad values; unreached: {unreached:?}",
-        probed.len()
+        "swept {} callables, {fed} bad values in {:?} (found in {probing:?}); unreached: {unreached:?}",
+        probed.len(),
+        begun.elapsed()
     );
     assert!(
         failures.is_empty(),

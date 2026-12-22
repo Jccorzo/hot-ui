@@ -109,7 +109,7 @@ fn unknown_function() {
 fn wrong_argument_type() {
     assert_diag(
         "ui.add_space(\"wide\");",
-        "`add_space` expects a number from -67108864 to 67108864 (not NaN) as argument 1, got str",
+        "`add_space` expects a number (not NaN) as argument 1, got str",
         None,
     );
     assert_diag(
@@ -228,223 +228,95 @@ fn painting_says_it_is_not_bound() {
     }
 }
 
-/// Values egui asserts on (in debug builds) or cannot draw: each is a diagnostic in an
-/// interpreted view, not a panic of the app.
+/// Numbers that would panic, abort or stall egui in any build, or that egui would keep and stay
+/// broken by, and NaN: each is a diagnostic (`tests/contract.rs` shows that each is needed).
 #[test]
-fn values_egui_asserts_on_are_diagnostics() {
+fn numbers_that_harm_the_host_are_diagnostics() {
+    let nan = "let nan = 0.0_f32 / 0.0; let inf = 1.0_f32 / 0.0;";
     for (body, message) in [
         (
-            "ui.set_width(-1.0);",
-            "`set_width` expects a size (a number from 0 to 67108864)",
+            "ui.add_space(nan);",
+            "`add_space` expects a number (not NaN) as argument 1, got float",
         ),
         (
-            "ui.set_min_height(-1.0);",
-            "`set_min_height` expects a size",
+            "ui.allocate_space(egui::vec2(nan, 1.0));",
+            "`allocate_space` expects a Vec2, each part a number (not NaN)",
         ),
         (
-            "ui.set_max_height(-1.0);",
-            "`set_max_height` expects a maximum",
+            "ui.set_width(nan);",
+            "`set_width` expects a number (not NaN)",
         ),
         (
-            "ui.allocate_space(egui::vec2(-10.0, 1.0));",
-            "`allocate_space` expects a Vec2, each part a size (a number from 0 to 67108864)",
+            "ui.label(RichText::new(\"x\").color(Color32::RED.linear_multiply(nan)));",
+            "`linear_multiply` expects a number (not NaN)",
         ),
         (
-            "ui.add_sized([-1.0, 1.0], Button::new(\"x\"));",
-            "`add_sized` expects a Vec2, each part a size",
+            "egui::ScrollArea::vertical().vertical_scroll_offset(nan).show(ui, |ui| { ui.label(\"x\"); });",
+            "`vertical_scroll_offset` expects a number (not NaN)",
         ),
         (
-            "ui.add(egui::Spinner::new().size(-4.0));",
-            "`size` expects a size",
-        ),
-        (
-            "ui.add(egui::Separator::default().spacing(-5.0));",
-            "`spacing` expects a size",
-        ),
-        (
-            "ui.add(egui::ProgressBar::new(0.5).desired_width(-5.0));",
-            "`desired_width` expects a size",
+            "egui::Grid::new(\"g\").min_col_width(nan).show(ui, |ui| { ui.label(\"x\"); });",
+            "`min_col_width` expects a number (not NaN)",
         ),
         (
             "egui::Grid::new(\"g\").start_row(100000000000).show(ui, |ui| { ui.label(\"x\"); });",
             "`start_row` expects a row number (0 to 4194304)",
         ),
         (
-            "let mut f = 0.0; ui.add(egui::DragValue::new(&mut f).max_decimals(1000));",
-            "`max_decimals` expects a number of decimals (0 to 99)",
-        ),
-        (
-            "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..=3).fixed_decimals(100));",
-            "`fixed_decimals` expects a number of decimals",
-        ),
-        (
             "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..10));",
             "`Slider::new` expects an inclusive range (`0..=10`, `0.0..=1.0`) as argument 2",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").size(-1.0));",
-            "`size` expects a text size (above 0, at most 4096)",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").size(0));",
-            "`size` expects a text size",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").size(100000.0));",
-            "`size` expects a text size",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").font(egui::FontId::proportional(-3.0)));",
-            "`FontId::proportional` expects a text size",
-        ),
-    ] {
-        assert_diag(body, message, None);
-    }
-}
-
-/// The numbers compiled egui panics on (in a debug build) are diagnostics: NaN where egui
-/// asserts on it, negative sizes, positions past `f32::MAX / 32`, negative or non-finite
-/// colour factors, a linear slider with an infinite end; and, checked at `show`, what depends
-/// on the scroll axes or the parent layout.
-#[test]
-fn numbers_egui_panics_on_are_diagnostics() {
-    let nan = "let nan = 0.0_f32 / 0.0; let inf = 1.0_f32 / 0.0;";
-    for (body, message) in [
-        (
-            "ui.add_space(nan);",
-            "`add_space` expects a number from -67108864 to 67108864 (not NaN)",
-        ),
-        (
-            "ui.allocate_space(egui::vec2(-1.0, 1.0));",
-            "`allocate_space` expects a Vec2, each part a size (a number from 0 to 67108864)",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").extra_letter_spacing(3.0e9));",
-            "`extra_letter_spacing` expects a spacing between -2^31 and 2^31",
-        ),
-        (
-            "ui.set_width(nan);",
-            "`set_width` expects a size (a number from 0 to 67108864)",
-        ),
-        (
-            "ui.set_max_width(-inf);",
-            "`set_max_width` expects a maximum (a number >= 0, or `f32::INFINITY` for no limit)",
-        ),
-        (
-            "Frame::new().multiply_with_opacity(-0.5).show(ui, |ui| { ui.label(\"x\"); });",
-            "`multiply_with_opacity` expects a factor (a finite number >= 0)",
-        ),
-        (
-            "Frame::new().multiply_with_opacity(inf).show(ui, |ui| { ui.label(\"x\"); });",
-            "`multiply_with_opacity` expects a factor",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(-1.0)));",
-            "`gamma_multiply` expects a factor (a finite number >= 0)",
-        ),
-        (
-            "ui.label(RichText::new(\"x\").color(Color32::RED.linear_multiply(nan)));",
-            "`linear_multiply` expects a factor",
-        ),
-        (
-            "egui::ScrollArea::vertical().vertical_scroll_offset(nan).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset` expects an offset from -268435456 to 268435456",
-        ),
-        (
-            "egui::ScrollArea::horizontal().vertical_scroll_offset(3.0e38).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset` expects an offset from -268435456 to 268435456",
-        ),
-        (
-            "egui::ScrollArea::vertical().hscroll(false).horizontal_scroll_offset(-inf).show(ui, |ui| { ui.label(\"x\"); });",
-            "`horizontal_scroll_offset` expects an offset",
-        ),
-        (
-            "egui::ScrollArea::vertical().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); });",
-            "`max_width(-inf)` on an axis that does not scroll must be at least `-f32::MAX / 32` here",
-        ),
-        (
-            "ui.horizontal(|ui| { egui::ScrollArea::neither().max_height(-f32::MAX).show(ui, |ui| { ui.label(\"x\"); }); });",
-            "`max_height(-340282350000000000000000000000000000000)` on an axis that does not scroll",
         ),
         (
             "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=(inf as f64)));",
             "`Slider::new` with an infinite end (`0.0..=f64::INFINITY`) needs `.logarithmic(true)`",
         ),
         (
-            "egui::Window::new(\"w\").default_pos(egui::pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`default_pos` expects a Pos2, each part a coordinate (a number up to `f32::MAX / 32`, not NaN)",
+            "ui.label(RichText::new(\"x\").size(-1.0));",
+            "`size` expects a text size (0 to 4096)",
         ),
         (
-            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`fixed_pos` expects a Pos2",
-        ),
-        (
-            "egui::Window::new(\"w\").anchor(egui::Align2::CENTER_CENTER, egui::vec2(inf, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`anchor` expects a Vec2, each part a coordinate (a number up to `f32::MAX / 32`, not NaN)",
-        ),
-        (
-            "egui::Window::new(\"w\").default_width(-inf).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`default_width` expects a number from `-f32::MAX / 32` up",
-        ),
-        (
-            "egui::Window::new(\"w\").default_size(egui::vec2(-inf, 1.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`default_size` expects a Vec2, each part a number from `-f32::MAX / 32` up",
-        ),
-        (
-            "egui::Panel::left(\"p\").exact_size(-inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
-            "`exact_size` expects a number from -67108864 to 67108864",
-        ),
-        (
-            "Frame::new().stroke(egui::Stroke::new(nan, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
-            "`stroke` expects a Stroke or (width, Color32), the width a number from -67108864 to 67108864 (not NaN)",
-        ),
-        (
-            "egui::Grid::new(\"g\").min_col_width(nan).show(ui, |ui| { ui.label(\"x\"); });",
-            "`min_col_width` expects a number from -67108864 to 67108864 (not NaN)",
-        ),
-        (
-            "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"g\").show(ui, |ui| { ui.label(\"x\"); }); });",
-            "`Grid::show` in a right-to-left layout: egui does not lay grids out right to left",
-        ),
-        (
-            "for _ in 0..40 { ui.add_space(1.0e7); } ui.label(\"x\");",
-            "`add_space` moved the `ui` out of the layout range: the next widget goes at y = 27",
-        ),
-        (
-            "ui.horizontal(|ui| { for _ in 0..5 { ui.add(Button::new(\"b\").min_size(egui::vec2(6.0e7, 1.0))); } });",
-            "`add` moved the `ui` out of the layout range: the next widget goes at x = 3",
-        ),
-        (
-            "ui.add(Button::new(\"b\").stroke(egui::Stroke::new(inf, Color32::RED)));",
-            "`stroke` expects a Stroke or (width, Color32), the width a number from -67108864 to 67108864",
-        ),
-        (
-            "ui.add(Button::new(\"b\").right_text(\"r\").gap(1.07e9));",
-            "`gap` expects a number from -67108864 to 67108864",
-        ),
-        (
-            "ui.label(RichText::new(\"abcdefghij\".repeat(30)).extra_letter_spacing(7.2e6));",
-            "`extra_letter_spacing` would make a text of 300 characters about",
-        ),
-        (
-            "egui::ScrollArea::vertical().show_rows(ui, 20.0, 1000000000, |ui, rows| { ui.label(\"x\"); });",
-            "`show_rows`: 1000000000 rows of 20 points make the content",
-        ),
-        (
-            "egui::Grid::new(\"g\").show(ui, |ui| { ui.add_space(4.0); });",
-            "`add_space` in a `Grid`'s own `ui`: egui asserts against it",
-        ),
-        (
-            "ui.horizontal(|ui| { ui.indent(\"i\", |ui| { ui.label(\"x\"); }); });",
-            "`indent` in a horizontal layout: egui asserts that only a vertical layout is indented",
-        ),
-        (
-            "let a = ui.label(\"a\"); let w = egui::Area::new(egui::Id::new(\"a\")).show(ui.ctx(), |ui| { ui.label(\"in\"); }); let _ = a.union(w.response);",
-            "`union` of two responses on different layers",
+            "ui.label(RichText::new(\"x\").size(100000.0));",
+            "`size` expects a text size",
         ),
         (
             "ui.label(RichText::new(\"x\").size(nan));",
             "`size` expects a text size",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").font(egui::FontId::proportional(-3.0)));",
+            "`FontId::proportional` expects a text size",
+        ),
+        (
+            "ui.label(RichText::new(\"four\").font(egui::FontId::proportional(2000.0)));",
+            "`font`: a text of 4 different characters at 2000 points: egui draws each glyph on the CPU at that size, which stalls the app; this text can go up to 1448 points",
+        ),
+        (
+            "egui::Window::new(\"w\").default_pos(egui::pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_pos` expects a Pos2, each part a finite position (within 1e36 points: egui would lose the container for good)",
+        ),
+        (
+            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`fixed_pos` expects a Pos2, each part a finite position",
+        ),
+        (
+            "egui::Window::new(\"w\").anchor(egui::Align2::CENTER_CENTER, egui::vec2(inf, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`anchor` expects a Vec2, each part a finite position",
+        ),
+        (
+            "egui::Window::new(\"w\").default_width(-inf).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_width` expects a size (not minus infinity",
+        ),
+        (
+            "egui::Window::new(\"w\").default_size(egui::vec2(-inf, 1.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_size` expects a Vec2, each part a size (not minus infinity",
+        ),
+        (
+            "egui::Window::new(\"w\").show(ui.ctx(), |ui| { ui.set_min_width(inf); });",
+            "`set_min_width` makes the content infinitely wide",
+        ),
+        (
+            "ui.horizontal(|ui| { ui.indent(\"i\", |ui| { ui.label(\"x\"); }); });",
+            "`indent` in a horizontal layout: egui panics unless the layout is vertical",
         ),
         (
             "let mut i = 0; egui::ComboBox::from_id_salt(\"c\").show_index(ui, &mut i, 100000000, |i| format!(\"{i}\"));",
@@ -455,8 +327,8 @@ fn numbers_egui_panics_on_are_diagnostics() {
     }
 }
 
-/// What compiled egui accepts the bridge accepts: `f32::INFINITY` as "no limit", sizes and
-/// spacings that are negative where egui takes them, opacities and colour factors above 1,
+/// What compiled egui accepts the bridge accepts: `f32::INFINITY` as "no limit" and as "fill the
+/// width", any size however large or negative (egui only asserts on those in a debug build), opacities and colour factors above 1,
 /// a logarithmic slider to infinity, NaN where egui ignores it (`set_opacity`).
 #[test]
 fn numbers_egui_accepts_are_accepted() {
@@ -481,13 +353,25 @@ fn numbers_egui_accepts_are_accepted() {
         "ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(inf));",
         "egui::ScrollArea::vertical().max_height(inf).max_width(-1.0).vertical_scroll_offset(-2.6e8).show(ui, |ui| { ui.label(\"x\"); });",
         "egui::Grid::new(\"g\").max_col_width(inf).spacing([4.0, -2.0]).min_row_height(-1.0).show(ui, |ui| { ui.label(\"x\"); });",
-        "egui::Window::new(\"w\").min_width(-5.0).max_width(inf).max_size(egui::vec2(inf, inf)).default_pos(egui::pos2(-1.0e30, -inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+        "egui::Window::new(\"w\").min_width(-5.0).max_width(inf).max_size(egui::vec2(inf, inf)).default_pos(egui::pos2(-1.0e30, 1.0e30)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
         "egui::Panel::left(\"p\").min_size(-1.0).max_size(inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
         "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(1.5).linear_multiply(2.0).lerp_to_gamma(Color32::BLUE, 1.25)));",
         "Frame::new().multiply_with_opacity(1.5).inner_margin(-3.0).stroke(egui::Stroke::new(-1.0, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
         "ui.add(Button::new(\"b\").min_size(egui::vec2(-5.0, nan)).gap(-2.0).stroke(egui::Stroke::new(-1.0, Color32::RED)));",
         "ui.add(egui::ProgressBar::new(nan));",
-        "ui.label(RichText::new(\"big\").size(4000.0));",
+        "ui.label(RichText::new(\"I\").size(2800.0));",
+        "ui.label(RichText::new(\"x\").size(0));",
+        "ui.set_width(-1.0); ui.set_max_height(-1.0); ui.allocate_space(egui::vec2(-10.0, 1.0)); ui.label(\"x\");",
+        "ui.add_space(1.0e30); ui.add_space(inf); ui.label(\"x\");",
+        "ui.add(egui::ProgressBar::new(0.5).desired_width(inf)); ui.add_sized([inf, 20.0], Button::new(\"x\"));",
+        "ui.add(egui::Spinner::new().size(-4.0)); ui.add(egui::Separator::default().spacing(-5.0));",
+        "let mut f = 0.0; ui.add(egui::DragValue::new(&mut f).max_decimals(1000));",
+        "Frame::new().multiply_with_opacity(-0.5).show(ui, |ui| { ui.label(\"x\"); });",
+        "ui.label(RichText::new(\"abcdefghij\".repeat(30)).extra_letter_spacing(3.0e9));",
+        "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"rtl\").show(ui, |ui| { ui.label(\"x\"); }); });",
+        "egui::Grid::new(\"sp\").show(ui, |ui| { ui.add_space(4.0); ui.label(\"x\"); });",
+        "egui::ScrollArea::vertical().show_rows(ui, 20.0, 1000000000, |ui, rows| { ui.label(\"x\"); });",
+        "let a = ui.label(\"a\"); let w = egui::Area::new(egui::Id::new(\"a\")).show(ui.ctx(), |ui| { ui.label(\"in\"); }); let _ = a.union(w.response);",
         "let mut v = 1.0; ui.add(egui::Slider::new(&mut v, 0.0..=(1.0_f64 / 0.0)).logarithmic(true));",
         "let mut d = 1.0; ui.add(egui::DragValue::new(&mut d).range((-1.0_f64 / 0.0)..=(0.0_f64 / 0.0)).speed(-1.0));",
         "ui.horizontal(|ui| { egui::ScrollArea::neither().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); }); });",
@@ -510,17 +394,12 @@ fn number_constants_reach_the_same_checks() {
          egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
          let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));\n\
          let mut w = 1.0; ui.add(egui::Slider::new(&mut w, 0.0..=f64::INFINITY).logarithmic(true));\n\
-         egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX / 32.0, -f32::MAX)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+         egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX / 1000.0, -1.0e30)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
     );
     for (body, message) in [
         (
             "ui.add_space(f32::NAN);",
-            "`add_space` expects a number from -67108864 to 67108864 (not NaN)",
-        ),
-        ("ui.set_width(f32::NAN);", "`set_width` expects a size"),
-        (
-            "ui.set_max_width(f32::NEG_INFINITY);",
-            "`set_max_width` expects a maximum",
+            "`add_space` expects a number (not NaN)",
         ),
         (
             "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=f64::INFINITY));",
@@ -530,102 +409,8 @@ fn number_constants_reach_the_same_checks() {
             "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "`fixed_pos` expects a Pos2",
         ),
-        (
-            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(f32::INFINITY)));",
-            "`gamma_multiply` expects a factor",
-        ),
     ] {
         assert_diag(body, message, None);
-    }
-}
-
-/// The one place the bridge is stricter than compiled egui: the layout guard. Each of these
-/// runs in compiled egui (in a debug build, in a top-down `ui`), but a sum of them, or the
-/// next widget, would not; the bridge keeps a `Ui` within 2^28 points (268435456) and takes a
-/// space, size or spacing of at most 2^26 points (67108864) at a time. No maximum is refused:
-/// it moves nothing (`tests/maxima.rs`).
-#[test]
-fn stricter_than_compiled_egui() {
-    type View = fn(&mut egui::Ui);
-    let compiled: &[(&str, View)] = &[
-        ("ui.add_space(1.0e30);", |ui| ui.add_space(1.0e30)),
-        ("ui.add_space(f32::INFINITY);", |ui| {
-            ui.add_space(f32::INFINITY)
-        }),
-        ("ui.allocate_space(egui::vec2(1.0e30, 0.0));", |ui| {
-            ui.allocate_space(egui::vec2(1.0e30, 0.0));
-        }),
-        (
-            "egui::Grid::new(\"m\").min_col_width(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });",
-            |ui| {
-                egui::Grid::new("m")
-                    .min_col_width(f32::INFINITY)
-                    .show(ui, |ui| {
-                        ui.label("x");
-                    });
-            },
-        ),
-        (
-            "egui::Panel::left(\"q\").exact_size(-f32::MAX).show_inside(ui, |ui| { ui.label(\"x\"); });",
-            |ui| {
-                egui::Panel::left("q").exact_size(-f32::MAX).show(ui, |ui| {
-                    ui.label("x");
-                });
-            },
-        ),
-        (
-            "egui::ScrollArea::vertical().vertical_scroll_offset(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
-            |ui| {
-                egui::ScrollArea::vertical()
-                    .vertical_scroll_offset(f32::MAX)
-                    .show(ui, |ui| {
-                        ui.label("x");
-                    });
-            },
-        ),
-        (
-            "ui.add(egui::ProgressBar::new(0.5).desired_width(f32::INFINITY));",
-            |ui| {
-                ui.add(egui::ProgressBar::new(0.5).desired_width(f32::INFINITY));
-            },
-        ),
-        (
-            "for _ in 0..40 { ui.add_space(1.0e7); } ui.label(\"x\");",
-            |ui| {
-                for _ in 0..40 {
-                    ui.add_space(1.0e7);
-                }
-                ui.label("x");
-            },
-        ),
-    ];
-    for (body, view) in compiled {
-        let ctx = egui::Context::default();
-        for frame in 0..2 {
-            let out = ctx.run_ui(common::input(frame, vec![]), view);
-            common::frame_text(out);
-        }
-        let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
-        let src = format!("pub fn v(ui: &mut egui::Ui) {{\n{body}\n}}\n");
-        engine.upsert_module("m", &src).unwrap();
-        let backend = EguiBackend::current();
-        let ctx = egui::Context::default();
-        let out = ctx.run_ui(common::input(0, vec![]), |ui| {
-            let r = backend.run_view(&engine, "m", "v", ui, vec![]);
-            let e = r.expect_err(body).one_line();
-            assert!(
-                e.contains("67108864") || e.contains("268435456"),
-                "{body}: {e}"
-            );
-            // A size of infinity says where it would lead.
-            if body.contains("(f32::INFINITY)") {
-                assert!(
-                    e.contains("would place the next widget at infinity"),
-                    "{body}: {e}"
-                );
-            }
-        });
-        common::frame_text(out);
     }
 }
 

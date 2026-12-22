@@ -118,6 +118,7 @@ impl EguiBackend {
         args: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
     ) -> ::std::result::Result<hot_ui::HotVal, hot_ui::HotDiagnostic> {
         hot_track_context(ui.ctx());
+        let _direct = HotDirectRun::enter();
         let mut all = ::std::vec::Vec::with_capacity(args.len() + 1);
         all.push(hot_ui::RtVal::Window);
         all.extend(args);
@@ -127,97 +128,125 @@ impl EguiBackend {
             function,
             all,
             None,
-            ::std::option::Option::Some(ui),
+            ::std::option::Option::Some(&mut *ui),
             &mut (),
-        )?;
+        );
+        if out.is_err() {
+            hot_repair_ui(ui);
+        }
+        let out = out?;
         ::std::result::Result::Ok(out.into_hot().unwrap_or_default())
     }
 }
 
-// The layout guard (on every `Ui` method, builder method and `Response` method: the calls
-// that get the `Ui`; constructors do not lay anything out). egui's text layout places glyphs
-// on an integer pixel grid and overflows (a panic in a debug build) past 2^31 pixels, and its
-// layout sums overflow to infinity near
-// `f32::MAX`; how close a `Ui` gets depends on every space, size and spacing before it, so no
-// check on one argument can tell. The bridge checks the `Ui` instead: before each call that
-// gets it, after the call, and on entering each `|ui| ..` closure, the `Ui`'s cursor and
-// used area must be within `HOT_MAX_LAYOUT` points (across, scaled down past a zoom of 2 so
-// the pixel range holds). A call that moves it out fails the run; with the step limit on
-// spaces and sizes (`HOT_MAX_STEP`) and on one text's width (`HOT_MAX_TEXT_EXTENT`), the `Ui`
-// then still stands well inside egui's own limits, so the host can go on drawing in it.
+// Content that is not finite in a floating container (`Window`, `Area`, `Modal`, `Popup`, a
+// menu) breaks it for good: egui centers and keeps the container by its content's size, stores
+// a NaN position, and the container never shows again, in this or any later version of the view.
+// Anywhere else (the root `ui`, a panel, a grid, a scroll area) egui recovers with the next
+// good frame, and `f32::INFINITY` as "fill the width" is ordinary code, so nothing is refused
+// there. How a size turns out depends on the layout around it, so no check on an argument can
+// tell: the bridge looks at the `Ui` after each call that got it (`hot_guarded`).
 
-/// The range the layout guard keeps a `Ui` in, in points either way (2^28): ten million rows
-/// of 20 points fit, and twice it in pixels is a quarter of the 2^31 where egui's text layout
-/// overflows.
-pub const HOT_MAX_LAYOUT: f32 = 268_435_456.0;
+::std::thread_local! {
+    /// How many `|ui| ..` closures of guest code are running.
+    static HOT_CLOSURES: ::std::cell::Cell<usize> = const { ::std::cell::Cell::new(0) };
+}
 
-/// How `ui` stands out of the layout guard's range, or `None` when it is inside: a few float
-/// compares.
+/// Counts a running `|ui| ..` closure until dropped.
+struct HotInClosure;
+
+impl HotInClosure {
+    fn enter() -> HotInClosure {
+        HOT_CLOSURES.with(|n| n.set(n.get() + 1));
+        HotInClosure
+    }
+}
+
+impl ::std::ops::Drop for HotInClosure {
+    fn drop(&mut self) {
+        HOT_CLOSURES.with(|n| n.set(n.get() - 1));
+    }
+}
+
+/// How `ui`'s content breaks the floating container around it, or `None` when it does not (or
+/// there is none): a few float compares while the content is finite.
 #[inline]
 pub fn hot_layout_fault(ui: &__egui::Ui) -> ::std::option::Option<::std::string::String> {
-    let ppp = ui.painter().pixels_per_point();
-    let bx = if ppp > 2.0 { 2.0 * HOT_MAX_LAYOUT / ppp } else { HOT_MAX_LAYOUT };
-    let by = HOT_MAX_LAYOUT;
-    let cur = ui.cursor();
-    let (axis, next) = match ui.layout().main_dir() {
-        __egui::Direction::LeftToRight => ('x', cur.min.x),
-        __egui::Direction::RightToLeft => ('x', cur.max.x),
-        __egui::Direction::TopDown => ('y', cur.min.y),
-        __egui::Direction::BottomUp => ('y', cur.max.y),
-    };
     let used = ui.min_rect();
-    let in_x = |v: f32| v.abs() <= bx;
-    let in_y = |v: f32| v.abs() <= by;
-    let next_ok = if axis == 'x' { in_x(next) } else { in_y(next) };
-    if next_ok
-        && in_x(used.min.x)
-        && in_x(used.max.x)
-        && in_y(used.min.y)
-        && in_y(used.max.y)
-        && !cur.any_nan()
-        && !ui.max_rect().any_nan()
+    if used.min.x.abs() <= HOT_FAR
+        && used.min.y.abs() <= HOT_FAR
+        && used.max.x.abs() <= HOT_FAR
+        && used.max.y.abs() <= HOT_FAR
     {
         return ::std::option::Option::None;
     }
-    let fault = if !next_ok {
-        format!("the next widget goes at {axis} = {next}")
-    } else if !in_x(used.min.x) {
-        format!("its content reaches x = {}", used.min.x)
-    } else if !in_x(used.max.x) {
-        format!("its content reaches x = {}", used.max.x)
-    } else if !in_y(used.min.y) {
-        format!("its content reaches y = {}", used.min.y)
-    } else if !in_y(used.max.y) {
-        format!("its content reaches y = {}", used.max.y)
-    } else {
-        ::std::string::String::from("its layout region is NaN")
+    hot_floating_fault(ui)
+}
+
+#[cold]
+fn hot_floating_fault(ui: &__egui::Ui) -> ::std::option::Option<::std::string::String> {
+    // A scroll area the view shows itself keeps what scrolls to itself: whether the infinity
+    // came through it is seen on the `ui` around it, when its `show` returns. Around the view's
+    // own `ui` there is no such later look.
+    let in_closure = HOT_CLOSURES.with(::std::cell::Cell::get) > 0;
+    let kind = ui.stack().iter().filter_map(|s| s.kind()).find(|k| {
+        k.is_area()
+            || *k == __egui::UiKind::Resize
+            || in_closure && *k == __egui::UiKind::ScrollArea
+    })?;
+    if kind == __egui::UiKind::ScrollArea {
+        return ::std::option::Option::None;
+    }
+    let used = ui.min_rect();
+    let what = match kind {
+        __egui::UiKind::Window | __egui::UiKind::Resize => "window",
+        __egui::UiKind::Modal => "modal",
+        __egui::UiKind::Menu | __egui::UiKind::Popup => "popup",
+        _ => "area",
     };
+    let across = !(used.min.x.abs() <= HOT_FAR && used.max.x.abs() <= HOT_FAR);
     ::std::option::Option::Some(format!(
-        "{fault}; the bridge keeps a `Ui` within {bx:.0} points either way across and {by:.0} down, where egui's layout and text stay safe (its text layout overflows past 2^31 pixels)"
+        "{} (from {:?} to {:?}) inside a {what}: egui keeps a {what}'s place by the size of its content and would lose it for good",
+        if across { "infinitely wide" } else { "infinitely tall" },
+        used.min,
+        used.max,
     ))
 }
 
-/// Runs bridge call `call` with the layout guard around it: the `ui` must be in range before
-/// it and after it.
+/// Puts a finite `Ui` in the place of one a refused call left infinite, so the container around
+/// it (the host's, too) closes over a sane size. What was drawn stays; what is drawn next
+/// starts at the top again, in a frame that shows an error or is thrown away.
+pub fn hot_repair_ui(ui: &mut __egui::Ui) {
+    let sane = |r: __egui::Rect| {
+        [r.min.x, r.min.y, r.max.x, r.max.y].iter().all(|v| v.abs() <= HOT_FAR)
+    };
+    if sane(ui.min_rect()) {
+        return;
+    }
+    let rect = [ui.max_rect(), ui.clip_rect(), ui.ctx().content_rect()]
+        .into_iter()
+        .find(|r| sane(*r))
+        .unwrap_or(__egui::Rect::from_min_size(__egui::Pos2::ZERO, __egui::Vec2::ZERO));
+    let layout = *ui.layout();
+    let fresh = ui.new_child(__egui::UiBuilder::new().max_rect(rect).layout(layout));
+    *ui = fresh;
+}
+
+/// Runs bridge call `call`, and refuses it if it leaves the `ui` in a state that breaks the
+/// floating container around it (see [`hot_layout_fault`]).
 #[inline]
 pub fn hot_guarded<'a, T>(
     ctx: &mut hot_ui::Ctx<'a, EguiBackend>,
     call: &str,
     f: impl FnOnce(&mut hot_ui::Ctx<'a, EguiBackend>) -> ::std::result::Result<T, ::std::string::String>,
 ) -> ::std::result::Result<T, ::std::string::String> {
-    if let ::std::option::Option::Some(ui) = ctx.window.as_deref() {
-        if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
-            return ::std::result::Result::Err(format!(
-                "`{call}`: the `ui` is out of the layout range: {fault}. An earlier call moved it there: usually spaces, sizes or spacings added up (`add_space`, `allocate_space`, `add_sized`, `min_size`, `set_min_width`), or a container placed far out"
-            ));
-        }
-    }
+    hot_snapshot(ctx);
+    // A `ui` that is infinite already (the host's doing) is not this call's fault.
+    let before = ctx.window.as_deref().and_then(hot_layout_fault);
     let out = f(ctx)?;
-    if let ::std::option::Option::Some(ui) = ctx.window.as_deref() {
-        if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
-            return ::std::result::Result::Err(format!(
-                "`{call}` moved the `ui` out of the layout range: {fault}. Spaces, sizes or spacings added up past it"
-            ));
+    if before.is_none() {
+        if let ::std::option::Option::Some(fault) = ctx.window.as_deref().and_then(hot_layout_fault) {
+            return ::std::result::Result::Err(format!("`{call}` makes the content {fault}"));
         }
     }
     ::std::result::Result::Ok(out)
@@ -268,12 +297,6 @@ pub fn hot_run_ui_closure_with(
     if err.is_some() {
         return hot_ui::HotVal::Unit;
     }
-    if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
-        *err = ::std::option::Option::Some(format!(
-            "the `ui` of a `|ui| ..` closure is out of the layout range: {fault}. Its container was placed there by an earlier space, size or spacing, or by a far position or offset"
-        ));
-        return hot_ui::HotVal::Unit;
-    }
     let args = if closure.arity() == 0 {
         ::std::vec::Vec::new()
     } else {
@@ -281,7 +304,19 @@ pub fn hot_run_ui_closure_with(
         args.extend(more);
         args
     };
-    match hot_ui::call_closure_in_run(backend, closure, args, ::std::option::Option::Some(ui), cx) {
+    let running = HotInClosure::enter();
+    let out = hot_ui::call_closure_in_run(
+        backend,
+        closure,
+        args,
+        ::std::option::Option::Some(&mut *ui),
+        cx,
+    );
+    drop(running);
+    if out.is_err() {
+        hot_repair_ui(ui);
+    }
+    match out {
         ::std::result::Result::Ok(v) => match v.into_hot() {
             ::std::result::Result::Ok(h) => h,
             ::std::result::Result::Err(other) => {
@@ -528,19 +563,22 @@ impl hot_ui::UiBackend for EguiBackend {
     /// passes left (`Options::max_passes`, 2 by default); otherwise this frame shows both.
     ///
     /// The context asked is the run's: its `ui`'s, or, for a view without a `ui`, the context
-    /// in a pass on this thread (see [`hot_track_context`]). A view without a `ui` that failed
+    /// in a pass on this thread (see [`hot_track_context`]). The next pass starts from the
+    /// memory egui had before the failed one ran a view (`rollback.rs`). A view without a `ui` that failed
     /// before it showed anything, on a context the bridge has not seen yet, asks no context:
     /// it drew nothing to throw away.
     fn run_failed(&self, diag: &hot_ui::HotDiagnostic, ctx: &mut hot_ui::Ctx<'_, Self>) {
         let _ = diag;
-        let ectx = match ctx.window.as_deref() {
+        let ectx = match ctx.window.as_deref_mut() {
             ::std::option::Option::Some(ui) => {
+                hot_repair_ui(ui);
                 hot_track_context(ui.ctx());
                 ::std::option::Option::Some(ui.ctx().clone())
             }
             ::std::option::Option::None => hot_context_in_pass(),
         };
         if let ::std::option::Option::Some(ectx) = ectx {
+            hot_roll_back(&ectx);
             ectx.request_discard("hot-ui: a reloaded view failed; showing the last good version");
         }
     }
@@ -590,7 +628,8 @@ impl __egui::plugin::Plugin for HotPassPlugin {
         "hot-ui pass tracker"
     }
 
-    fn input_hook(&mut self, ctx: &__egui::Context, _input: &mut __egui::RawInput) {
+    fn input_hook(&mut self, ctx: &__egui::Context, input: &mut __egui::RawInput) {
+        hot_restore_snapshot(ctx, input.viewport_id);
         HOT_PASSES.with(|p| {
             let mut p = p.borrow_mut();
             // A pass that panicked never ended: forget it.
@@ -600,6 +639,7 @@ impl __egui::plugin::Plugin for HotPassPlugin {
     }
 
     fn output_hook(&mut self, ctx: &__egui::Context, _output: &mut __egui::FullOutput) {
+        hot_drop_snapshot(ctx);
         HOT_PASSES.with(|p| p.borrow_mut().retain(|c| c != ctx));
     }
 }

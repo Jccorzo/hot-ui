@@ -124,7 +124,7 @@ fn hundred_writing_widgets() {
     );
 }
 
-/// The cost of the layout guard: each guarded call checks the `ui` before and after it
+/// The cost of the check on floating containers: each guarded call checks the `ui` before and after it
 /// (`hot_layout_fault`, a few float compares), compared with the interpreted time per widget.
 #[test]
 #[ignore = "timing; run with --release --ignored --nocapture"]
@@ -159,9 +159,34 @@ fn layout_guard_cost() {
     });
     let widgets = (ROWS * 3 + ROWS / 4) as u32;
     let per_widget = view / widgets;
-    println!("layout guard: {per_check:?} per check; interpreted view: {per_widget:?} per widget");
+    println!(
+        "container check: {per_check:?} per check; interpreted view: {per_widget:?} per widget"
+    );
     println!(
         "  two checks per call: {:.3}% of the time per widget",
         200.0 * per_check.as_secs_f64() / per_widget.as_secs_f64()
     );
+}
+
+/// The cost of the copy of egui's memory an interpreted view's first call in a pass makes, for
+/// a small memory and one with many entries (windows, scroll areas, headers, the app's data).
+#[test]
+#[ignore = "timing; run with --release --ignored --nocapture"]
+fn memory_copy_cost() {
+    for entries in [10, 1_000, 10_000] {
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            for i in 0..entries {
+                d.insert_temp(egui::Id::unique(i), format!("value {i}"));
+            }
+        });
+        let start = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(ctx.memory(Clone::clone));
+        }
+        println!(
+            "memory of {entries} entries: {:?} a copy",
+            start.elapsed() / 100
+        );
+    }
 }

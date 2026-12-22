@@ -12,7 +12,7 @@
 pub fn hot_value_fn<S: ArgSource + ?Sized>(
     f: FnM,
     args: &S,
-    _ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<hot_ui::RtVal<EguiBackend>, ::std::string::String> {
     let c = f.name();
     let n = |k: usize| hot_arity(args, c, k);
@@ -323,7 +323,7 @@ pub fn hot_value_method(
     o: &hot_ui::OpaqueVal,
     method: &str,
     args: &[hot_ui::RtVal<EguiBackend>],
-    _ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<::std::option::Option<hot_ui::RtVal<EguiBackend>>, ::std::string::String>
 {
     let ::std::option::Option::Some(m) = ValM::lookup(method) else {
@@ -347,13 +347,11 @@ pub fn hot_value_method(
         let v = match m {
             ValM::Size => {
                 let size = hot_text_size(args, c, 0)?;
-                hot_text_extent(&t, 2.0 * size, c)?;
+                hot_text_cost(t.text(), size, c, ctx)?;
                 t.size(size)
             }
             ValM::ExtraLetterSpacing => {
-                let spacing = hot_num(args, c, 0, HotNum::LetterSpacing)?;
-                hot_text_extent(&t, spacing.abs(), c)?;
-                t.extra_letter_spacing(spacing)
+                t.extra_letter_spacing(hot_f32_any(args, c, 0)?)
             }
             ValM::LineHeight => {
                 t.line_height(hot_arg(args, c, 0, "an Option<f32>", |h| match h {
@@ -369,7 +367,7 @@ pub fn hot_value_method(
             ValM::Family => t.family(hot_enum(args, c, 0, "FontFamily")?),
             ValM::Font => {
                 let font: __egui::FontId = hot_opaque(args, c, 0, "a FontId")?;
-                hot_text_extent(&t, 2.0 * font.size, c)?;
+                hot_text_cost(t.text(), font.size, c, ctx)?;
                 t.font(font)
             }
             ValM::TextStyle => t.text_style(hot_enum(args, c, 0, "TextStyle")?),
@@ -422,10 +420,10 @@ pub fn hot_value_method(
             ValM::B => n(0).and_then(|_| op(byte(col.b()))),
             ValM::A => n(0).and_then(|_| op(byte(col.a()))),
             ValM::GammaMultiply => {
-                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_num(args, c, 0, HotNum::Factor)?))))
+                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_num(args, c, 0, HotNum::NotNan)?))))
             }
             ValM::LinearMultiply => {
-                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_num(args, c, 0, HotNum::Factor)?))))
+                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_num(args, c, 0, HotNum::NotNan)?))))
             }
             ValM::ToOpaque => n(0).and_then(|_| op(opaque(col.to_opaque()))),
             ValM::Additive => n(0).and_then(|_| op(opaque(col.additive()))),

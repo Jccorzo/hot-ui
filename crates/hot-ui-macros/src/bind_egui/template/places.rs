@@ -516,15 +516,15 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |s| s.suffix(v))
                 }
                 NodeM::MinDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.min_decimals(v))
                 }
                 NodeM::MaxDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.max_decimals(v))
                 }
                 NodeM::FixedDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.fixed_decimals(v))
                 }
                 NodeM::Integer => ::std::boxed::Box::new(|s| s.integer()),
@@ -565,15 +565,15 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.suffix(v))
                 }
                 NodeM::MinDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.min_decimals(v))
                 }
                 NodeM::MaxDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.max_decimals(v))
                 }
                 NodeM::FixedDecimals => {
-                    let v = hot_decimals(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.fixed_decimals(v))
                 }
                 NodeM::UpdateWhileEditing => {
@@ -581,7 +581,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.update_while_editing(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_num2(a, c, 0, HotNum::Step)?;
+                    let v = hot_vec2_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.min_size(v))
                 }
                 _ => return ::std::result::Result::Err(unknown("DragValue")),
@@ -606,7 +606,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.desired_width(v))
                 }
                 NodeM::DesiredRows => {
-                    let v = hot_text_rows(a, c, 0)?;
+                    let v = hot_usize(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.desired_rows(v))
                 }
                 NodeM::CharLimit => {
@@ -655,7 +655,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.horizontal_align(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_num2(a, c, 0, HotNum::Step)?;
+                    let v = hot_vec2_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.min_size(v))
                 }
                 NodeM::Prefix => {

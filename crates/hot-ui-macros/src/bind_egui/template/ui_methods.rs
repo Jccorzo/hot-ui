@@ -104,13 +104,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::AddSpace => {
             n(1)?;
-            let amount = hot_num(a, c, 0, HotNum::Space)?;
-            if HotGridUi::is_grid(ui) {
-                return ::std::result::Result::Err(::std::string::String::from(
-                    "`add_space` in a `Grid`'s own `ui`: egui asserts against it (a grid places its cells itself; put the space in a cell, `ui.vertical(|ui| ui.add_space(..))`)",
-                ));
-            }
-            ui.add_space(amount);
+            ui.add_space(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::EndRow => {
@@ -120,7 +114,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::SetRowHeight => {
             n(1)?;
-            ui.set_row_height(hot_num(a, c, 0, HotNum::Step)?);
+            ui.set_row_height(hot_f32_any(a, c, 0)?);
             unit()
         }
         UiM::Add => {
@@ -130,7 +124,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::AddSized => {
             n(2)?;
-            let size = hot_num2(a, c, 0, HotNum::Size)?;
+            let size = hot_num2(a, c, 0, HotNum::NotNan)?;
             let w = hot_take_widget(&mut args, c, 1)?;
             resp(hot_widget_show(w, ui, HotAdd::Sized(size), c)?)
         }
@@ -148,43 +142,42 @@ fn hot_ui_method_unguarded(
         }
         UiM::SetMinWidth => {
             n(1)?;
-            ui.set_min_width(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_min_width(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetMaxWidth => {
             n(1)?;
-            ui.set_max_width(hot_no_limit(hot_num(a, c, 0, HotNum::Max)?));
+            ui.set_max_width(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetWidth => {
             n(1)?;
-            ui.set_width(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_width(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetMinHeight => {
             n(1)?;
-            ui.set_min_height(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_min_height(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetMaxHeight => {
             n(1)?;
-            ui.set_max_height(hot_no_limit(hot_num(a, c, 0, HotNum::Max)?));
+            ui.set_max_height(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetHeight => {
             n(1)?;
-            ui.set_height(hot_num(a, c, 0, HotNum::Size)?);
+            ui.set_height(hot_num(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetMinSize => {
             n(1)?;
-            ui.set_min_size(hot_num2(a, c, 0, HotNum::Size)?);
+            ui.set_min_size(hot_num2(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::SetMaxSize => {
             n(1)?;
-            let max = hot_num2(a, c, 0, HotNum::Max)?;
-            ui.set_max_size(__egui::vec2(hot_no_limit(max.x), hot_no_limit(max.y)));
+            ui.set_max_size(hot_num2(a, c, 0, HotNum::NotNan)?);
             unit()
         }
         UiM::TakeAvailableWidth => {
@@ -302,7 +295,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::AllocateSpace => {
             n(1)?;
-            let (id, rect) = ui.allocate_space(hot_num2(a, c, 0, HotNum::Size)?);
+            let (id, rect) = ui.allocate_space(hot_num2(a, c, 0, HotNum::NotNan)?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_val(id),
                 hot_val(rect),
@@ -311,7 +304,7 @@ fn hot_ui_method_unguarded(
         UiM::AllocateExactSize => {
             n(2)?;
             let (rect, r) =
-                ui.allocate_exact_size(hot_num2(a, c, 0, HotNum::Size)?, hot_opaque(a, c, 1, "a Sense")?);
+                ui.allocate_exact_size(hot_num2(a, c, 0, HotNum::NotNan)?, hot_opaque(a, c, 1, "a Sense")?);
             ::std::result::Result::Ok(hot_data(hot_ui::HotVal::tuple(vec![
                 hot_val(rect),
                 hot_val(r),
@@ -319,7 +312,7 @@ fn hot_ui_method_unguarded(
         }
         UiM::AllocateResponse => {
             n(2)?;
-            resp(ui.allocate_response(hot_num2(a, c, 0, HotNum::Size)?, hot_opaque(a, c, 1, "a Sense")?))
+            resp(ui.allocate_response(hot_num2(a, c, 0, HotNum::NotNan)?, hot_opaque(a, c, 1, "a Sense")?))
         }
         UiM::TextStyleHeight => {
             n(1)?;
@@ -423,7 +416,7 @@ pub fn hot_ui_with_closure(
             let salt = hot_salt(args, c, 0)?;
             if !ui.layout().is_vertical() {
                 return ::std::result::Result::Err(::std::string::String::from(
-                    "`indent` in a horizontal layout: egui asserts that only a vertical layout is indented (indent inside `ui.vertical(|ui| ..)`)",
+                    "`indent` in a horizontal layout: egui panics unless the layout is vertical (indent inside `ui.vertical(|ui| ..)`)",
                 ));
             }
             inner(ui.indent(salt, |u| run(u)))

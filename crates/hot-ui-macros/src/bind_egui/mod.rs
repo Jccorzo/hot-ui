@@ -31,6 +31,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("places.rs", include_str!("template/places.rs")),
     ("windows.rs", include_str!("template/windows.rs")),
     ("state.rs", include_str!("template/state.rs")),
+    ("rollback.rs", include_str!("template/rollback.rs")),
 ];
 
 /// `bind_egui!`: the whole backend with the engine (`vm`), only the keyed-state helpers and an

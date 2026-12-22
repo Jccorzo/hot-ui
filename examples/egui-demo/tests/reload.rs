@@ -459,3 +459,138 @@ fn starting_the_watcher_again_adds_no_second_wake_handler() {
         1
     );
 }
+
+/// A failed run leaves nothing in egui's memory: a user scrolled a list, sized a window, opened
+/// a header and typed in a field, then an edit fails after drawing something else. Every
+/// frame from then on is the one a context that never saw the edit draws.
+#[test]
+fn a_failed_edit_leaves_no_trace_in_egui_s_memory() {
+    let good = "for i in 0..rows {\n                ui.label(format!(\"row {i}\"));";
+    // Taller and wider, then an error; and content that would break the host's window for good.
+    for bad in [
+        "ui.set_min_size(egui::vec2(3000.0, 9000.0)); ui.add_space(f32::NAN);",
+        "ui.add_space(f32::NAN);",
+        "ui.set_min_width(f32::INFINITY);",
+    ] {
+        for passes in [2, 1] {
+            let _g = setup();
+            let user = |edit: bool| {
+                HotRegistry::global().reset_for_test();
+                hot_egui::clear_hot_state();
+                egui_demo::install_hot_ui_backend();
+                reload("containers", &source("containers"));
+                let ctx = Context::default();
+                ctx.options_mut(|o| {
+                    o.max_passes = NonZeroUsize::new(passes).expect("not 0");
+                });
+                let field = egui::Id::unique("field");
+                let mut typed = String::from("some text");
+                let mut frames = Vec::new();
+                for i in 0..40 {
+                    let events = match i {
+                        2 => vec![Event::PointerMoved(egui::pos2(100.0, 160.0))],
+                        3 => vec![Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -300.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Unknown,
+                            modifiers: Default::default(),
+                        }],
+                        36 => vec![Event::Text("!".into())],
+                        _ => vec![],
+                    };
+                    if i == 32 && edit {
+                        let src = edited("containers", good, &format!("{bad}\n{good}"));
+                        reload("containers", &src);
+                    }
+                    let (_, shapes, _) = frame_each(&ctx, i, events, |ui| {
+                        egui::Window::new("host")
+                            .default_width(300.0)
+                            .show(ui.ctx(), |ui| {
+                                egui::CollapsingHeader::new("header")
+                                    .show(ui, |ui| ui.label("body"));
+                                egui_demo::views::containers::containers(ui, 100);
+                            });
+                        egui::TextEdit::singleline(&mut typed).id(field).show(ui);
+                        if i == 1 {
+                            ui.memory_mut(|m| m.request_focus(field));
+                            let id = egui::Id::unique("app");
+                            ui.data_mut(|d| d.insert_temp(id, 7));
+                        }
+                    });
+                    frames.push(shapes);
+                }
+                let failed = !hot_ui::all_diagnostics().is_empty();
+                assert_eq!(failed, edit, "{bad}");
+                assert!(typed.contains('!'), "the field kept the focus: {typed}");
+                frames
+            };
+            let (want, got) = (user(false), user(true));
+            for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+                // With one pass a frame, egui cannot show the failed one again: it is there for
+                // that frame.
+                if passes == 1 && i == 32 {
+                    continue;
+                }
+                assert!(w == g, "{bad} ({passes} passes): frame {i} differs");
+            }
+        }
+    }
+}
+
+/// What a failed run wrote with `set_hot_state` is undone before the last good version runs.
+#[test]
+fn a_failed_run_leaves_kept_values_alone() {
+    let _g = setup();
+    let ctx = Context::default();
+    let (_, n, _) = frame(&ctx, 0, vec![], buttons::kept_counter);
+    assert_eq!(n, 0);
+    let line = "ui.label(format!(\"Kept: {count}\"));";
+    reload(
+        "buttons",
+        &edited(
+            "buttons",
+            line,
+            &format!("crate::hot_egui::set_hot_state(ui, \"count\", 7); ui.nope(); {line}"),
+        ),
+    );
+    let (texts, n, _) = frame(&ctx, 1, vec![], buttons::kept_counter);
+    assert_eq!(hot_ui::all_diagnostics().len(), 1);
+    assert_eq!(n, 0, "{texts:?}");
+}
+
+/// Where egui may not run the frame again, the last good version still draws on screen after a
+/// failed run that left the host's window infinite.
+#[test]
+fn the_fallback_shows_after_an_infinite_run() {
+    let _g = setup();
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = NonZeroUsize::MIN);
+    let line = "ui.label(format!(\"Count: {count}\"));";
+    reload(
+        "buttons",
+        &edited(
+            "buttons",
+            line,
+            &format!("ui.set_min_width(f32::INFINITY); {line}"),
+        ),
+    );
+    let mut seen = Vec::new();
+    for i in 0..3 {
+        let out = ctx.run_ui(input(i, vec![]), |ui| {
+            egui::Window::new("host").show(ui.ctx(), |ui| {
+                // The failure comes in the window's second frame, when it is placed and shown.
+                if i > 0 {
+                    ui.vertical_centered(|ui| buttons::counter(ui, 3));
+                }
+            });
+        });
+        let finite = painted_texts(&out.shapes)
+            .iter()
+            .any(|(t, r)| t == "Count: 3" && r.is_finite() && r.max.x < 800.0);
+        seen.push(finite);
+        frame_text_cheap(out);
+    }
+    assert_eq!(hot_ui::all_diagnostics().len(), 1);
+    assert_eq!(seen, [false, true, true]);
+}
