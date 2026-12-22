@@ -2291,7 +2291,13 @@ pub(crate) fn float_type_const(segs: &[String]) -> Option<Result<HotVal, String>
     macro_rules! table {
         ($t:ident) => {{
             use std::$t::consts as c;
-            let f = |x: $t| Some(HotVal::Float(f64::from(x)));
+            // The `f64` that prints as Rust prints the constant (`f32::EPSILON` is
+            // 0.00000011920929, not its widened digits) and narrows back to it.
+            let f = |x: $t| {
+                Some(HotVal::Float(
+                    x.to_string().parse::<f64>().unwrap_or(f64::from(x)),
+                ))
+            };
             let i = |x: i64| Some(HotVal::Int(x));
             if consts {
                 match name {

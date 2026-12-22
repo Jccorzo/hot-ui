@@ -1115,12 +1115,13 @@ impl<'c, 'a> Gen<'c, 'a> {
                 .iter()
                 .rposition(|lp| lp.label.as_deref() == Some(l)),
         };
+        // As rustc, at compile time (a closure's body is not inside the loops around it).
         if found.is_none() {
             let msg = match label {
                 None => format!("`{what}` outside of a loop"),
                 Some(l) => format!("`{what} '{l}` names no loop it is in"),
             };
-            self.fail(&msg, span)?;
+            return Err(self.error(span, msg));
         }
         Ok(found)
     }
@@ -1133,6 +1134,11 @@ impl<'c, 'a> Gen<'c, 'a> {
             self.depth = saved + 1;
             return Ok(());
         };
+        // The value first: what it changes in the element is put back with it.
+        match v {
+            Some(v) => self.expr(v)?,
+            None => self.unit(span)?,
+        }
         let put_backs: Vec<_> = self.loops[at..]
             .iter()
             .rev()
@@ -1140,10 +1146,6 @@ impl<'c, 'a> Gen<'c, 'a> {
             .collect();
         for pb in put_backs {
             self.put_back(&pb, false, span)?;
-        }
-        match v {
-            Some(v) => self.expr(v)?,
-            None => self.unit(span)?,
         }
         let inner_fors = self.loops[at + 1..]
             .iter()

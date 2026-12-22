@@ -102,11 +102,15 @@ fn rust_ints(body: &str, want: &[(&str, i64)]) {
 /// `break 'l value` out of a `&mut` loop puts the element back before it evaluates the value:
 /// a change the value makes to the element is lost.
 #[test]
-#[ignore = "review3: `break 'l value` puts the &mut loop element back before evaluating the value"]
 fn review3_break_value_changing_the_element_is_lost() {
     rust_ints(
-        "pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; let r = 'o: loop { for x in v.iter_mut() { break 'o { *x += 100; 7 }; } break 0; }; v[0] * 10 + r }",
-        &[("f", 1017)],
+        r#"pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; let r = 'o: loop { for x in v.iter_mut() { break 'o { *x += 100; 7 }; } break 0; }; v[0] * 10 + r }
+pub fn plain(U) -> i64 { let mut v = vec![1, 2, 3]; let mut r = 0; for x in v.iter_mut() { r = loop { break { *x += 100; 7 }; }; break; } v[0] * 10 + r }
+fn rf(v: &mut Vec<i64>) -> i64 { for x in v.iter_mut() { return { *x += 100; 7 }; } 0 }
+pub fn ret(U) -> i64 { let mut v = vec![1, 2, 3]; let r = rf(&mut v); v[0] * 10 + r }
+fn qf(v: &mut Vec<i64>) -> Option<i64> { for x in v.iter_mut() { let y: Option<i64> = { *x += 100; None }; y?; } Some(0) }
+pub fn q(U) -> i64 { let mut v = vec![1, 2, 3]; let r = qf(&mut v); v[0] * 10 + 7 + r.unwrap_or(0) }"#,
+        &[("f", 1017), ("plain", 1017), ("ret", 1017), ("q", 1017)],
     );
 }
 
@@ -197,7 +201,6 @@ pub fn key(U) -> i64 { let mut v: Vec<i64> = (0..4000).map(|i| (i * 7919) % 4000
 /// `f32` constants are `f32` values widened to `f64`; printed, they show the `f64` digits,
 /// not the `f32` ones compiled Rust prints.
 #[test]
-#[ignore = "review3: f32 constants print as widened f64 (`f32::EPSILON` is 0.00000011920928955078125)"]
 fn review3_f32_constants_print_as_rust_prints_them() {
     let e = engine(
         &"pub fn f(U) -> String { format!(\"{} {} {}\", f32::EPSILON, std::f32::consts::PI, f32::MAX) }"
@@ -209,4 +212,34 @@ fn review3_f32_constants_print_as_rust_prints_them() {
             "0.00000011920929 3.1415927 340282350000000000000000000000000000000".into()
         ))
     );
+}
+
+/// `break`/`continue` naming a loop outside the closure they are in is a compile error, as in
+/// rustc, even when the closure is never called; so is `break` outside any loop.
+#[test]
+fn a_label_outside_the_closure_is_a_compile_error() {
+    for (src, want) in [
+        (
+            "pub fn f() -> i64 { 'o: for _ in 0..3 { let g = || { continue 'o; }; let _ = g; } 1 }",
+            "names no loop",
+        ),
+        (
+            "pub fn f() -> i64 { 'o: loop { let g = || { break 'o; }; let _ = g; break; } 1 }",
+            "names no loop",
+        ),
+        (
+            "pub fn f() -> i64 { let g = || { break; }; let _ = g; 1 }",
+            "outside of a loop",
+        ),
+    ] {
+        let mut e = HotEngine::new(EvalLimits::DEFAULT);
+        let msg = match e.upsert_module("m", src) {
+            Err(d) => format!("{d:?}"),
+            Ok(_) => match e.call(&Imm::new(), "m", "f", vec![], None, None, &mut ()) {
+                Err(d) => d.message,
+                Ok(_) => panic!("{src}: ran"),
+            },
+        };
+        assert!(msg.contains(want), "{src}: {msg}");
+    }
 }
