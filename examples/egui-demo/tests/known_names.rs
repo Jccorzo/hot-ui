@@ -120,6 +120,7 @@ fn every_value_method_is_a_method_of_some_value() {
         HotVal::opaque(egui::Layout::default()),
         HotVal::opaque(egui::Align::Center),
         HotVal::opaque(egui::Id::NULL),
+        HotVal::opaque(egui::IdSalt::new("x")),
         HotVal::opaque(egui::Sense::click()),
         HotVal::opaque(egui::Context::default()),
     ];

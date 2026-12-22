@@ -14,8 +14,6 @@
 //! those.
 
 #![cfg(feature = "vm")]
-// The guest writes `Id::new`, and its source is compiled here too.
-#![allow(deprecated)]
 
 mod common;
 
@@ -157,19 +155,19 @@ const NEEDED: &[(&str, Harm, &[Body], fn(&mut Ui))] = &[
         Harm::Lost,
         bodies![
             "area default_pos" => |ui| {
-                egui::Area::new(egui::Id::new("a")).default_pos(egui::pos2(f32::INFINITY, 0.0))
+                egui::Area::new(egui::Id::unique("a")).default_pos(egui::pos2(f32::INFINITY, 0.0))
                     .show(ui.ctx(), |ui| { ui.label("a"); });
             },
             "area fixed_pos" => |ui| {
-                egui::Area::new(egui::Id::new("a")).constrain(false).fixed_pos(egui::pos2(0.0, f32::NAN))
+                egui::Area::new(egui::Id::unique("a")).constrain(false).fixed_pos(egui::pos2(0.0, f32::NAN))
                     .show(ui.ctx(), |ui| { ui.label("a"); });
             },
             "area current_pos" => |ui| {
-                egui::Area::new(egui::Id::new("a")).constrain(false).current_pos(egui::pos2(-3.0e38, 0.0))
+                egui::Area::new(egui::Id::unique("a")).constrain(false).current_pos(egui::pos2(-3.0e38, 0.0))
                     .show(ui.ctx(), |ui| { ui.label("a"); });
             },
             "area anchor" => |ui| {
-                egui::Area::new(egui::Id::new("a")).anchor(egui::Align2::RIGHT_TOP, egui::vec2(f32::MAX, 0.0))
+                egui::Area::new(egui::Id::unique("a")).anchor(egui::Align2::RIGHT_TOP, egui::vec2(f32::MAX, 0.0))
                     .show(ui.ctx(), |ui| { ui.label("a"); });
             },
         ],
@@ -214,7 +212,7 @@ const NEEDED: &[(&str, Harm, &[Body], fn(&mut Ui))] = &[
         "a size (not minus infinity",
         Harm::Lost,
         bodies!["area default_size" => |ui| {
-            egui::Area::new(egui::Id::new("a")).default_size(egui::vec2(f32::NEG_INFINITY, 10.0))
+            egui::Area::new(egui::Id::unique("a")).default_size(egui::vec2(f32::NEG_INFINITY, 10.0))
                 .show(ui.ctx(), |ui| { ui.label("a"); });
         }],
         good_area,
@@ -275,7 +273,7 @@ fn good_window(ui: &mut Ui) {
 }
 
 fn good_area(ui: &mut Ui) {
-    egui::Area::new(egui::Id::new("a")).show(ui.ctx(), |ui| ui.label("GOOD"));
+    egui::Area::new(egui::Id::unique("a")).show(ui.ctx(), |ui| ui.label("GOOD"));
 }
 
 fn good_popup(ui: &mut Ui) {
@@ -320,7 +318,7 @@ fn stalls_are_refused_by_their_work() {
     // An open combo box asks for the text of every index on every frame.
     let asked = std::cell::Cell::new(0);
     let combo = |ui: &mut Ui| {
-        ui.memory_mut(|m| m.data.insert_temp(egui::Id::new("x"), 0));
+        ui.memory_mut(|m| m.data.insert_temp(egui::Id::unique("x"), 0));
         let mut i = 0;
         let r = egui::ComboBox::from_id_salt("c").show_index(ui, &mut i, 1000, |i| {
             asked.set(asked.get() + 1);
@@ -514,15 +512,15 @@ const CONTAINERS: &[Container] = &[
         },
     ),
     (
-        "egui::Area::new(egui::Id::new(\"w\")).show(ui.ctx(), |ui| { BODY });",
+        "egui::Area::new(egui::Id::unique(\"w\")).show(ui.ctx(), |ui| { BODY });",
         |ui, f| {
-            egui::Area::new(egui::Id::new("w")).show(ui.ctx(), |ui| f(ui));
+            egui::Area::new(egui::Id::unique("w")).show(ui.ctx(), |ui| f(ui));
         },
     ),
     (
-        "egui::Modal::new(egui::Id::new(\"w\")).show(ui.ctx(), |ui| { BODY });",
+        "egui::Modal::new(egui::Id::unique(\"w\")).show(ui.ctx(), |ui| { BODY });",
         |ui, f| {
-            egui::Modal::new(egui::Id::new("w")).show(ui.ctx(), |ui| f(ui));
+            egui::Modal::new(egui::Id::unique("w")).show(ui.ctx(), |ui| f(ui));
         },
     ),
     (

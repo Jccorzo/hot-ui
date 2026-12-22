@@ -128,7 +128,7 @@ fn every_outside_effect_is_refusable() {
             "Function Window::new",
         ),
         (
-            "Area::new(Id::new(\"a\")).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "Area::new(Id::unique(\"a\")).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "Function Area::new",
         ),
         ("ui.add(Button::new(\"x\").small());", "ElementMethod small"),

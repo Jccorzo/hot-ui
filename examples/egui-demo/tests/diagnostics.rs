@@ -295,7 +295,7 @@ fn numbers_that_harm_the_host_are_diagnostics() {
             "`default_pos` expects a Pos2, each part a finite position (within 1e36 points: egui would lose the container for good)",
         ),
         (
-            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "egui::Area::new(egui::Id::unique(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "`fixed_pos` expects a Pos2, each part a finite position",
         ),
         (
@@ -371,7 +371,7 @@ fn numbers_egui_accepts_are_accepted() {
         "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"rtl\").show(ui, |ui| { ui.label(\"x\"); }); });",
         "egui::Grid::new(\"sp\").show(ui, |ui| { ui.add_space(4.0); ui.label(\"x\"); });",
         "egui::ScrollArea::vertical().show_rows(ui, 20.0, 1000000000, |ui, rows| { ui.label(\"x\"); });",
-        "let a = ui.label(\"a\"); let w = egui::Area::new(egui::Id::new(\"a\")).show(ui.ctx(), |ui| { ui.label(\"in\"); }); let _ = a.union(w.response);",
+        "let a = ui.label(\"a\"); let w = egui::Area::new(egui::Id::unique(\"a\")).show(ui.ctx(), |ui| { ui.label(\"in\"); }); let _ = a.union(w.response);",
         "let mut v = 1.0; ui.add(egui::Slider::new(&mut v, 0.0..=(1.0_f64 / 0.0)).logarithmic(true));",
         "let mut d = 1.0; ui.add(egui::DragValue::new(&mut d).range((-1.0_f64 / 0.0)..=(0.0_f64 / 0.0)).speed(-1.0));",
         "ui.horizontal(|ui| { egui::ScrollArea::neither().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); }); });",
@@ -394,7 +394,7 @@ fn number_constants_reach_the_same_checks() {
          egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
          let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));\n\
          let mut w = 1.0; ui.add(egui::Slider::new(&mut w, 0.0..=f64::INFINITY).logarithmic(true));\n\
-         egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX / 1000.0, -1.0e30)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+         egui::Area::new(egui::Id::unique(\"a\")).fixed_pos(egui::pos2(f32::MAX / 1000.0, -1.0e30)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
     );
     for (body, message) in [
         (
@@ -406,7 +406,7 @@ fn number_constants_reach_the_same_checks() {
             "`Slider::new` with an infinite end (`0.0..=f64::INFINITY`) needs `.logarithmic(true)`",
         ),
         (
-            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "egui::Area::new(egui::Id::unique(\"a\")).fixed_pos(egui::pos2(f32::MAX, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "`fixed_pos` expects a Pos2",
         ),
     ] {

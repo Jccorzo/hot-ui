@@ -75,3 +75,26 @@ fn assertions_of_egui_panic_compiled_and_interpreted_alike() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// With its assertions on, egui prints an id with the source it was made from: an interpreted
+/// one prints as compiled.
+#[test]
+#[ignore = "needs egui's assertions: cargo test --profile egui-asserts --test egui_assertions -- --ignored"]
+fn ids_print_their_source_as_compiled() {
+    let mut engine = HotEngine::new(hot_ui::EvalLimits::DEFAULT);
+    let src = "pub fn view(ui: &mut egui::Ui) -> String { \
+               let id = egui::Id::unique((\"printed\", -1, true)).with(egui::IdSalt::new(\"salt\")); \
+               format!(\"{id:?}\") }";
+    engine.upsert_module("m", src).expect("compiles");
+    let mut got = None;
+    let out = egui::Context::default().run_ui(common::input(0, vec![]), |ui| {
+        got = Some(EguiBackend::current().run_view(&engine, "m", "view", ui, vec![]));
+    });
+    common::frame_text_cheap(out);
+    let got = got.expect("ran").expect("runs");
+    // (egui keeps the first source it sees for an id, so this one is written out.)
+    assert_eq!(
+        got.as_str(),
+        Some("Id::unique((\"printed\", -1, true)).with(IdSalt::new(\"salt\"))")
+    );
+}

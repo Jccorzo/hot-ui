@@ -100,6 +100,7 @@ enum Kind {
     /// `PathM::ALL`.
     Path(usize),
     Id,
+    IdSalt,
     RichText,
     Tuple2,
     Style,
@@ -166,6 +167,7 @@ fn good(kind: Kind, c: &Closures, ctx: &egui::Context, response: &egui::Response
         Kind::Rgb8Place => place(list(vec![HotVal::Int(9); 3])),
         Kind::Rgba8Place => place(list(vec![HotVal::Int(9); 4])),
         Kind::Path(i) => d(path_value(i)),
+        Kind::IdSalt => d(HotVal::opaque(egui::IdSalt::new("sweep"))),
         Kind::Id => d(HotVal::opaque(egui::Id::NULL.with("sweep"))),
         Kind::RichText => d(HotVal::opaque(egui::RichText::new("rich"))),
         Kind::Tuple2 => d(HotVal::tuple(vec![HotVal::Float(1.0), HotVal::Float(2.0)])),
@@ -324,6 +326,7 @@ fn pool() -> Vec<Kind> {
         Kind::Rgb8Place,
         Kind::Rgba8Place,
         Kind::Id,
+        Kind::IdSalt,
         Kind::RichText,
         Kind::Tuple2,
         Kind::Style,

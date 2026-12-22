@@ -249,7 +249,6 @@ pub(crate) use bodies;
 
 /// Views that trip a `debug_assert!` of egui's and nothing more: with the assertions off, egui
 /// draws them.
-#[allow(deprecated)]
 pub const DEBUG_ONLY: &[Body] = bodies![
     "a negative size" => |ui| { ui.set_min_width(-1.0); ui.label("a"); },
     "a negative maximum" => |ui| { ui.set_max_width(-20.0); ui.label("a"); },
@@ -259,7 +258,7 @@ pub const DEBUG_ONLY: &[Body] = bodies![
     },
     "a union across layers" => |ui| {
         let a = ui.label("a");
-        let r = egui::Area::new(egui::Id::new("area")).show(ui.ctx(), |ui| { ui.label("in"); });
+        let r = egui::Area::new(egui::Id::unique("area")).show(ui.ctx(), |ui| { ui.label("in"); });
         let _ = a.union(r.response);
     },
     "a hundred decimals" => |ui| {
