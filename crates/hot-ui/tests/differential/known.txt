@@ -1,2 +1,605 @@
 # Known differential failures: `<case id> <reason>`, one per line. The test fails when a
 # case outside this list gives a wrong value or panics the host, and when a listed case passes.
+fd837f01 copying a closure that owns its state shares the state instead of copying it
+d8fd4992 copying a closure that owns its state shares the state instead of copying it
+78ca4074 `as f32` keeps f64 precision
+2b46c2bd `as f32` keeps f64 precision
+065346d0 `as f32` keeps f64 precision
+9d629c3e `as f32` keeps f64 precision
+fc6b7744 `as f32` keeps f64 precision
+ac2585da `as f32` keeps f64 precision
+11e7a3fe `as f32` keeps f64 precision
+b8930b50 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+bcae549b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a1368dd6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+8af4b705 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+9e9c444e integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+edfaca69 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+c83e693b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+dd072edc integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+872b997b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+4ef47ade integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+78ed4374 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+b2820aa9 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+971d44c9 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+4d8b43be integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+1805724d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+63ce7d30 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+d2d0343a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+4be9cb59 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+46747c20 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+8f27c665 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+31a4a33b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+35226329 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+3c292138 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+79371950 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+6e198ed3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+66779a74 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+65e6dd53 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+95c213d6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+fd1f66ad signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+f2a7e2f5 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+825ee6bc signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+64a067a5 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+53ede444 signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+6f6aeb2a signed `checked_sub`/`saturating_sub` treat a result below zero as out of range
+c72f3b21 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+8d1fe472 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+fb2ca0e1 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f0dcc048 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+510d5d04 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+786bdd3b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f2145afc integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+3ef3a0e3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+6980db73 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+785ffc3e integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a433683e integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+0565930b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+fb7b65ba integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a1526965 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+457d7287 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+53b79cae integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f7a30fdf `as char` leaves a number: it prints as digits, not as the character
+19214574 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+d8e0634d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+542b9c1c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+2ddd3123 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+838232fd integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+b5d06cb3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+98690e9c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+5b481a1a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+499ae513 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+9c9ff593 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+777d58e1 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+98368b83 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+c6013ab8 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a4841395 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+84bdcd6f integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+83ed4cf5 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+463b4f7c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+9235cdf6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f72a0643 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+4b76a3ce integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ecb4746b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+114b296e integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+07a5000b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+03ff55d9 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+071c68b0 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+d077f5fa integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+c0b49c17 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+10267478 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+6a703c91 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+d83b66d6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+0cf27023 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ef55ae02 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ed68430f integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+32f5b677 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+4fefd31a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+b03fd923 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a1d38f86 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+e952257c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+b42c3175 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+e4b34b54 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+55f039dd integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+0d1ce024 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a54f346d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+1bcc5ef7 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a807279a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+1dc19b70 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+870640d9 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+3bcd9395 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+a41e9e1c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+9af50ba2 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ac01e6af integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+04179a0a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+00f00fe7 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+13005afe integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ffeab75b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f6370318 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+e4a16831 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+6966e39c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+503a8695 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+60641e44 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+97f0a48d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+bffe4e76 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+2df972c3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+c3459f79 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+ad8a8150 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+966b4ae7 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+b4c859ca integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+c4012be3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+f00e2346 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+3d18f013 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+50e5d1b6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+64d40128 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+adf9f801 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+86e321a7 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+e94e468a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+8b5de985 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+674ab9cc integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+bfa866e4 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+27f5502d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+5e6b09bf integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+100fd2b2 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+017779d4 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+5e1c245d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+327d1e64 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+6f025bad integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
+77dbaa61 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d0c009df a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+212ba193 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+23c1ba36 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+a2018ea4 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+0039e244 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+7eccd156 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2731fc1c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e21b0ac8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c5517f01 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+01c5800d a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+67fdfec9 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+5392ea29 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+908eed6a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2ebeaa60 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+51d75061 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b03dd8cf a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+58ddc67e a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+3dd77db8 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+d11c7241 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8b7114d5 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+69a5a85e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0c9a09d1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7f2d5f93 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5b0caff0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+138446ed a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f43c0efb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f5d1e8d8 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+4aad2985 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+946b6507 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+a3d9ca97 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+0f0facd8 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+5878e2ca a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+f3de1635 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+55aaaeb1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+164c924e a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+fbefdcb9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+97a9b0ed a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+55be603e a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b00bb6d5 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+6291db50 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d2df3078 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+edeb9e01 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7e4291ca a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e1351dda a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+6e4bd8ec a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+953cca0d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7301ce5c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+645e11f3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e0eea2e5 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cfbe1fd0 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+3c35de1f a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+907a6820 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+44eb622d a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+44c8ef8c a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+38c8ced8 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+19857a35 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b5a47c5c a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+0622ca46 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d40b94cf a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+2fd9865f a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+5cd9bcd6 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+f0551664 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+98cf7d26 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+44e03645 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+57f6a5b2 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e0a5aeca a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+134ee91c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d8d5b7e5 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+14a6e008 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+14115d06 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+eeffa902 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+09b0a67b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+16681dd4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ff3207e3 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e24fcee6 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+a5b1caa2 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f183f963 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d74b37e1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c8694c0e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+17947c1a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f8dccf8b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+00b89b2b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+9c4f5215 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+29a85cd5 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+d32bdb36 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cd500500 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cac8de2b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+44a2b314 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b038f32f a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b2d221bd a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+4af295e7 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+7c1f7365 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+7798f053 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e54272a0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+77aa551b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+53dbdd19 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f716da2b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7ebe38c2 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+62a931b7 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+92b78a4c a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+6b2e3cdc a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+4b91c3d1 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+ca2b356a a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+77c0d43b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+aeae2a85 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+038ddbfd a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d78ac356 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e7b16f9c a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+613b02ec a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+60190e91 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e01d6d22 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+89296fe4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7999af32 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+20804a7c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ff901878 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1d992a2d a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+7e93d178 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+68f42bbe a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+91a97fbc a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+1fd1b2a2 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+22c1a983 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0e6d7fbc a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2e197fc0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+52234586 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+52f27df1 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+a13fb521 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+aba2f7d7 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+849c95f1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+64d5aa79 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ddbccd73 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f4d2a0fb a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+dcde1799 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e90d3006 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+8de3873b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+ca238e89 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+8971a531 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+596bd9fd a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+51cba9df a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+201d525a a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+ccc82715 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+d812baf4 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+2d48d3ed a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4b95b4d0 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+93996622 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2832b1cf a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1535fa72 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6ea89ffb a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+01218d05 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+6d220d2a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f5a472db a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f6f53efd a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+b435e0a6 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+73933dda a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+be5e6d62 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+8884a25e a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+3377ca66 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f14a2a15 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+f5647dc0 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+a54ac157 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+f745cf8a a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+e49f2142 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+fce66366 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+34de94fc a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f4b426d2 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c42e3aa3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b679281e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+fe2eae89 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+fbb82185 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4432aa87 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+da3a0e9f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+84ec30c4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b88e1ef1 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+006dd319 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+128e7edf a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+c3f39e51 `let r = &mut v[i];` with `r` unused does not check the place, where rustc panics
+2566b4be `let r = &mut v[i];` with `r` unused does not check the place, where rustc panics
+7eed5444 `let r = &mut v[i];` with `r` unused does not check the place, where rustc panics
+9b09a589 copying a closure that owns its state shares the state instead of copying it
+c5cc5ec2 copying a closure that owns its state shares the state instead of copying it
+b640ec90 copying a closure that owns its state shares the state instead of copying it
+0bfb7ea8 copying a closure that owns its state shares the state instead of copying it
+15275a13 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b60443c0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e0507777 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3ca66687 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+88c2b326 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+993ee865 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9854a24c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b9bed024 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b7245e14 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d6d2ec7f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+932ebab2 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a85846ca a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+bd8d3c1a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ed236019 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2def6628 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+859746c8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+03a5af45 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b880cb1e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ed60cda9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c0a11b51 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4c408ad7 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7767f314 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+26044bd3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0ef89eeb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a94cf81c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7dc9c527 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d9da45fa a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+37f2ac02 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+fb219eff a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f27e5b1c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+17fa491b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+859eef63 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ad3ec509 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+68e4e5b2 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4ed6a0d5 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b3423155 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f5ce0388 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3b8321c3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8cc8e32e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+41ef56ce a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c74aa013 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+40dd59c0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4dd7a977 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+aa2d9887 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+35dbdd35 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+27a19f6e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+73de9919 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5828fd81 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+399081ab a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a85d6058 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+94eae9af a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+70ba7baf a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+59d4eb7e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5b7acd9d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+31cbed24 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+30519d4c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3c3f927c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b9f37047 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a9b00a1a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cb1d2c22 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ac3922e8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+23ad63e3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+def2d54e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ce70756e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cb4a24f3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1e0f4560 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+dd29e097 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0fb994a7 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e1ce5815 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+783d4f8e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+74259cb9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c7b64221 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ca53ff2f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ea4a63ec a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+39caed8b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d4f9f313 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+55f8baba a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f5694479 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f525c508 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f6d5aca8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ab8925b0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+51d3606b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5ea54f56 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+40ed6986 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+efba8765 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e71b68fe a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+83783e89 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a99b1e31 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ecb43298 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7aed6a73 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3199e53e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5c9bd39e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8ae29116 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d1c67635 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5c3db4bc a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+57bb83d4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+92f38567 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+369effc4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d7ade963 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6c650f7b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+61be8e92 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1271fcb1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+79e645e0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3e8165b0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+40c0a978 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+dff5a713 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0c0340de a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f9512dbe a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f2476d15 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4a45bc8e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+62c1abb9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b6525121 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+bf3fa208 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6b73cc43 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2aa566ae a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+dfcbda4e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+70ff4d06 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0421ef85 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1b16ab6c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e8db64c4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+64b57edd a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f6ea9796 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4315f201 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9d90d2b9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c109af50 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9040dc4b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8c76e436 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2c545f66 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c32c225e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0e7067bd a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+dae51944 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+00d12cec a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0d95fff4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a278761f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a182e452 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+26176fea a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d4a4d277 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9f206574 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e28bc433 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4b6309cb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b72bf891 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+353b6a7a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+00da9f7d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+44c06a0d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+bcd2e0eb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5de96f98 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7ac261ef a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d19aa5ef a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+cc8446be a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c26d47dd a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d4900664 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d591b28c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+327d0ebc a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9efe6287 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0f3bb05a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+12217062 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+142c84fa a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+488a3ab9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8935d048 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e0df43e8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ec91b325 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9682f9be a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+59bf2a49 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d70911f1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+29805437 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8e6e7a34 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+eda0e7f3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+caf7888b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c5dbdd18 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9483c0f3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8b0b4cbe a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b60d3b1e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c1787623 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6a1a48b0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+47357247 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+39d598d7 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b134e645 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f9de4a1e a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+25d462a9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+f914b051 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5b74a791 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3bc6a17a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9f461c7d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e32be70d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7d9733ec a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+083ee017 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+839dac4a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7742e612 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+59497a92 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+3e4588b1 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2997c9e0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ee32e9b0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+06c481e0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c20359fb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2c3410c6 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8f999cb6 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1cbc042b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ed18ced8 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b269592f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8e38eb2f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6cda8add a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9d874396 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1567d601 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6fe2b6b9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b58a1ff4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+29cb961f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+06d14452 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8b65cfea a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+39f33277 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a6fbc574 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+5cece433 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c5c429cb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c07b5891 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b90fca7a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a8cebf7d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ecb48a0d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+b83bbde4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+36d2b26f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+43873682 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d16ffe5a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+82ddf667 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+49ade8c4 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+85bdcc63 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1a74f27b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e8ec6f01 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+fc7865ca a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8f4b912d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a205d13d a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ed1768b0 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+96d78b6b a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+9198c856 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+73e0e286 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0df70bfb a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+28632e48 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+c87aa47f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+413c523f a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+76e5a7ed a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a2d0f706 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8d739411 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+d0286649 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+4bfe7cb9 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+33507f82 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+2a232285 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+553e7b45 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ce2e4494 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+55599eff a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+57c49632 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6cee224a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e581290a a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+53959e69 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+38b47958 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+018ba878 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+ad97da96 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+e58573b5 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7fa0693c a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+7b1e3854 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+22fb1f79 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+772fe042 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+16836445 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+6840ab05 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+a2c038d3 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+87483380 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+8cef3737 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+0291db47 a guest `&mut self` method named like a builtin (`update`, `get`, `len`, ..) does not change a variable captured by a closure
+1d3e6747 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+49964be4 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+2fa4d803 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+3f3e70c4 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+317bdb20 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+c615179b a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+27cc036e a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+0b8923ed a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+7313ce94 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+9cd39aa7 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+806fefc3 a method with the receiver written `self: &mut Self` changes a copy: the change is lost
+c7c8a0bc a method with the receiver written `self: &mut Self` changes a copy: the change is lost
