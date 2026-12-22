@@ -155,12 +155,66 @@ fn field(base: ExprIr, member: impl Into<String>) -> ExprIr {
     )
 }
 
+fn index_of(base: ExprIr, ix: ExprIr, span: Span) -> ExprIr {
+    let mut e = index(base, ix);
+    e.span = span;
+    e
+}
+
 fn index(base: ExprIr, ix: ExprIr) -> ExprIr {
     let span = base.span;
     mk(
         ExprKind::Index {
             base: Box::new(base),
             index: Box::new(ix),
+        },
+        span,
+    )
+}
+
+/// The intrinsic that checks `list[from..to]` as Rust slices it and gives the index in `list`
+/// of element `k` of the slice (`__hot_slice_at`: out of the slice panics, as `[k]` does) or
+/// of the slice's element `k` if it has one, else an index no list has (`__hot_slice_get`, for
+/// `.get_mut(k)`; `k` of -1 is its last element).
+pub(crate) const SLICE_AT: &str = "__hot_slice_at";
+pub(crate) const SLICE_GET: &str = "__hot_slice_get";
+
+/// `list[from..to]`: its parts, when `e` is a part of a list.
+fn slice_parts(e: &ExprIr) -> Option<(&ExprIr, Option<&ExprIr>, Option<&ExprIr>, bool)> {
+    match &strip_deref(e).kind {
+        ExprKind::Index { base, index } => match &index.kind {
+            ExprKind::Range {
+                from,
+                to,
+                inclusive,
+            } => Some((base, from.as_deref(), to.as_deref(), *inclusive)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The index in `list` of element `k` of `list[from..to]` (see [`SLICE_AT`]).
+fn slice_index(
+    intrinsic: &str,
+    list: &ExprIr,
+    from: Option<&ExprIr>,
+    to: Option<&ExprIr>,
+    inclusive: bool,
+    k: ExprIr,
+) -> ExprIr {
+    let span = k.span;
+    let len = call_method(list.clone(), "len", Vec::new());
+    mk(
+        ExprKind::Call {
+            func: Box::new(mk(ExprKind::Path(vec![intrinsic.to_string()]), span)),
+            args: vec![
+                from.cloned().unwrap_or_else(|| int(0, span)),
+                to.cloned().unwrap_or_else(|| len.clone()),
+                mk(ExprKind::Lit(LitIr::Bool(inclusive && to.is_some())), span),
+                len,
+                k,
+            ],
         },
         span,
     )
@@ -872,6 +926,31 @@ impl Rw {
             return None;
         }
         let r = self.expr(recv, env);
+        // `v[a..b].get_mut(k)`, `.first_mut()`, `.last_mut()`: the element of `v` there.
+        if let Some((list, from, to, inclusive)) = slice_parts(&r) {
+            if !is_place(list) {
+                return None;
+            }
+            let span = e.span;
+            let k = match (method.as_str(), args.as_slice()) {
+                ("get_mut", [i]) => self.expr(i, env),
+                ("first_mut", []) => int(0, span),
+                ("last_mut", []) => int(-1, span),
+                _ => return None,
+            };
+            let mut hoists = Vec::new();
+            let list = self.hoist(list, &mut hoists);
+            let ix = self.temp("ix");
+            hoists.push(let_stmt(
+                &ix,
+                slice_index(SLICE_GET, &list, from, to, inclusive, k),
+            ));
+            return Some((
+                hoists,
+                at(call_method(list.clone(), "get", vec![var(&ix, span)]), span),
+                index(list, var(&ix, span)),
+            ));
+        }
         if !is_place(&r) {
             return None;
         }
@@ -1190,10 +1269,22 @@ impl Rw {
                 base: Box::new(self.expr(base, env)),
                 member: member.clone(),
             },
-            ExprKind::Index { base, index } => ExprKind::Index {
-                base: Box::new(self.expr(base, env)),
-                index: Box::new(self.expr(index, env)),
-            },
+            ExprKind::Index { base, index } => {
+                let base = self.expr(base, env);
+                let index = self.expr(index, env);
+                // An element of a part of a list is the list's element: `v[a..b][k]` is
+                // `v[a + k]`, after Rust's checks of the range and of `k`.
+                if !matches!(index.kind, ExprKind::Range { .. }) {
+                    if let Some((list, from, to, inclusive)) = slice_parts(&base) {
+                        let ix = slice_index(SLICE_AT, list, from, to, inclusive, index.clone());
+                        return index_of(list.clone(), ix, span);
+                    }
+                }
+                ExprKind::Index {
+                    base: Box::new(base),
+                    index: Box::new(index),
+                }
+            }
             ExprKind::Ref(inner) => ExprKind::Ref(Box::new(self.expr(inner, env))),
             ExprKind::RefMut(inner) => ExprKind::RefMut(Box::new(self.expr(inner, env))),
             ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {

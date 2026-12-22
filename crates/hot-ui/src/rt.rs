@@ -282,6 +282,62 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     }
 }
 
+/// The index in a list of element `k` of its part `from..to` (see
+/// [`crate::compiler::alias::SLICE_AT`]), with Rust's checks and panic texts.
+fn slice_element<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
+    rt: &mut R,
+    strict: bool,
+    args: &[RtVal<B>],
+    span: Span,
+) -> EResult<RtVal<B>> {
+    let int = |i: usize| {
+        args.get(i)
+            .and_then(RtVal::as_hot)
+            .and_then(HotVal::int_value)
+    };
+    let inclusive = matches!(
+        args.get(2).and_then(RtVal::as_hot),
+        Some(HotVal::Bool(true))
+    );
+    let (Some(from), Some(to), Some(len), Some(k)) = (int(0), int(1), int(3), int(4)) else {
+        return rt.err(span, "a part of a list is indexed by integers");
+    };
+    if from < 0 || to < 0 {
+        return rt.err(span, "a range of indexes cannot be negative");
+    }
+    let end = to + i128::from(inclusive);
+    if from > len && to == len && !inclusive {
+        return rt.err(
+            span,
+            format!("range start index {from} out of range for slice of length {len}"),
+        );
+    }
+    if from > end {
+        return rt.err(
+            span,
+            format!("slice index starts at {from} but ends at {end}"),
+        );
+    }
+    if end > len {
+        return rt.err(
+            span,
+            format!("range end index {end} out of range for slice of length {len}"),
+        );
+    }
+    let n = end - from;
+    let k = if k == -1 && !strict { n - 1 } else { k };
+    if k < 0 || k >= n {
+        if strict {
+            return rt.err(
+                span,
+                format!("index out of bounds: the len is {n} but the index is {k}"),
+            );
+        }
+        return Ok(RtVal::Data(HotVal::Int(i64::MAX)));
+    }
+    Ok(RtVal::Data(int_val(from + k)))
+}
+
 /// `Some`, `Ok`, `String::new`, `f32::from` and the other std constructors; gives the
 /// arguments back when `segs` is not one of them.
 pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
@@ -291,6 +347,11 @@ pub(crate) fn eval_builtin_call<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     span: Span,
 ) -> EResult<Result<RtVal<B>, Vec<RtVal<B>>>> {
     let last = segs.last().map(String::as_str).unwrap_or("");
+    if segs.len() == 1
+        && (last == crate::compiler::alias::SLICE_AT || last == crate::compiler::alias::SLICE_GET)
+    {
+        return slice_element(rt, last == crate::compiler::alias::SLICE_AT, &args, span).map(Ok);
+    }
     // Built-in constructors & std helpers.
     if (segs.len() == 1 && last == "Some")
         || (segs.len() == 2 && segs[0] == "Option" && last == "Some")

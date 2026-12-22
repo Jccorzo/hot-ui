@@ -2414,7 +2414,9 @@ impl<'c, 'a> Gen<'c, 'a> {
             g.capture_shared.push(shared);
             // A capture of a local that is a place when its call gave one: in a cell, the
             // enclosing frame's when it is a place, else a copy of the closure's own.
-            let maybe = self.maybe_places.contains(parent_slot) && self.is_cell(*parent_slot);
+            // (Not in a cell, the closure only reads it or binds it: the checks of
+            // `Gen::fail_if_place` still follow it.)
+            let maybe = self.maybe_places.contains(parent_slot);
             g.capture_maybe.push(maybe);
             if maybe {
                 g.maybe_places.push(slot);
