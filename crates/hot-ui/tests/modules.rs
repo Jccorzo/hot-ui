@@ -422,3 +422,42 @@ pub fn strings() -> String { let mut s = String::from("a"); let mut c = || s.pus
         upsert(&mut e, "shapes", without);
     }
 }
+
+/// A method whose receiver is behind a pointer does not run: the call says why, by its form.
+#[test]
+fn a_receiver_behind_a_pointer_is_refused() {
+    for form in [
+        "Box<Self>",
+        "Rc<Self>",
+        "std::sync::Arc<Self>",
+        "Pin<&mut Self>",
+        "&Rc<Self>",
+        "Box<Z>",
+    ] {
+        let src = format!(
+            "pub struct Z {{ pub n: i64 }}\nimpl Z {{\n    pub fn a(self: {form}) -> i64 {{ 1 }}\n}}\n\
+             pub fn f() -> i64 {{ let z = Z {{ n: 1 }}; z.a() }}"
+        );
+        let e = engine(&[("m", &src)]);
+        let d = fails_data(&e, "m", "f");
+        let said = d.message.replace(' ', "");
+        let want = format!("`self:{}`", form.replace(' ', ""));
+        assert!(said.contains("`Z::a`cannotrunhere"), "{form}: {d}");
+        assert!(said.contains(&want), "{form}: {d}");
+    }
+}
+
+/// What a subtraction from an empty list's length says.
+#[test]
+fn a_length_that_goes_below_zero_is_a_diagnostic() {
+    let e = engine(&[(
+        "m",
+        "pub fn f() -> i64 { let v: Vec<i64> = vec![]; let mut t = 0; for _ in 0..v.len() - 1 { t += 1; } t }\n\
+         pub fn g() -> i64 { let v: Vec<i64> = vec![]; let n = v.iter().count(); (|| n - 1)() as i64 }",
+    )]);
+    for f in ["f", "g"] {
+        let d = fails_data(&e, "m", f);
+        assert!(d.message.contains("subtraction from a length"), "{f}: {d}");
+        assert!(d.message.contains("saturating_sub"), "{f}: {d}");
+    }
+}

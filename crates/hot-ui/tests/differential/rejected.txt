@@ -1,30 +1,38 @@
 # Cases rustc rejected at the last regeneration, by first error.
-# generated 24704, kept 16702, rejected 8002
-# feasible dimension pairs 11021, uncovered by kept cases 384
-# uncovered: target=local op=OptOpt.none
-# uncovered: target=local op=Vec.extend
+# generated 26116, kept 17874, rejected 8242
+# feasible dimension pairs 11333, uncovered by kept cases 410
 # uncovered: target=field ctx=closure_sib
 # uncovered: target=nested ctx=closure_sib
-# uncovered: target=vec_const op=VecS.elem
+# uncovered: target=vec_const op=Float.add
+# uncovered: target=vec_const ctx=move_twice
+# uncovered: target=vec_struct op=Enm.switch
 # uncovered: target=vec_struct ctx=closure_sib
 # uncovered: target=tuple ctx=closure_sib
-# uncovered: binder=direct op=Vec.to_slice
-# uncovered: binder=outside op=Strct.rebind
-# uncovered: binder=rebind op=Strct.call_feed_local
-# uncovered: binder=fn_param op=Vec.index
-# uncovered: binder=fn_param op=Strct.call_feed_local
-# uncovered: binder=fn_param op=Vec.extend
+# uncovered: target=slice_from op=Bag.chain
+# uncovered: binder=direct op=Strct.method_ret
+# uncovered: binder=direct op=Vec.extend
+# uncovered: binder=outside op=Vec.rebind
+# uncovered: binder=rebind op=Vec.assign
+# uncovered: binder=rebind op=Opt.none
+# uncovered: binder=fn_param op=Opt.some
+# uncovered: binder=fn_param op=Vec.slice_helper
+# uncovered: binder=fn_param op=Strct.call_typed_self
 # uncovered: binder=fn_param ctx=closure_sib
 # uncovered: binder=fn_param2 op=Vec.sort
-# uncovered: binder=fn_param2 op=Vec.helper
-# uncovered: binder=fn_param2 op=Strct.method
+# uncovered: binder=fn_param2 op=Vec.insert
+# uncovered: binder=fn_param2 op=Strct.call_by_self
+# uncovered: binder=fn_param2 op=Strct.call_ufcs
+# uncovered: binder=fn_param2 op=Strct.call_make
 # uncovered: binder=fn_param2 op=Strct.call_grow_nested
-# uncovered: binder=fn_param2 op=Strct.call_typed_self
+# uncovered: binder=fn_param2 op=Enm.switch
+# uncovered: binder=fn_param2 op=Vec.slice_pat
 # uncovered: binder=fn_param2 ctx=closure_sib
-# uncovered: binder=closure_typed op=Int.add
-# uncovered: binder=closure_typed op=Strct.call_try
-# uncovered: binder=closure_apply op=Int.side_rhs
-# uncovered: binder=closure_apply ctx=move_twice
+# uncovered: binder=closure_typed op=Int.side_rhs
+# uncovered: binder=closure_typed op=Int.rebind
+# uncovered: binder=closure_typed op=Opt.take
+# uncovered: binder=closure_typed op=Enm.match
+# uncovered: binder=closure_typed ctx=move_twice
+# uncovered: binder=closure_apply op=Strct.call_by_self
 # uncovered: binder=closure_untyped op=Int.assign
 # uncovered: binder=closure_untyped op=Int.add
 # uncovered: binder=closure_untyped op=Int.read_write
@@ -39,6 +47,7 @@
 # uncovered: binder=closure_untyped op=Vec.insert
 # uncovered: binder=closure_untyped op=Vec.index
 # uncovered: binder=closure_untyped op=Vec.assign
+# uncovered: binder=closure_untyped op=Vec.helper
 # uncovered: binder=closure_untyped op=Vec.take
 # uncovered: binder=closure_untyped op=Vec.retain
 # uncovered: binder=closure_untyped op=Vec.derive
@@ -49,7 +58,6 @@
 # uncovered: binder=closure_untyped op=Str.insert
 # uncovered: binder=closure_untyped op=Str.add
 # uncovered: binder=closure_untyped op=Str.assign
-# uncovered: binder=closure_untyped op=Str.helper
 # uncovered: binder=closure_untyped op=Str.side_rhs
 # uncovered: binder=closure_untyped op=Str.rebind
 # uncovered: binder=closure_untyped op=Str.sibling
@@ -153,111 +161,124 @@
 # uncovered: binder=closure_untyped op=Bag.last
 # uncovered: binder=closure_untyped op=Bag.iter
 # uncovered: binder=closure_untyped op=Bag.update
-# uncovered: binder=closure_untyped ctx=for_each
-# uncovered: binder=closure_untyped ctx=closure_sib
 # uncovered: binder=closure_untyped exit=continue
 # uncovered: binder=closure_untyped exit=continue_label
 # uncovered: binder=closure_untyped intf=value_call
-# uncovered: binder=for_iter_mut op=Int.reborrow
+# uncovered: binder=for_iter_mut op=Strct.call_typed_self
 # uncovered: binder=for_iter_mut ctx=move_twice
+# uncovered: binder=for_mut_ref op=Strct.call_ref_self
 # uncovered: binder=for_mut_ref ctx=move_twice
-# uncovered: binder=for_enumerate op=Int.side_rhs
-# uncovered: binder=for_enumerate op=Int.take
+# uncovered: binder=for_enumerate op=Strct.take
+# uncovered: binder=for_enumerate op=Strct.call_assoc
 # uncovered: binder=for_enumerate ctx=move_twice
 # uncovered: binder=for_enumerate ctx=closure_sib
-# uncovered: binder=for_slice op=Int.derive
-# uncovered: binder=for_slice op=Int.take
+# uncovered: binder=for_slice op=Strct.call_feed_local
 # uncovered: binder=for_slice ctx=move_twice
-# uncovered: binder=get_mut op=Strct.helper
+# uncovered: binder=get_mut op=Int.read_write
 # uncovered: binder=get_mut ctx=move_twice
-# uncovered: binder=first_mut op=Int.assign
-# uncovered: binder=first_mut op=Strct.call_ref_self
+# uncovered: binder=first_mut op=Strct.take
 # uncovered: binder=first_mut ctx=move_twice
-# uncovered: binder=first_mut ctx=closure_sib
-# uncovered: binder=last_mut op=Int.read_write
-# uncovered: binder=last_mut op=Int.closure
+# uncovered: binder=last_mut op=Int.replace
+# uncovered: binder=last_mut op=Strct.method_opt
 # uncovered: binder=last_mut ctx=move_twice
 # uncovered: binder=last_mut ctx=closure_sib
-# uncovered: binder=unwrap_get_mut op=Strct.call_feed
-# uncovered: binder=as_mut op=Int.closure
-# uncovered: binder=as_mut ctx=move_twice
-# uncovered: binder=ref_mut ctx=move_twice
-# uncovered: binder=match_opt op=Strct.method_ret
+# uncovered: binder=if_let_some ctx=move_twice
+# uncovered: binder=ref_mut op=Strct.call_combo
+# uncovered: binder=match_opt op=Strct.call_absorb
 # uncovered: binder=match_opt ctx=closure_sib
-# uncovered: binder=match_struct op=Opt.none
+# uncovered: binder=match_struct op=Int.swap
+# uncovered: binder=match_struct op=Vec.from_slice
 # uncovered: binder=match_struct ctx=move_twice
+# uncovered: binder=match_struct ctx=closure_sib
+# uncovered: binder=let_ref_mut_struct op=Int.replace
 # uncovered: binder=let_ref_mut_struct ctx=move_twice
+# uncovered: binder=let_ref_mut_struct ctx=closure_sib
 # uncovered: binder=for_from ctx=move_twice
+# uncovered: binder=for_from ctx=closure_sib
+# uncovered: binder=slice_last_mut op=Int.helper
 # uncovered: binder=slice_last_mut ctx=move_twice
 # uncovered: binder=get_or_insert ctx=closure_sib
 # uncovered: binder=while_let_last ctx=move_twice
+# uncovered: binder=while_let_last ctx=closure_sib
+# uncovered: binder=while_let_opt ctx=move_twice
 # uncovered: binder=while_let_get ctx=move_twice
 # uncovered: binder=let_else_get ctx=move_twice
-# uncovered: binder=let_else_opt ctx=closure_sib
 # uncovered: binder=some_some ctx=move_twice
 # uncovered: binder=some_struct ctx=move_twice
 # uncovered: binder=some_struct_ref_mut ctx=move_twice
 # uncovered: binder=slice_pat_first ctx=move_twice
 # uncovered: binder=slice_pat_last ctx=move_twice
+# uncovered: binder=slice_pat_last ctx=closure_sib
 # uncovered: binder=match_slice ctx=move_twice
 # uncovered: binder=enum_int ctx=move_twice
 # uncovered: binder=enum_vec ctx=move_twice
 # uncovered: binder=nested_struct ctx=move_twice
+# uncovered: binder=for_struct ctx=move_twice
+# uncovered: binder=for_struct_ref op=Int.swap
+# uncovered: binder=for_struct_ref ctx=move_twice
+# uncovered: binder=for_struct_enum ctx=move_twice
 # uncovered: op=Int.assign ctx=move_twice
 # uncovered: op=Int.add ctx=move_twice
+# uncovered: op=Int.add ctx=closure_sib
+# uncovered: op=Int.read_write ctx=move_twice
 # uncovered: op=Int.side_rhs ctx=move_twice
 # uncovered: op=Int.side_rhs ctx=closure_sib
 # uncovered: op=Int.derive ctx=closure_sib
 # uncovered: op=Int.helper ctx=move_twice
-# uncovered: op=Int.closure ctx=move_twice
-# uncovered: op=Int.closure ctx=closure_sib
 # uncovered: op=Int.rebind ctx=move_twice
 # uncovered: op=Int.replace ctx=closure_sib
 # uncovered: op=Int.swap ctx=closure_sib
 # uncovered: op=Int.take ctx=move_twice
 # uncovered: op=Int.take ctx=closure_sib
 # uncovered: op=Vec.push ctx=closure_sib
-# uncovered: op=Vec.sort ctx=closure_sib
+# uncovered: op=Vec.clear ctx=move_twice
+# uncovered: op=Vec.sort ctx=move_twice
 # uncovered: op=Vec.insert ctx=move_twice
-# uncovered: op=Vec.insert ctx=closure_sib
-# uncovered: op=Vec.index ctx=closure_sib
+# uncovered: op=Vec.index ctx=move_twice
 # uncovered: op=Vec.assign ctx=move_twice
 # uncovered: op=Vec.assign ctx=closure_sib
+# uncovered: op=Vec.assign intf=shadow_root
 # uncovered: op=Vec.helper ctx=move_twice
-# uncovered: op=Vec.closure ctx=move_twice
 # uncovered: op=Vec.take ctx=move_twice
 # uncovered: op=Vec.take ctx=closure_sib
-# uncovered: op=Vec.retain ctx=closure_sib
+# uncovered: op=Vec.retain ctx=move_twice
 # uncovered: op=Vec.derive ctx=closure_sib
 # uncovered: op=Vec.rebind ctx=move_twice
-# uncovered: op=Str.push_str ctx=closure_sib
+# uncovered: op=Vec.rebind ctx=closure_sib
+# uncovered: op=Vec.sibling ctx=move_twice
+# uncovered: op=Vec.sibling ctx=closure_sib
+# uncovered: op=Str.clear ctx=move_twice
+# uncovered: op=Str.clear ctx=closure_sib
 # uncovered: op=Str.insert ctx=move_twice
-# uncovered: op=Str.insert ctx=closure_sib
-# uncovered: op=Str.add ctx=closure_sib
+# uncovered: op=Str.add ctx=move_twice
+# uncovered: op=Str.assign ctx=move_twice
 # uncovered: op=Str.assign ctx=closure_sib
 # uncovered: op=Str.helper ctx=move_twice
+# uncovered: op=Str.replace ctx=move_twice
+# uncovered: op=Str.replace ctx=closure_sib
 # uncovered: op=Str.side_rhs ctx=move_twice
 # uncovered: op=Str.side_rhs ctx=closure_sib
-# uncovered: op=Str.side_rhs exit=break_value
 # uncovered: op=Str.rebind ctx=move_twice
 # uncovered: op=Str.sibling ctx=move_twice
 # uncovered: op=Str.sibling ctx=closure_sib
-# uncovered: op=Opt.none ctx=move_twice
+# uncovered: op=Opt.none ctx=closure_sib
 # uncovered: op=Opt.some ctx=move_twice
 # uncovered: op=Opt.some ctx=closure_sib
-# uncovered: op=Opt.map ctx=move_twice
-# uncovered: op=Opt.if_let ctx=closure_sib
+# uncovered: op=Opt.inner ctx=move_twice
+# uncovered: op=Opt.if_let ctx=move_twice
 # uncovered: op=Strct.field ctx=move_twice
 # uncovered: op=Strct.field ctx=closure_sib
-# uncovered: op=Strct.push ctx=closure_sib
 # uncovered: op=Strct.method ctx=move_twice
-# uncovered: op=Strct.take ctx=move_twice
+# uncovered: op=Strct.helper ctx=move_twice
+# uncovered: op=Strct.helper ctx=closure_sib
 # uncovered: op=Strct.take ctx=closure_sib
 # uncovered: op=Strct.inner ctx=move_twice
 # uncovered: op=Strct.rebind ctx=move_twice
+# uncovered: op=Vec.elem_helper ctx=move_twice
 # uncovered: op=Vec.elem_helper ctx=closure_sib
-# uncovered: op=Vec.elem_assign ctx=move_twice
+# uncovered: op=Vec.elem_assign ctx=closure_sib
 # uncovered: op=Vec.from_slice ctx=move_twice
+# uncovered: op=Vec.from_slice ctx=closure_sib
 # uncovered: op=Vec.to_slice ctx=move_twice
 # uncovered: op=Vec.to_slice ctx=closure_sib
 # uncovered: op=Vec.slice_helper ctx=move_twice
@@ -266,18 +287,20 @@
 # uncovered: op=Opt.replace ctx=move_twice
 # uncovered: op=Opt.replace ctx=closure_sib
 # uncovered: op=Opt.insert intf=value_call
-# uncovered: op=Opt.get_or_insert ctx=move_twice
+# uncovered: op=Opt.get_or_insert ctx=closure_sib
+# uncovered: op=Opt.refill ctx=closure_sib
 # uncovered: op=Opt.filled_helper ctx=move_twice
 # uncovered: op=Strct.method_ret ctx=move_twice
 # uncovered: op=Strct.method_ret ctx=closure_sib
+# uncovered: op=Strct.method_opt ctx=move_twice
+# uncovered: op=Strct.method_opt ctx=closure_sib
+# uncovered: op=Strct.field_take ctx=move_twice
 # uncovered: op=Strct.field_take ctx=closure_sib
+# uncovered: op=Strct.call_combo ctx=move_twice
 # uncovered: op=Strct.call_combo ctx=closure_sib
 # uncovered: op=Strct.call_absorb ctx=move_twice
 # uncovered: op=Strct.call_absorb ctx=closure_sib
-# uncovered: op=Strct.call_feed ctx=move_twice
 # uncovered: op=Strct.call_feed ctx=closure_sib
-# uncovered: op=Strct.call_feed_local ctx=move_twice
-# uncovered: op=Strct.call_feed_local ctx=closure_sib
 # uncovered: op=Strct.call_try ctx=move_twice
 # uncovered: op=Strct.call_try ctx=closure_sib
 # uncovered: op=Strct.call_ref_self ctx=move_twice
@@ -286,140 +309,143 @@
 # uncovered: op=Strct.call_by_self ctx=closure_sib
 # uncovered: op=Strct.call_assoc ctx=move_twice
 # uncovered: op=Strct.call_ufcs ctx=move_twice
+# uncovered: op=Strct.call_make ctx=move_twice
+# uncovered: op=Strct.call_arg_self ctx=move_twice
 # uncovered: op=Strct.call_arg_self ctx=closure_sib
 # uncovered: op=Strct.call_grow_nested ctx=move_twice
 # uncovered: op=Strct.call_grow_nested ctx=closure_sib
-# uncovered: op=Float.assign ctx=closure_sib
-# uncovered: op=Float.assign intf=shadow_root
-# uncovered: op=Float.add ctx=move_twice
+# uncovered: op=Float.assign ctx=move_twice
+# uncovered: op=Float.assign exit=break_label
+# uncovered: op=Float.add ctx=closure_sib
 # uncovered: op=Float.mul ctx=closure_sib
+# uncovered: op=Float.mul exit=continue
 # uncovered: op=Float.compare ctx=move_twice
+# uncovered: op=Float.compare ctx=closure_sib
+# uncovered: op=Float.compare intf=none
 # uncovered: op=Float.method ctx=closure_sib
-# uncovered: op=Float.helper ctx=move_twice
-# uncovered: op=Float.helper exit=continue_label
-# uncovered: op=Float.closure ctx=closure_sib
 # uncovered: op=Float.rebind ctx=move_twice
 # uncovered: op=Float.rebind ctx=closure_sib
-# uncovered: op=Float.rebind exit=continue
 # uncovered: op=Float.swap ctx=closure_sib
-# uncovered: op=Float.take ctx=move_twice
 # uncovered: op=Float.take ctx=closure_sib
+# uncovered: op=OptS.none ctx=move_twice
 # uncovered: op=OptS.none ctx=closure_sib
 # uncovered: op=OptS.if_let ctx=closure_sib
-# uncovered: op=OptS.method ctx=move_twice
+# uncovered: op=OptS.method ctx=closure_sib
 # uncovered: op=OptS.fill ctx=closure_sib
-# uncovered: op=OptS.insert ctx=move_twice
 # uncovered: op=OptS.take ctx=closure_sib
-# uncovered: op=OptS.fields ctx=move_twice
+# uncovered: op=OptS.fields ctx=closure_sib
 # uncovered: op=OptS.inner_opt ctx=closure_sib
-# uncovered: op=OptOpt.none ctx=move_twice
 # uncovered: op=OptOpt.none ctx=closure_sib
 # uncovered: op=OptOpt.inner ctx=move_twice
-# uncovered: op=OptOpt.clear_inner ctx=move_twice
+# uncovered: op=OptOpt.inner exit=continue
 # uncovered: op=OptOpt.take_inner ctx=closure_sib
-# uncovered: op=OptOpt.take_inner exit=fall
 # uncovered: op=OptOpt.match ctx=closure_sib
+# uncovered: op=VecS.push ctx=move_twice
+# uncovered: op=VecS.push ctx=closure_sib
 # uncovered: op=VecS.elem ctx=closure_sib
-# uncovered: op=VecS.elem ctx=move_sib
 # uncovered: op=VecS.elem_method ctx=closure_sib
+# uncovered: op=VecS.elem_method intf=shadow_after
 # uncovered: op=VecS.each ctx=closure_sib
-# uncovered: op=VecS.retain ctx=closure_sib
+# uncovered: op=VecS.each intf=shadow_closure_param
+# uncovered: op=VecS.retain ctx=move_twice
+# uncovered: op=VecS.sort ctx=move_twice
+# uncovered: op=VecS.sort ctx=closure_sib
 # uncovered: op=VecS.swap ctx=closure_sib
 # uncovered: op=VecS.drain_pop ctx=closure_sib
-# uncovered: op=VecS.last ctx=while_loop
-# uncovered: op=VecS.absorb ctx=move_twice
-# uncovered: op=VecS.absorb ctx=closure_sib
-# uncovered: op=Enm.assign ctx=closure_sib
-# uncovered: op=Enm.inner ctx=move_twice
+# uncovered: op=VecS.last ctx=closure_sib
+# uncovered: op=Enm.assign ctx=move_twice
+# uncovered: op=Enm.inner ctx=closure_sib
 # uncovered: op=Enm.match ctx=closure_sib
 # uncovered: op=Enm.switch ctx=move_twice
+# uncovered: op=Enm.switch ctx=closure_sib
+# uncovered: op=Vec.len_pop ctx=move_twice
 # uncovered: op=Vec.len_pop ctx=closure_sib
 # uncovered: op=Vec.extend ctx=move_twice
 # uncovered: op=Vec.extend ctx=closure_sib
-# uncovered: op=Vec.truncate ctx=move_twice
-# uncovered: op=Vec.truncate ctx=closure_sib
+# uncovered: op=Vec.remove ctx=move_twice
 # uncovered: op=Vec.remove ctx=closure_sib
+# uncovered: op=Vec.swap_elems ctx=move_twice
 # uncovered: op=Vec.slice_pat ctx=move_twice
+# uncovered: op=Vec.slice_pat ctx=closure_sib
 # uncovered: op=Str.pop ctx=move_twice
 # uncovered: op=Str.pop ctx=closure_sib
 # uncovered: op=Str.compare ctx=move_twice
 # uncovered: op=Str.compare ctx=closure_sib
 # uncovered: op=Str.truncate ctx=move_twice
 # uncovered: op=Str.truncate ctx=closure_sib
-# uncovered: op=Str.truncate intf=none
+# uncovered: op=Bag.insert ctx=move_twice
+# uncovered: op=Bag.insert ctx=closure_sib
 # uncovered: op=Bag.get_or_insert ctx=move_twice
-# uncovered: op=Bag.get_or_insert ctx=closure_sib
 # uncovered: op=Bag.take ctx=move_twice
 # uncovered: op=Bag.take ctx=closure_sib
-# uncovered: op=Bag.take exit=break_label
-# uncovered: op=Bag.replace ctx=straight
-# uncovered: op=Bag.replace ctx=move_twice
 # uncovered: op=Bag.replace ctx=closure_sib
-# uncovered: op=Bag.push ctx=move_twice
 # uncovered: op=Bag.push ctx=closure_sib
 # uncovered: op=Bag.pop ctx=closure_sib
 # uncovered: op=Bag.clear ctx=move_twice
 # uncovered: op=Bag.clear ctx=closure_sib
-# uncovered: op=Bag.sort ctx=closure_sib
+# uncovered: op=Bag.sort ctx=move_twice
 # uncovered: op=Bag.len ctx=closure_sib
+# uncovered: op=Bag.len exit=break
 # uncovered: op=Bag.swap ctx=move_twice
+# uncovered: op=Bag.swap ctx=closure_sib
 # uncovered: op=Bag.remove ctx=closure_sib
-# uncovered: op=Bag.remove exit=break
 # uncovered: op=Bag.retain ctx=move_twice
 # uncovered: op=Bag.retain ctx=closure_sib
-# uncovered: op=Bag.first_map ctx=move_twice
 # uncovered: op=Bag.first_map ctx=closure_sib
 # uncovered: op=Bag.unwrap ctx=move_twice
 # uncovered: op=Bag.unwrap ctx=closure_sib
-# uncovered: op=Bag.unwrap intf=value_call
+# uncovered: op=Bag.inner_push ctx=move_twice
+# uncovered: op=Bag.inner_push ctx=closure_sib
+# uncovered: op=Bag.inner_push intf=shadow_root
 # uncovered: op=Strct.call_typed_self ctx=move_twice
 # uncovered: op=Strct.call_typed_self ctx=closure_sib
-# uncovered: op=Bag.chain ctx=move_twice
-# uncovered: op=Bag.count ctx=move_twice
+# uncovered: op=Bag.chain ctx=closure_sib
 # uncovered: op=Bag.count ctx=closure_sib
-# uncovered: op=Bag.count intf=shadow_after
 # uncovered: op=Bag.get ctx=closure_sib
 # uncovered: op=Bag.last ctx=closure_sib
-# uncovered: op=Bag.iter ctx=move_twice
+# uncovered: op=Bag.last intf=shadow_closure_param
 # uncovered: op=Bag.iter ctx=closure_sib
-# uncovered: op=Bag.update ctx=move_twice
-# uncovered: op=Bag.update ctx=closure_sib
-# uncovered: ctx=closure_sib intf=value_call
+# uncovered: ctx=closure_sib exit=break_value
+# uncovered: ctx=closure_sib exit=break_block
+# uncovered: ctx=closure_sib intf=shadow_after
+# uncovered: ctx=closure_sib intf=shadow_pattern
+# uncovered: ctx=closure_sib intf=shadow_closure_param
+# uncovered: ctx=closure_sib intf=shadow_loop_var
   2179 error[E0499]: cannot borrow `_` as mutable more than once at a time: second mutable borrow occurs here
-  1415 error[E0382]: use of moved value: `_`: value used here after move
-  1004 error[E0282]: type annotations needed
-   865 error[E0503]: cannot use `_` because it was mutably borrowed: use of borrowed `_`
+  1548 error[E0382]: use of moved value: `_`: value used here after move
+   997 error[E0282]: type annotations needed
+   933 error[E0503]: cannot use `_` because it was mutably borrowed: use of borrowed `_`
    631 error[E0502]: cannot borrow `_` as immutable because it is also borrowed as mutable: immutable borrow occurs here
-   456 error[E0382]: borrow of moved value: `_`: value borrowed here after move
-   248 error[E0506]: cannot assign to `_` because it is borrowed: `_` is assigned to here but it was already borrowed
+   487 error[E0382]: borrow of moved value: `_`: value borrowed here after move
+   252 error[E0506]: cannot assign to `_` because it is borrowed: `_` is assigned to here but it was already borrowed
    179 error[E0502]: cannot borrow `_` as mutable because it is also borrowed as immutable: mutable borrow occurs here
    170 error[E0596]: cannot borrow `_` as mutable, as it is not declared as mutable: cannot borrow as mutable
    110 error[E0384]: cannot assign twice to immutable variable `_`: cannot assign twice to immutable variable
     83 error[E0277]: the trait bound `_` is not satisfied: the trait `_` is not implemented for `_`
-    55 error[E0282]: type annotations needed for `_`
-    54 error[E0614]: type `_` cannot be dereferenced: can't be dereferenced
+    57 error[E0614]: type `_` cannot be dereferenced: can't be dereferenced
+    52 error[E0282]: type annotations needed for `_`
     48 error[E0501]: cannot borrow `_` as mutable because previous closure requires unique access: second borrow occurs here
-    41 error[E0382]: borrow of partially moved value: `_`: value borrowed here after partial move
+    47 error[E0382]: borrow of partially moved value: `_`: value borrowed here after partial move
+    44 error[E0308]: mismatched types: expected `_`, found `_`
     39 error[E0594]: cannot assign to `_`, as it is not declared as mutable: cannot assign
-    38 error[E0308]: mismatched types: expected `_`, found `_`
     37 error[E0501]: cannot borrow `_` as immutable because previous closure requires unique access: second borrow occurs here
     34 error[E0608]: cannot index into a value of type `_`
     33 error[E0505]: cannot move out of `_` because it is borrowed: move out of `_` occurs here
     33 error[E0596]: cannot borrow `_` as mutable, as it is not declared as mutable: not mutable
     32 error[E0500]: closure requires unique access to `_` but it is already borrowed: closure construction occurs here
-    27 error[E0382]: use of moved value: `_`: value moved here, in previous iteration of loop
     23 error[E0369]: cannot subtract `_` from `_`
+    22 error[E0382]: use of moved value: `_`: value moved here, in previous iteration of loop
     21 error[E0369]: cannot add `_` to `_`
     19 error[E0369]: cannot calculate the remainder of `_` divided by `_`
     14 error[E0599]: no method named `_` found for type `_` in the current scope: method not found in `_`
     13 error[E0277]: can't compare `_` with `_`: no implementation for `_`
     12 error[E0369]: cannot multiply `_` by `_`
+    12 error[E0599]: no method named `_` found for mutable reference `_` in the current scope: method not found in `_`
     12 error[E0609]: no field `_` on type `_`: unknown field
-    11 error[E0599]: no method named `_` found for mutable reference `_` in the current scope: method not found in `_`
+    11 error[E0382]: use of moved value: `_`
      9 error[E0382]: use of moved value: `_`: value moved into closure here, in previous iteration of loop
-     8 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: move occurs because `_` has type `_`, which does not implement the `_` trait
-     7 error[E0382]: use of moved value: `_`
      7 error[E0599]: no method named `_` found for type `_` in the current scope
+     6 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: move occurs because `_` has type `_`, which does not implement the `_` trait
      5 error[E0599]: no method named `_` found for enum `_` in the current scope: method not found in `_`
      4 error: leading `_` is not supported: unexpected `_`
      4 error[E0507]: cannot move out of `_` which is behind a mutable reference: move occurs because `_` has type `_`, which does not implement the `_` trait
@@ -434,3 +460,4 @@
      1 error[E0277]: cannot add `_` to `_`: no implementation for `_`
      1 error[E0277]: cannot multiply `_` by `_`: no implementation for `_`
      1 error[E0277]: the type `_` cannot be indexed by `_`: string indices are ranges of `_`
+     1 error[E0507]: cannot move out of `_`, a captured variable in an `_` closure: `_` is moved here

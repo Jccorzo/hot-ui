@@ -651,11 +651,12 @@ fn split(pat: &PatIr, base: &ExprIr, all: bool, binds: &mut Binds) -> Result<Pat
                 let ix = match rest {
                     Some(r) if i > r => {
                         let from_end = (ps.len() - i) as i64;
+                        // (Added, not subtracted: the pattern may not match.)
                         mk(
                             ExprKind::Binary {
-                                op: BinOp::Sub,
+                                op: BinOp::Add,
                                 lhs: Box::new(call_method(base.clone(), "len", Vec::new())),
-                                rhs: Box::new(int(from_end, base.span)),
+                                rhs: Box::new(int(-from_end, base.span)),
                             },
                             base.span,
                         )
@@ -837,7 +838,7 @@ impl Rw<'_> {
             ExprKind::Path(p) if p.len() == 1 => (iter, false),
             _ => return None,
         };
-        if enumerate != matches!(pat, PatIr::Tuple(_)) {
+        if enumerate && !matches!(pat, PatIr::Tuple(ps) if ps.len() == 2) {
             return None;
         }
         while let ExprKind::Unary {
@@ -1509,9 +1510,9 @@ impl Rw<'_> {
             ("last_mut", []) => {
                 let last = mk(
                     ExprKind::Binary {
-                        op: BinOp::Sub,
+                        op: BinOp::Add,
                         lhs: Box::new(call_method(r.clone(), "len", Vec::new())),
-                        rhs: Box::new(int(1, span)),
+                        rhs: Box::new(int(-1, span)),
                     },
                     span,
                 );
@@ -1773,6 +1774,17 @@ impl Rw<'_> {
             },
             ExprKind::Call { func, args } => {
                 if let ExprKind::Path(p) = &func.kind {
+                    if p.len() == 1 && p[0] == crate::ir::INT_TYPE {
+                        let name = args[0].as_var().and_then(|n| env.get(n));
+                        return match name.map(|a| &a.place) {
+                            None => e.clone(),
+                            Some(p) if p.as_var().is_some() => {
+                                let (func, args) = (func.clone(), vec![p.clone(), args[1].clone()]);
+                                mk(ExprKind::Call { func, args }, span)
+                            }
+                            Some(_) => mk(ExprKind::Tuple(Vec::new()), span),
+                        };
+                    }
                     if let Some(which) = mem_fn(p) {
                         return self.mem_call(which, args, env, span);
                     }
@@ -2280,22 +2292,27 @@ impl Rw<'_> {
                 };
                 let (mut inner, out_pat) = self.scope(env, pat, strip_ref_mut(pat), Vec::new());
                 if by_mut {
-                    let item = match pat {
+                    // `(i, x)` of `.enumerate()`, or the element's own pattern.
+                    let counted = matches!(&iter.kind, ExprKind::MethodCall { method, .. }
+                        if method == "enumerate");
+                    let (count, item) = match pat {
+                        PatIr::Tuple(ps) if counted && ps.len() == 2 => (Some(&ps[0]), &ps[1]),
+                        _ => (None, pat),
+                    };
+                    let mut names = BTreeSet::new();
+                    item.bound_names(&mut names);
+                    let name = match item {
                         PatIr::Ident { name, sub: None } => Some(name),
-                        PatIr::Tuple(ps) if ps.len() == 2 => match &ps[1] {
-                            PatIr::Ident { name, sub: None } => Some(name),
-                            _ => None,
-                        },
                         _ => None,
                     };
-                    if let Some(n) = item.filter(|n| is_binding(n)) {
+                    if names.iter().any(|n| is_binding(n)) {
                         // The element is the list's own place, `list[i]`: whatever the body
                         // hands out of it (a widget added later, a kept `move` closure) is
                         // the element's, at any depth of nested loops.
                         if let Some(lp) = self.index_loop(&iter, pat, span) {
                             let i = self.temp("i");
                             let mut stmts = Vec::new();
-                            if let PatIr::Tuple(ps) = &out_pat {
+                            if let (Some(_), PatIr::Tuple(ps)) = (count, &out_pat) {
                                 stmts.push(StmtIr::Let {
                                     pat: ps[0].clone(),
                                     init: Some(var(&i, span)),
@@ -2313,20 +2330,35 @@ impl Rw<'_> {
                                     span,
                                 ),
                             };
-                            inner.insert(
-                                n.clone(),
-                                Alias {
-                                    place: mk(
-                                        ExprKind::Index {
-                                            base: Box::new(lp.list.clone()),
-                                            index: Box::new(at),
-                                        },
-                                        span,
-                                    ),
-                                    wrap: true,
-                                    rename: false,
-                                },
-                            );
+                            let element = index(lp.list.clone(), at);
+                            // Each name of the pattern stands for its part of the element.
+                            let mut binds = Binds::new();
+                            let rest = match split(item, &element, true, &mut binds) {
+                                Ok(p) => p,
+                                Err(msg) => return refused(msg, span),
+                            };
+                            for (n, place) in binds {
+                                inner.insert(
+                                    n,
+                                    Alias {
+                                        place,
+                                        wrap: true,
+                                        rename: false,
+                                    },
+                                );
+                            }
+                            // What it copies out (`&mut (a, b)`).
+                            let mut copied = BTreeSet::new();
+                            rest.bound_names(&mut copied);
+                            if !copied.is_empty() {
+                                let mut pat = strip_ref_mut(&rest);
+                                self.shield(&mut inner, &mut pat);
+                                stmts.push(StmtIr::Let {
+                                    pat,
+                                    init: Some(element),
+                                    diverge: None,
+                                });
+                            }
                             let body = self.block(body, &inner);
                             stmts.push(StmtIr::Expr(mk(ExprKind::Block(body), span)));
                             let lp_for = mk(
@@ -2358,17 +2390,19 @@ impl Rw<'_> {
                                 span,
                             );
                         }
-                        let place = inner
-                            .get(n)
-                            .map_or_else(|| var(n, span), |a| a.place.clone());
-                        inner.insert(
-                            n.clone(),
-                            Alias {
-                                place,
-                                wrap: true,
-                                rename: false,
-                            },
-                        );
+                        if let Some(n) = name {
+                            let place = inner
+                                .get(n)
+                                .map_or_else(|| var(n, span), |a| a.place.clone());
+                            inner.insert(
+                                n.clone(),
+                                Alias {
+                                    place,
+                                    wrap: true,
+                                    rename: false,
+                                },
+                            );
+                        }
                     }
                 }
                 let kind = ExprKind::For {

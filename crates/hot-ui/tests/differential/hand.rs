@@ -679,4 +679,331 @@ fn mkc_@ID(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i;
         r###""###,
         r###"let mut n = 0i64; let a = move || { n += 1; n }; let arr = [a, a]; let mut b = arr; (b[0])(); let x = (b[0])(); let mut c = arr; let y = (c[0])(); let v = vec![a, a]; let mut w = v.clone(); (w[1])(); let mut u = v; let z = (u[1])(); let mut g: Vec<i64> = vec![]; for mut f in u.into_iter() { f(); g.push(f()); } let mut o = Some(a); let mut k = o; if let Some(f) = o.as_mut() { f(); } let mut m = o.unwrap(); let q = m(); let e = (k.unwrap())(); let h = k.as_mut().unwrap()(); format!("{x} {y} {z} {:?} {q} {e} {h}", g)"###,
     ),
+    (
+        "lengths_a",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); format!("{}", v.len() - 1)"###,
+    ),
+    (
+        "lengths_b",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); let mut t = 0; for i in 0..v.len() - 1 { t += i; } format!("{t}")"###,
+    ),
+    (
+        "lengths_c",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); let n = v.len(); format!("{}", n - 1)"###,
+    ),
+    (
+        "lengths_d",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); let n = v.iter().count(); let f = |k: usize| n - k; format!("{}", f(1))"###,
+    ),
+    (
+        "lengths_e",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let mut n = "abc".trim().len(); while n > 0 { n -= 1; } n -= 1; format!("{n}")"###,
+    ),
+    (
+        "lengths_f",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = vec![1, 2]; let i = 1; format!("{}", v.len() - i - 1 - 1)"###,
+    ),
+    (
+        "lengths_g",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); let l = L_@ID { k: 0 }; let ls = vec![l.clone()]; let m = l.len(); let a = l.len() - 1; let b = m - 5; let c = ls[0].count() - 2; let d = v.len() as i64 - 1; let q = v.len() as i64; let g = q - 3; let mut z = m; z -= 9; format!("{a} {b} {c} {d} {g} {z}")"###,
+    ),
+    (
+        "lengths_h",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = vec![1, 2, 3]; let n = v.len(); let a = v.len() - 1; let b = n - 3; let c = v[1..].len() - 2; let f = move || n - 1; let mut s = 0; for i in 0..v.len() - 1 { s += i; } let d = v.iter().filter(|x| **x > 1).count() - 2; let n = 1i64; let e = n - 4; format!("{a} {b} {c} {} {s} {d} {e}", f())"###,
+    ),
+    (
+        "lengths_i",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); format!("{:?}", v.get(v.len() - 1))"###,
+    ),
+    (
+        "lengths_j",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let s = String::new(); let g = |s: &str| s.len() - 1; format!("{}", g(&s))"###,
+    ),
+    (
+        "lengths_k",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = e_@ID(); let m = v.len(); let f = |xs: &Vec<i64>| { let h = || m - xs.len() - 1; h() }; format!("{}", f(&v))"###,
+    ),
+    (
+        "lengths_l",
+        r###"#[derive(Clone)]
+struct L_@ID { k: i64 }
+impl L_@ID { fn len(&self) -> i64 { self.k } fn count(&self) -> i64 { self.k } }
+fn e_@ID() -> Vec<i64> { vec![] }"###,
+        r###"let v = vec![vec![1i64], vec![]]; let r: Vec<usize> = v.iter().map(|x| x.len().saturating_sub(1)).collect(); let w = v.iter().map(|x| x.len() - 1).max(); format!("{:?} {:?}", r, w)"###,
+    ),
+    (
+        "signed_a",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let x = 5usize; format!("{:?} {:?} {:?} {:?} {:?}", 5i64.checked_sub(7), (x as i64).checked_sub(7), (x as i32).saturating_sub(9), 5isize.saturating_sub(7), x.checked_sub(7))"###,
+    ),
+    (
+        "signed_b",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let mut b = 9; format!("{:?} {:?} {:?} {:?} {}", p1_@ID(1, 2), p2_@ID(&4, &mut b), p3_@ID(0), p3_@ID(4), p4_@ID(1)(4))"###,
+    ),
+    (
+        "signed_c",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let a: i64 = 3; let b = 3i32; let i: usize = 0; let f = |k: i64| k.checked_sub(9); let g = |k: i64| a.checked_sub(k); let c = a.checked_sub(5).unwrap(); let r = &a; let a = 3usize; format!("{:?} {:?} {:?} {:?} {:?} {} {:?} {:?}", b.checked_sub(4), i.checked_sub(1), f(1), g(9), a.checked_sub(4), c, r.checked_sub(4), 3i64.checked_sub(4i64))"###,
+    ),
+    (
+        "signed_d",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let a: i32 = i32::MIN; let b: i8 = -100; let c: i8 = 100; format!("{:?} {} {:?} {} {}", a.checked_sub(1), a.saturating_sub(1), b.checked_sub(100), b.saturating_sub(100), c.saturating_sub(-100))"###,
+    ),
+    (
+        "signed_e",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let v = vec![1i64, 5]; let t: Vec<i64> = v.iter().map(|x: &i64| x.saturating_sub(3)).collect(); let mut q = 2i64; let mut h = || { q = q.saturating_sub(5); q }; h(); h(); let mut w: i64 = 1; let r = &mut w; *r = r.saturating_sub(4); { let w = 1usize; let z = w.saturating_sub(4); q += z as i64; } format!("{:?} {q} {w}", t)"###,
+    ),
+    (
+        "signed_f",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let vs = vec![0i64, 1, -1, 7, -7, 3000000000, -3000000000]; let mut o = vec![]; for a in &vs { o.push((a.pow(2), a.pow(0), a.signum(), a.rem_euclid(5), a.rem_euclid(-5), a.abs_diff(3), a.abs_diff(-9))); } format!("{:?} {} {} {}", o, 2i64.pow(62), (-2i64).pow(63), i64::MAX.abs_diff(i64::MIN))"###,
+    ),
+    (
+        "signed_g",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let v = vec![3i64]; format!("{}", v[0].pow(40))"###,
+    ),
+    (
+        "signed_h",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let v = vec![0i64]; format!("{}", v[0].rem_euclid(v[0]))"###,
+    ),
+    (
+        "signed_i",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let v = vec![i64::MIN, -1]; format!("{}", v[0].rem_euclid(v[1]))"###,
+    ),
+    (
+        "signed_j",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"let vs = vec![0.0f64, -0.0, 1.5, -2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]; let mut o = vec![]; for a in &vs { o.push((a.powi(2), a.powi(-1), a.powi(3), a.powf(0.5), a.powf(2.0), a.signum(), a.rem_euclid(2.0))); } format!("{:?} {} {}", o, 2.0f64.powf(0.5), 10f64.powi(3))"###,
+    ),
+    (
+        "signed_k",
+        r###"#[derive(Debug, Clone)]
+struct Q_@ID { n: i64 }
+fn p1_@ID(a: i64, b: i64) -> Option<i64> { a.checked_sub(b) }
+fn p2_@ID(a: &i32, b: &mut i32) -> i32 { *b = a.saturating_sub(*b); let t = b.checked_sub(3).unwrap(); t }
+fn p3_@ID(a: usize) -> Option<usize> { a.checked_sub(1) }
+fn p4_@ID(a: i64) -> impl Fn(i64) -> i64 { move |k| a.saturating_sub(k) }"###,
+        r###"format!("{} {}", 18446744073709551615u64.pow(1), 18446744073709551615u64.rem_euclid(10))"###,
+    ),
+    (
+        "for_pattern_a",
+        r###"#[derive(Debug, Clone)]
+struct Pt_@ID(i64, i64);
+#[derive(Debug, Clone)]
+struct Rw_@ID { cells: Vec<Pt_@ID>, tag: (String, i64) }
+fn mkrw_@ID() -> Vec<Rw_@ID> { vec![Rw_@ID { cells: vec![Pt_@ID(1, 2), Pt_@ID(3, 4)], tag: ("a".into(), 1) }, Rw_@ID { cells: vec![Pt_@ID(5, 6)], tag: ("b".into(), 2) }] }
+fn bmp_@ID(k: &mut i64) { *k += 100; }
+fn swap_all_@ID(v: &mut Vec<(i64, i64)>) { for (a, b) in v.iter_mut() { std::mem::swap(a, b); } for (a, _) in v { *a *= 2; } }"###,
+        r###"let mut v = vec![(1i64, 2i64), (3, 4)]; for (a, b) in v.iter_mut() { *a += *b; *b = 0; bmp_@ID(a); } for (a, b) in &mut v { *b += *a; } for (i, (a, b)) in v.iter_mut().enumerate() { *a = i as i64; *b -= 1; } swap_all_@ID(&mut v); for (_, b) in v[1..].iter_mut() { *b = 77; } format!("{:?}", v)"###,
+    ),
+    (
+        "for_pattern_b",
+        r###"#[derive(Debug, Clone)]
+struct Pt_@ID(i64, i64);
+#[derive(Debug, Clone)]
+struct Rw_@ID { cells: Vec<Pt_@ID>, tag: (String, i64) }
+fn mkrw_@ID() -> Vec<Rw_@ID> { vec![Rw_@ID { cells: vec![Pt_@ID(1, 2), Pt_@ID(3, 4)], tag: ("a".into(), 1) }, Rw_@ID { cells: vec![Pt_@ID(5, 6)], tag: ("b".into(), 2) }] }
+fn bmp_@ID(k: &mut i64) { *k += 100; }
+fn swap_all_@ID(v: &mut Vec<(i64, i64)>) { for (a, b) in v.iter_mut() { std::mem::swap(a, b); } for (a, _) in v { *a *= 2; } }"###,
+        r###"let mut r = mkrw_@ID(); for Rw_@ID { cells, tag: (name, n) } in r.iter_mut() { for Pt_@ID(x, y) in cells.iter_mut() { *x += *n; if *y == 4 { continue; } *y = 0; } cells.push(Pt_@ID(9, 9)); name.push('!'); *n += cells.len() as i64; } format!("{:?}", r)"###,
+    ),
+    (
+        "for_pattern_c",
+        r###"#[derive(Debug, Clone)]
+struct Pt_@ID(i64, i64);
+#[derive(Debug, Clone)]
+struct Rw_@ID { cells: Vec<Pt_@ID>, tag: (String, i64) }
+fn mkrw_@ID() -> Vec<Rw_@ID> { vec![Rw_@ID { cells: vec![Pt_@ID(1, 2), Pt_@ID(3, 4)], tag: ("a".into(), 1) }, Rw_@ID { cells: vec![Pt_@ID(5, 6)], tag: ("b".into(), 2) }] }
+fn bmp_@ID(k: &mut i64) { *k += 100; }
+fn swap_all_@ID(v: &mut Vec<(i64, i64)>) { for (a, b) in v.iter_mut() { std::mem::swap(a, b); } for (a, _) in v { *a *= 2; } }"###,
+        r###"let mut v = vec![(1i64, "x".to_string()), (2, "y".to_string())]; let mut f = |k: i64| { 'o: for (n, s) in v.iter_mut() { for _ in 0..2 { if *n > 1 { break 'o; } *n += k; s.push('z'); } } }; f(0); f(5); let mut seen = vec![]; for &mut (n, _) in v.iter_mut() { seen.push(n); } for (v, w) in v.iter_mut() { *v += 1; w.push('w'); } format!("{:?} {:?}", v, seen)"###,
+    ),
+    (
+        "for_pattern_d",
+        r###"#[derive(Debug, Clone)]
+struct Pt_@ID(i64, i64);
+#[derive(Debug, Clone)]
+struct Rw_@ID { cells: Vec<Pt_@ID>, tag: (String, i64) }
+fn mkrw_@ID() -> Vec<Rw_@ID> { vec![Rw_@ID { cells: vec![Pt_@ID(1, 2), Pt_@ID(3, 4)], tag: ("a".into(), 1) }, Rw_@ID { cells: vec![Pt_@ID(5, 6)], tag: ("b".into(), 2) }] }
+fn bmp_@ID(k: &mut i64) { *k += 100; }
+fn swap_all_@ID(v: &mut Vec<(i64, i64)>) { for (a, b) in v.iter_mut() { std::mem::swap(a, b); } for (a, _) in v { *a *= 2; } }"###,
+        r###"let mut v = vec![[1i64, 2, 3], [4, 5, 6]]; for [a, .., c] in v.iter_mut() { std::mem::swap(a, c); } let mut w = vec![(1i64, 2i64)]; for &mut (a, b) in w.iter_mut() { let _ = a + b; } for &mut (ref mut a, b) in w.iter_mut() { *a += b; } let mut ps = vec![(Some(1i64), 2i64)]; for (o, k) in ps.iter_mut() { if let Some(x) = o { *x += *k; } *k = 5; if let Some(x) = o.take() { *o = Some(x * 2); } } for p @ (_, _) in ps.iter_mut() { p.1 += 1; } format!("{:?} {:?} {:?}", v, w, ps)"###,
+    ),
+    (
+        "for_pattern_e",
+        r###"#[derive(Debug, Clone)]
+struct Pt_@ID(i64, i64);
+#[derive(Debug, Clone)]
+struct Rw_@ID { cells: Vec<Pt_@ID>, tag: (String, i64) }
+fn mkrw_@ID() -> Vec<Rw_@ID> { vec![Rw_@ID { cells: vec![Pt_@ID(1, 2), Pt_@ID(3, 4)], tag: ("a".into(), 1) }, Rw_@ID { cells: vec![Pt_@ID(5, 6)], tag: ("b".into(), 2) }] }
+fn bmp_@ID(k: &mut i64) { *k += 100; }
+fn swap_all_@ID(v: &mut Vec<(i64, i64)>) { for (a, b) in v.iter_mut() { std::mem::swap(a, b); } for (a, _) in v { *a *= 2; } }"###,
+        r###"let mut m = vec![(1i64, vec![1i64])]; for (a, xs) in m.iter_mut() { let mut g = || { *a += 1; xs.push(*a); }; g(); g(); let r = &mut *xs; r[0] = 9; if *a > 0 { let a = 4; xs.push(a); } } format!("{:?}", m)"###,
+    ),
+    (
+        "float_literals_a",
+        r###""###,
+        r###"let a = 10f64 / 4f64; let b = -3f64; let c = 7f32; format!("{a} {b} {:?} {:?}", c / 2f32, 1f64.max(-0f64))"###,
+    ),
+    (
+        "float_literals_b",
+        r###""###,
+        r###"let t = (3f64, 4); match t.0 { x if x > 2f64 => format!("{:?} {:?}", x, t), _ => String::new() }"###,
+    ),
+    (
+        "lengths2_a",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let mut m = M_@ID { n: 0, xs: vec![1] }; let a = m.len() - 5; let b = m.xs.len() - 1; let mut f = || m.count() - 9; let c = f(); let n = m.len(); let d = n - 7; let e = m.pow(3) + 2i64.pow(3); let g = m.checked_sub(5); format!("{a} {b} {c} {d} {e} {g} {}", z_@ID(&m.xs))"###,
+    ),
+    (
+        "lengths2_b",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let v = vec![]; format!("{}", z_@ID(&v))"###,
+    ),
+    (
+        "lengths2_c",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let mut v = vec![]; format!("{}", w_@ID(&mut v))"###,
+    ),
+    (
+        "lengths2_d",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let m = M_@ID { n: 0, xs: vec![] }; let mut ms = vec![m]; let mut f = || ms[0].xs.len() - 1; format!("{}", f())"###,
+    ),
+    (
+        "lengths2_e",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let mut v = vec![(1i64, vec![1i64])]; let mut o = vec![]; for (a, xs) in v.iter_mut() { let last = xs.len() - 1; xs[last] += *a; let mut i = xs.len(); while i > 0 { i -= 1; o.push(i); } } format!("{:?} {:?}", v, o)"###,
+    ),
+    (
+        "lengths2_f",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let v = vec![1, 2]; let mut n = v.len(); let mut f = || { n -= 1; n }; f(); f(); format!("{}", f())"###,
+    ),
+    (
+        "lengths2_g",
+        r###"struct M_@ID { n: i64, xs: Vec<i64> }
+impl M_@ID { fn len(&mut self) -> i64 { self.n += 1; self.n } fn count(&mut self) -> i64 { self.n -= 1; self.n } fn pow(&self, k: i64) -> i64 { self.n + k } fn checked_sub(&mut self, k: i64) -> i64 { self.n -= k; self.n } }
+fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
+fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
+        r###"let v = vec![1, 2]; let n = if v.is_empty() { 0 } else { v.len() - 1 }; let (a, b) = (v.len(), 1); let q = v.iter().map(|x: &i64| x.checked_sub(5)).collect::<Vec<_>>(); let k = a - b; format!("{n} {k} {:?}", q)"###,
+    ),
 ];

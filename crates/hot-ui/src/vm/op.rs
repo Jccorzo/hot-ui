@@ -162,6 +162,12 @@ ops! {
     /// Fail when place `bx` is not there (an index out of bounds, the payload of `None`), without
     /// reading it: what `&mut place` checks where it is written.
     CheckPlace,
+    /// Write into local `bx` whether the value on top of the stack is of a built-in type (so its
+    /// `.len()` is a `usize`).
+    NoteBuiltin,
+    /// Fail when the number on top of the stack is negative and local `bx` says it is a `usize`:
+    /// what a subtraction from a length gives.
+    CheckUsize,
 }
 
 impl Op {

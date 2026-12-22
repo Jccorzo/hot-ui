@@ -18,8 +18,6 @@ c83e693b integers carry no type: a result outside a type narrower than i64, or b
 dd072edc integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 872b997b integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 4ef47ade integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-ed7cc8fc integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-2c16c017 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 4d8b43be integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 1805724d integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 63ce7d30 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
@@ -35,8 +33,6 @@ d2d0343a integers carry no type: a result outside a type narrower than i64, or b
 66779a74 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 65e6dd53 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 95c213d6 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-f2a7e2f5 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-53ede444 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 c72f3b21 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 8d1fe472 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 fb2ca0e1 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
@@ -58,12 +54,9 @@ d8e0634d integers carry no type: a result outside a type narrower than i64, or b
 542b9c1c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 2ddd3123 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 838232fd integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-b5d06cb3 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-98690e9c integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 5b481a1a integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 499ae513 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 9c9ff593 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
-777d58e1 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 98368b83 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 c6013ab8 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics
 a4841395 integers carry no type: a result outside a type narrower than i64, or below zero in an unsigned one, neither wraps nor panics

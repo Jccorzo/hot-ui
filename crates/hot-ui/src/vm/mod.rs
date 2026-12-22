@@ -487,6 +487,18 @@ enum Declared {
     CannotRun(String),
 }
 
+/// `e`, or when it says there is no such method, why the declared one cannot run (`cannot`).
+fn declared_instead(e: Flow, cannot: Option<String>) -> Flow {
+    match (e, cannot) {
+        (Flow::Err(mut d), Some(why)) if d.message.starts_with("unknown method") => {
+            d.message = why;
+            d.hint = None;
+            Flow::Err(d)
+        }
+        (e, _) => e,
+    }
+}
+
 struct Frame {
     proto: Rc<Proto>,
     module: Rc<VmModule>,
@@ -1990,6 +2002,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             Some(slot) => base + slot as usize,
                             None => recv_ix,
                         };
+                        // Why the declared method cannot run, for when there is no other.
+                        let mut cannot = None;
                         if let Slot::Data(h) = &self.stack[recv_at] {
                             match self.declared_method(&module, h, &desc.name)? {
                                 Declared::Builtin => {}
@@ -2037,6 +2051,11 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                             ),
                                         );
                                     }
+                                    let ty = h.type_name_declared().unwrap_or_default();
+                                    cannot = Some(format!(
+                                        "`{ty}::{}` cannot run here: {why}",
+                                        desc.name
+                                    ));
                                 }
                             }
                         }
@@ -2055,8 +2074,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 let name = proto.slot_names[slot as usize].clone();
                                 return self.fail(span, format!("use of moved value `{name}`"));
                             }
-                            let v =
-                                self.mut_method(base + slot as usize, &desc.name, args, span)?;
+                            let v = self
+                                .mut_method(base + slot as usize, &desc.name, args, span)
+                                .map_err(|e| declared_instead(e, cannot))?;
                             self.nest_rt(&v, 0, false, span)?;
                             self.push(v);
                             continue;
@@ -2091,7 +2111,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             desc.turbofish.as_deref(),
                             Some(&desc.outside_ok),
                             span,
-                        )?;
+                        );
+                        let v = v.map_err(|e| declared_instead(e, cannot))?;
                         self.nest_rt(&v, 0, false, span)?;
                         self.push(v);
                     }
@@ -2538,6 +2559,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let (slot, path) = &proto.probes[bx];
                         let is = is_builtin_at(&self.stack[base + *slot as usize], path);
                         self.push(RtVal::Data(HotVal::Bool(is)));
+                    }
+                    Op::NoteBuiltin => {
+                        let is = self.stack.last().is_some_and(|v| is_builtin_at(v, &[]));
+                        self.stack[base + bx] = Slot::Data(HotVal::Bool(is));
+                    }
+                    Op::CheckUsize => {
+                        let below = matches!(
+                            self.stack.last(),
+                            Some(Slot::Data(HotVal::Int(n))) if *n < 0
+                        );
+                        if below && self.stack[base + bx].as_bool() == Some(true) {
+                            return self.fail(
+                                proto.span_at(pc - 1),
+                                "this subtraction from a length goes below zero: Rust panics here \
+                                 (`usize` underflow); use `.saturating_sub(..)` or check \
+                                 `.is_empty()` first",
+                            );
+                        }
                     }
                     Op::CheckPlace => {
                         let pd = &proto.places[bx];

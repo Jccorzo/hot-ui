@@ -1,6 +1,5 @@
 == reload
 Ok(())
 == tree
-div#compiled(Ledger)
+div((343, 1024, 3, -3, -2, 3, None, -1))
 == diagnostics
-golden.rs:7:20: unknown method `.pow()` on integer (Did you mean '.pop()'?)

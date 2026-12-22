@@ -184,6 +184,14 @@ struct Gen<'c, 'a> {
     /// Locals that are a place when the call gave one, known at run time: an untyped closure
     /// parameter (`|v| ..` called with `&mut x`), or a closure's capture of one.
     maybe_places: Vec<u16>,
+    /// Locals the source gives a signed integer type (see [`crate::ir::INT_TYPE`]).
+    ints: Vec<(u16, Rc<str>)>,
+    /// Locals set from a length, each with the slot that tells whether the length was a built-in
+    /// value's (see [`Gen::usize_flag`]).
+    lens: Vec<(u16, u16)>,
+    /// The `.len()` and `.count()` calls about to be compiled, by their receiver's address, that
+    /// note into a slot whether the receiver is of a built-in type.
+    noted: Vec<(*const ExprIr, u16)>,
     /// Closures: for each capture, whether it is a capture of a [`Gen::maybe_places`] local.
     capture_maybe: Vec<bool>,
     nparams: u16,
@@ -285,6 +293,9 @@ impl<'c, 'a> Gen<'c, 'a> {
             ref_slots: Vec::new(),
             closure_params: Vec::new(),
             maybe_places: Vec::new(),
+            ints: Vec::new(),
+            lens: Vec::new(),
+            noted: Vec::new(),
             capture_maybe: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
@@ -638,6 +649,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 StmtIr::Let { pat, init, diverge } => {
                     self.let_stmt(pat, init.as_ref(), diverge.as_deref())?
                 }
+                StmtIr::Expr(e) if self.int_type_mark(e) => {}
                 StmtIr::Expr(e) => {
                     self.expr(e)?;
                     self.discard(e.span)?;
@@ -650,6 +662,96 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
         self.scopes.pop();
         Ok(())
+    }
+
+    /// Keeps what `e` says when it is a mark ([`crate::ir::INT_TYPE`]).
+    fn int_type_mark(&mut self, e: &ExprIr) -> bool {
+        let ExprKind::Call { func, args } = &e.kind else {
+            return false;
+        };
+        if func.as_var() != Some(crate::ir::INT_TYPE) {
+            return false;
+        }
+        if let [n, ExprIr {
+            kind: ExprKind::Lit(LitIr::Str(ty)),
+            ..
+        }] = args.as_slice()
+        {
+            if let Some(slot) = n.as_var().and_then(|n| self.local(n)) {
+                self.ints.push((slot, Rc::from(ty.as_str())));
+            }
+        }
+        true
+    }
+
+    /// The signed integer type the source gives `e`: a variable's, or a cast's.
+    fn int_type(&self, e: &ExprIr) -> Option<Rc<str>> {
+        match &e.kind {
+            ExprKind::Ref(e) => self.int_type(e),
+            ExprKind::Cast { ty, .. } if crate::lower::is_signed(ty) => Some(Rc::from(&**ty)),
+            _ => {
+                let slot = self.local(unwrap_deref_var(e)?)?;
+                let (_, ty) = self.ints.iter().find(|(s, _)| *s == slot)?;
+                Some(ty.clone())
+            }
+        }
+    }
+
+    /// When `e` is a `usize` because it is a length (`v.len()`, `it.count()`, a variable set
+    /// from one, arithmetic that starts with one): the slot that will say, once `e` has run,
+    /// whether the length was that of a built-in value (a type of the guest or the host may
+    /// have a `len` of another type).
+    fn usize_flag(&mut self, e: &ExprIr) -> R<Option<u16>> {
+        fn call(e: &ExprIr) -> Option<&ExprIr> {
+            match &e.kind {
+                ExprKind::MethodCall {
+                    recv, method, args, ..
+                } if args.is_empty() && matches!(method.as_str(), "len" | "count") => Some(recv),
+                _ => None,
+            }
+        }
+        Ok(match &e.kind {
+            ExprKind::Path(_)
+            | ExprKind::Unary {
+                op: UnOp::Deref, ..
+            } => unwrap_deref_var(e)
+                .and_then(|v| self.local(v))
+                .and_then(|s| self.lens.iter().find(|(l, _)| *l == s))
+                .map(|(_, f)| *f),
+            ExprKind::Binary {
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem,
+                lhs,
+                ..
+            } => self.usize_flag(lhs)?,
+            // The two versions of a call whose receiver's type is not known (see `Rw::branch`).
+            ExprKind::If {
+                then: BlockIr { stmts, tail },
+                els: Some(b),
+                ..
+            } if stmts.is_empty() => match (tail.as_deref().and_then(call), call(b)) {
+                (Some(x), Some(y)) => {
+                    let slot = self.note(x)?;
+                    self.noted.push((y, slot));
+                    Some(slot)
+                }
+                _ => None,
+            },
+            _ => match call(e) {
+                Some(recv) => Some(self.note(recv)?),
+                None => None,
+            },
+        })
+    }
+
+    /// The slot the call on `recv` notes into.
+    fn note(&mut self, recv: &ExprIr) -> R<u16> {
+        let at: *const ExprIr = recv;
+        if let Some((_, slot)) = self.noted.iter().find(|(r, _)| *r == at) {
+            return Ok(*slot);
+        }
+        let slot = self.new_slot("<length>")?;
+        self.noted.push((at, slot));
+        Ok(slot)
     }
 
     fn span_of_block(&self, b: &BlockIr) -> Span {
@@ -729,15 +831,24 @@ impl<'c, 'a> Gen<'c, 'a> {
         if let Some(e) = init.filter(|_| !matches!(pat, PatIr::Wild)) {
             self.fail_if_place(e, "bound to another name (`let w = v`)")?;
         }
+        let mark = self.noted.len();
+        let ty = init.and_then(|e| self.int_type(e));
+        let flag = match (init, pat) {
+            (Some(e), PatIr::Ident { sub: None, .. }) => self.usize_flag(e)?,
+            _ => None,
+        };
         match init {
             Some(e) => self.expr(e)?,
             None => self.unit(self.span)?,
         }
+        self.noted.truncate(mark);
         if let PatIr::Ident { name, sub: None } = pat {
             if !self.is_scope_const(name) {
                 let shape = init.and_then(|e| self.known_shape(e));
                 self.pat_mark = self.scopes.last().map_or(0, Vec::len);
                 let slot = self.bind(name, shape)?;
+                self.lens.extend(flag.map(|f| (slot, f)));
+                self.ints.extend(ty.map(|ty| (slot, ty)));
                 self.emit(Op::StoreLocal, 0, slot as u32, span)?;
                 self.depth -= 1;
                 return self.make_cells(span);
@@ -944,10 +1055,19 @@ impl<'c, 'a> Gen<'c, 'a> {
                     let end = self.here();
                     return self.patch(j, end);
                 }
+                let mark = self.noted.len();
+                let flag = match op {
+                    BinOp::Sub => self.usize_flag(lhs)?,
+                    _ => None,
+                };
                 self.expr(lhs)?;
+                self.noted.truncate(mark);
                 self.expr(rhs)?;
                 self.emit(Op::Binary, binop_ix(*op), 0, span)?;
                 self.depth -= 1;
+                if let Some(f) = flag {
+                    self.emit(Op::CheckUsize, 0, f as u32, span)?;
+                }
                 Ok(())
             }
             ExprKind::Assign { target, value } => {
@@ -1933,9 +2053,18 @@ impl<'c, 'a> Gen<'c, 'a> {
             };
             return self.method_call(recv, method, &[start], turbofish, span);
         }
+        // A subtraction of integers whose signed type is written in the source.
+        if turbofish.is_none() && crate::lower::SIGNED_SUBS.contains(&method) {
+            let ty = self.int_type(recv);
+            if let Some(ty) = ty.or_else(|| self.int_type(args.first()?)) {
+                return self.method_call(recv, method, args, Some(&ty), span);
+            }
+        }
+        let at: *const ExprIr = recv;
+        let note = self.noted.iter().find(|(r, _)| *r == at).map(|(_, s)| *s);
         // A run of calls with literal arguments ending here (`.flex().gap_2().opacity(0.5)`).
         // Not one that may change its receiver, which needs the place (`state.sel.take().is_some()`).
-        if literal_call(method, args).is_some() && !self.may_be_declared(method) {
+        if note.is_none() && literal_call(method, args).is_some() && !self.may_be_declared(method) {
             let mut run = vec![(method, args, turbofish, span)];
             let mut base = recv;
             while let ExprKind::MethodCall {
@@ -1979,6 +2108,9 @@ impl<'c, 'a> Gen<'c, 'a> {
                 })?;
                 self.emit(Op::LoadLocal, 0, held as u32, span)?;
                 self.depth += 1;
+                if let Some(s) = note {
+                    self.emit(Op::NoteBuiltin, 0, s as u32, span)?;
+                }
                 let (arg_locals, places, muts) = self.args(args, span)?;
                 self.mut_wrap(argc, muts, span)?;
                 self.emit_method(method, turbofish, argc, None, Some(held), &arg_locals, span)?;
@@ -1997,6 +2129,14 @@ impl<'c, 'a> Gen<'c, 'a> {
                 _ => Taken::Value,
             };
             self.expr_taken(recv, how)?;
+            if let Some(s) = note {
+                self.emit(Op::NoteBuiltin, 0, s as u32, span)?;
+            }
+        } else if let (Some(s), Some(local)) = (note, mut_local) {
+            self.probes.push((local, Box::default()));
+            let ix = (self.probes.len() - 1) as u32;
+            self.emit(Op::IsBuiltin, 0, ix, span)?;
+            self.emit(Op::StoreLocal, 0, s as u32, span)?;
         }
         let (arg_locals, places, muts) = self.args(args, span)?;
         self.mut_wrap(argc, muts, span)?;
@@ -2431,6 +2571,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 if let Some(op) = op {
                     self.emit(Op::LoadLocal, 0, slot as u32, span)?;
                     self.emit(Op::Binary, binop_ix(op), 1, span)?;
+                    let flag = self.lens.iter().find(|(l, _)| *l == slot);
+                    if let (BinOp::Sub, Some(&(_, f))) = (op, flag) {
+                        self.emit(Op::CheckUsize, 0, f as u32, span)?;
+                    }
                 }
                 let store = if self.is_cell(slot) {
                     Op::StoreCell
@@ -2592,6 +2736,21 @@ impl<'c, 'a> Gen<'c, 'a> {
                 g.mark_cell(name, slot);
             }
         }
+        // What is known of the types of the integers it captures.
+        for (k, (_, parent)) in caps.iter().enumerate() {
+            let slot = g.nparams + k as u16;
+            if let Some((_, ty)) = self.ints.iter().find(|(s, _)| s == parent) {
+                g.ints.push((slot, ty.clone()));
+            }
+            if let Some((_, f)) = self.lens.iter().find(|(s, _)| s == parent) {
+                let flag = g.new_slot("<length>")?;
+                g.captures.push(*f);
+                g.capture_shared.push(false);
+                g.capture_maybe.push(false);
+                g.capture_owned.push(false);
+                g.lens.push((slot, flag));
+            }
+        }
         g.make_cells(span)?;
         for (slot, pat) in destructure {
             g.emit(Op::LoadLocal, 0, slot as u32, span)?;
@@ -2674,7 +2833,14 @@ fn literal_call(method: &str, args: &[ExprIr]) -> Option<Vec<HotVal>> {
         || is_option_edit(method, args.len())
         || matches!(
             method,
-            "len" | "is_empty" | "when" | "when_some" | "when_none" | "map"
+            "len"
+                | "is_empty"
+                | "when"
+                | "when_some"
+                | "when_none"
+                | "map"
+                | "checked_sub"
+                | "saturating_sub"
         )
     {
         return None;
