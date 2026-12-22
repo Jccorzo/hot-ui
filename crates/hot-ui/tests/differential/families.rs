@@ -865,6 +865,9 @@ fn small(out: &mut Vec<Case>) {
         };
         push(format!("small misc={n}"), items.into(), b.into());
     }
+    for (n, items, b) in super::hand::HAND {
+        push(format!("small hand={n}"), (*items).into(), (*b).into());
+    }
 }
 
 /// Every family's cases, sampled to about `cap` per family.

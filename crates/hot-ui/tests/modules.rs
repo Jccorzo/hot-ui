@@ -397,3 +397,28 @@ fn migrating_a_value_reads_field_types_through_imports() {
         ))
     );
 }
+
+/// A module compiled before another declared a method with a built-in's name calls that method
+/// once it is there, and the built-in ones in it stay what they are, also when it goes again.
+#[test]
+fn a_method_with_a_built_in_name_that_arrives_later_is_called() {
+    let uses = r#"
+use crate::shapes::mk;
+pub fn ours() -> i64 { let mut z = mk(); let mut c = || z.update(3); c(); c(); z.n }
+pub fn strings() -> String { let mut s = String::from("a"); let mut c = || s.push('b'); c(); c(); s }
+"#;
+    let without = "pub struct Z { pub n: i64 }\npub fn mk() -> Z { Z { n: 1 } }\n";
+    let with = format!(
+        "{without}impl Z {{ pub fn update(&mut self, k: i64) {{ self.n += k; }} \
+         pub fn push(&mut self, c: char) {{ self.n += 100; }} }}"
+    );
+    let mut e = engine(&[("shapes", without), ("uses", uses)]);
+    for _ in 0..2 {
+        assert_eq!(show_data(&e, "uses", "strings"), "\"abb\"");
+        fails_data(&e, "uses", "ours");
+        upsert(&mut e, "shapes", &with);
+        assert_eq!(show_data(&e, "uses", "strings"), "\"abb\"");
+        assert_eq!(show_data(&e, "uses", "ours"), "7");
+        upsert(&mut e, "shapes", without);
+    }
+}

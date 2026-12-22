@@ -2096,6 +2096,9 @@ fn int_method<B: UiBackend>(
             .ok_or_else(|| format!("`.{method}()` expects an integer argument"))
     };
     let wide = |o: i128| i > i128::from(i64::MAX) || o > i128::from(i64::MAX);
+    // A negative operand is of a signed type. Two that are not negative can be of either, and
+    // subtract as unsigned ones (`len.checked_sub(1)`).
+    let signed = |o: i128| (i < 0 || o < 0) && !wide(o);
     let run = || -> Result<HotVal, String> {
         Ok(match method {
             "abs" if i < 0 => int_neg(i)?,
@@ -2111,7 +2114,14 @@ fn int_method<B: UiBackend>(
                 }
                 int_val(i.clamp(lo, hi))
             }
-            "saturating_sub" => int_val((i - arg(0)?).max(0)),
+            "saturating_sub" => {
+                let o = arg(0)?;
+                if signed(o) {
+                    HotVal::Int((i as i64).saturating_sub(o as i64))
+                } else {
+                    int_val((i - o).max(0))
+                }
+            }
             "saturating_add" => {
                 let o = arg(0)?;
                 if wide(o) {
@@ -2137,7 +2147,11 @@ fn int_method<B: UiBackend>(
             }
             "checked_sub" => {
                 let o = arg(0)?;
-                if i >= o {
+                if signed(o) {
+                    (i as i64)
+                        .checked_sub(o as i64)
+                        .map_or_else(HotVal::none, |v| HotVal::some(HotVal::Int(v)))
+                } else if i >= o {
                     HotVal::some(int_val(i - o))
                 } else {
                     HotVal::none()
@@ -2451,6 +2465,16 @@ pub(crate) fn cast_hot(h: &HotVal, ty: &str) -> Result<Option<HotVal>, String> {
             .as_float()
             .map(|f| Some(HotVal::Float(f)))
             .ok_or_else(cannot);
+    }
+    // Only a `u8` is cast to `char` in Rust (`98u8 as char`), and a `char` itself.
+    if ty == "char" {
+        return match h {
+            HotVal::Char(_) => Ok(None),
+            h => match h.int_value().and_then(|v| u8::try_from(v).ok()) {
+                Some(b) => Ok(Some(HotVal::Char(char::from(b)))),
+                None => Err(cannot()),
+            },
+        };
     }
     if !is_int_type(ty) {
         return Ok(None);

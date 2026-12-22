@@ -438,12 +438,12 @@ pub fn f(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new(
     );
 }
 
-/// A closure has no `.clone()` in a hot view: a diagnostic, not a copy sharing its state.
+/// `.clone()` of a closure copies what it owns: the two count apart, as compiled by rustc.
 #[test]
-fn cloning_a_closure_is_a_diagnostic() {
-    fails(
-        &format!("pub fn f({U}) -> i64 {{ let mut n = 0; let mut a = move || {{ n += 1; n }}; let mut b = a.clone(); a(); b() }}"),
-        "f",
-        "clone",
+fn a_cloned_closure_has_its_own_state() {
+    rust_ints(
+        "pub fn f(U) -> i64 { let mut n = 0; let mut a = move || { n += 1; n }; let mut b = a.clone(); a(); b() }
+         pub fn g(U) -> i64 { let mut n = 0; let mut a = move || { n += 1; n }; a(); let mut b = a; b(); b(); a() * 10 + b() }",
+        &[("f", 1), ("g", 24)],
     );
 }

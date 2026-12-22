@@ -221,6 +221,8 @@ pub(crate) struct Names {
     assoc_of: HashMap<Rc<str>, Vec<String>>,
     /// For each associated-function name, how many modules declare one.
     assoc: HashMap<String, usize>,
+    /// Counts the changes to which names `assoc` holds: compiled code goes by them.
+    assoc_epoch: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 /// The parent of module `m`: `None` for the root.
@@ -270,7 +272,11 @@ impl Names {
             p = up;
         }
         for a in &assoc {
-            *self.assoc.entry(a.clone()).or_default() += 1;
+            let n = self.assoc.entry(a.clone()).or_default();
+            *n += 1;
+            if *n == 1 {
+                self.assoc_epoch.set(self.assoc_epoch.get() + 1);
+            }
         }
         self.modules.insert(Rc::from(module), names);
         self.assoc_of.insert(Rc::from(module), assoc);
@@ -296,6 +302,7 @@ impl Names {
                 *n -= 1;
                 if *n == 0 {
                     self.assoc.remove(&a);
+                    self.assoc_epoch.set(self.assoc_epoch.get() + 1);
                 }
             }
         }
@@ -304,6 +311,11 @@ impl Names {
     /// The names of module `module`, when it is loaded.
     pub(crate) fn module(&self, module: &str) -> Option<&ModuleNames> {
         self.modules.get(module)
+    }
+
+    /// Counts the changes to what [`Names::any_assoc_named`] answers.
+    pub(crate) fn assoc_epoch(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        self.assoc_epoch.clone()
     }
 
     /// Whether some module declares an associated function `name`.

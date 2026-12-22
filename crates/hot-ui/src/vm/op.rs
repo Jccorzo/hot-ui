@@ -156,6 +156,12 @@ ops! {
     /// The next instruction (a [`Op::Fail`]) runs only when local `bx` is a place on this call
     /// (an untyped closure parameter given one, or a capture of one); otherwise it is skipped.
     FailIfPlace,
+    /// Push whether the value at probe `bx` (a local and a path below it) is one of a built-in
+    /// type, not of a declared type or of the host.
+    IsBuiltin,
+    /// Fail when place `bx` is not there (an index out of bounds, the payload of `None`), without
+    /// reading it: what `&mut place` checks where it is written.
+    CheckPlace,
 }
 
 impl Op {
