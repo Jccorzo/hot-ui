@@ -62,7 +62,6 @@ guest!(opacity {
 });
 
 #[test]
-#[ignore = "review3: set_opacity/multiply_opacity above 1.0 are refused; egui clamps them"]
 fn review3_opacity_above_one_is_clamped_by_egui_not_refused() {
     parity(opacity::SRC, opacity::view);
 }
@@ -78,7 +77,6 @@ guest!(brighten {
 });
 
 #[test]
-#[ignore = "review3: gamma_multiply/linear_multiply above 1.0 are refused; egui accepts any finite factor >= 0"]
 fn review3_colour_multiply_above_one_is_accepted_by_egui() {
     parity(brighten::SRC, brighten::view);
 }
@@ -95,7 +93,6 @@ guest!(frame_opacity {
 });
 
 #[test]
-#[ignore = "review3: Frame::multiply_with_opacity above 1.0 is refused; egui accepts it (gamma_multiply)"]
 fn review3_frame_opacity_above_one_is_accepted_by_egui() {
     parity(frame_opacity::SRC, frame_opacity::view);
 }
@@ -111,7 +108,6 @@ guest!(grid_negative {
 });
 
 #[test]
-#[ignore = "review3: a negative Grid spacing is refused; egui turns it into a negative cell margin"]
 fn review3_grid_negative_spacing_is_accepted_by_egui() {
     parity(grid_negative::SRC, grid_negative::view);
 }
@@ -124,7 +120,6 @@ guest!(lerp_out {
 });
 
 #[test]
-#[ignore = "review3: lerp_to_gamma with t outside 0..=1 is refused; egui extrapolates and saturates"]
 fn review3_lerp_to_gamma_past_one_is_accepted_by_egui() {
     parity(lerp_out::SRC, lerp_out::view);
 }
@@ -137,7 +132,6 @@ guest!(log_slider {
 });
 
 #[test]
-#[ignore = "review3: Slider::new with an infinite end is refused; egui's logarithmic slider supports it"]
 fn review3_logarithmic_slider_to_infinity_is_accepted_by_egui() {
     parity_over(
         log_slider::SRC,

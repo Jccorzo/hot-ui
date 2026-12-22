@@ -261,8 +261,9 @@ pub fn hot_value_kind(v: &hot_ui::HotVal) -> ::std::string::String {
     }
 }
 
-/// The range of argument `i` of `call` (`0..=10`, `0.0..=1.0`): both ends finite (a
-/// `Slider` maps its whole range onto its width).
+/// The range of argument `i` of `call` (`0..=10`, `0.0..=1.0`, `0.0..=f64::INFINITY`): any
+/// ends, as compiled egui takes them. A linear `Slider` cannot have an infinite end; that is
+/// checked when the slider is shown, once `.logarithmic(..)` is known.
 pub fn hot_range<S: ArgSource + ?Sized>(
     args: &S,
     call: &str,
@@ -272,48 +273,27 @@ pub fn hot_range<S: ArgSource + ?Sized>(
         args,
         call,
         i,
-        "an inclusive range with finite ends (`0..=10`, `0.0..=1.0`)",
-        |v| hot_to_range(v).filter(|r| r.is_finite()),
-    )
-}
-
-/// [`hot_range`] whose ends may also be infinite (`DragValue::range(0.0..=f64::INFINITY)`, a
-/// lower bound only), not NaN.
-pub fn hot_range_or_inf<S: ArgSource + ?Sized>(
-    args: &S,
-    call: &str,
-    i: usize,
-) -> ::std::result::Result<HotRange, ::std::string::String> {
-    hot_arg(
-        args,
-        call,
-        i,
-        "an inclusive range (`0..=10`, `0.0..=f64::INFINITY`)",
+        "an inclusive range (`0..=10`, `0.0..=1.0`)",
         hot_to_range,
     )
 }
 
 /// The bounds of an inclusive range (`0..=10`, `0.0..=1.0`, the engine's range value read with
-/// `HotVal::as_range`, or a host's `RangeInclusive<f64>`), neither end NaN. An exclusive range
-/// (`0..10`) is not one: `Slider::new` and `DragValue::range` take a `RangeInclusive`, as
-/// compiled. The ends may be in either order (egui reverses the widget).
+/// `HotVal::as_range`, or a host's `RangeInclusive<f64>`). An exclusive range (`0..10`) is not
+/// one: `Slider::new` and `DragValue::range` take a `RangeInclusive`, as compiled. The ends may
+/// be in either order (egui reverses the widget).
 pub fn hot_to_range(v: &hot_ui::HotVal) -> ::std::option::Option<HotRange> {
-    let r = if let ::std::option::Option::Some((lo, hi, inclusive)) = v.as_range() {
+    if let ::std::option::Option::Some((lo, hi, inclusive)) = v.as_range() {
         if !inclusive {
             return ::std::option::Option::None;
         }
-        match (lo, hi) {
+        return ::std::option::Option::Some(match (lo, hi) {
             (hot_ui::HotVal::Int(a), hot_ui::HotVal::Int(b)) => HotRange::Int(*a, *b),
             (a, b) => HotRange::Float(a.as_float()?, b.as_float()?),
-        }
-    } else {
-        let r = v.downcast_opaque::<::std::ops::RangeInclusive<f64>>()?;
-        HotRange::Float(*r.start(), *r.end())
-    };
-    match r {
-        HotRange::Float(a, b) if a.is_nan() || b.is_nan() => ::std::option::Option::None,
-        r => ::std::option::Option::Some(r),
+        });
     }
+    let r = v.downcast_opaque::<::std::ops::RangeInclusive<f64>>()?;
+    ::std::option::Option::Some(HotRange::Float(*r.start(), *r.end()))
 }
 
 /// An inclusive range of a slider or drag value.
@@ -326,11 +306,11 @@ pub enum HotRange {
 }
 
 impl HotRange {
-    /// Whether both ends are finite.
-    pub fn is_finite(self) -> bool {
+    /// Whether an end is infinite.
+    pub fn is_infinite(self) -> bool {
         match self {
-            HotRange::Int(..) => true,
-            HotRange::Float(a, b) => a.is_finite() && b.is_finite(),
+            HotRange::Int(..) => false,
+            HotRange::Float(a, b) => a.is_infinite() || b.is_infinite(),
         }
     }
 
@@ -367,6 +347,9 @@ pub struct HotSlider {
     pub place: hot_ui::HotPlace,
     /// Its range.
     pub range: HotRange,
+    /// Whether `.logarithmic(true)` was called last (egui's linear slider asserts on an
+    /// infinite end; a logarithmic one takes it).
+    pub logarithmic: bool,
     /// Its builder calls.
     pub ops: ::std::vec::Vec<
         ::std::boxed::Box<dyn for<'a> ::std::ops::FnOnce(__egui::Slider<'a>) -> __egui::Slider<'a>>,
@@ -427,6 +410,7 @@ pub fn hot_place_widget_ctor<S: ArgSource + ?Sized>(
             NodeKind::Slider(HotSlider {
                 place: hot_place(args, c, 0, "a `&mut` number")?,
                 range: hot_range(args, c, 1)?,
+                logarithmic: false,
                 ops: ::std::vec::Vec::new(),
             })
         }
@@ -503,7 +487,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |s| s.smart_aim(v))
                 }
                 NodeM::StepBy => {
-                    let v = hot_f64(a, c, 0)?;
+                    let v = hot_f64_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.step_by(v))
                 }
                 NodeM::TrailingFill => {
@@ -512,6 +496,7 @@ pub fn hot_place_widget_call(
                 }
                 NodeM::Logarithmic => {
                     let v = hot_bool(a, c, 0)?;
+                    w.logarithmic = v;
                     ::std::boxed::Box::new(move |s| s.logarithmic(v))
                 }
                 NodeM::ShowValue => {
@@ -519,7 +504,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |s| s.show_value(v))
                 }
                 NodeM::DragValueSpeed => {
-                    let v = hot_f64(a, c, 0)?;
+                    let v = hot_f64_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |s| s.drag_value_speed(v))
                 }
                 NodeM::Prefix => {
@@ -557,11 +542,11 @@ pub fn hot_place_widget_call(
                 dyn for<'x> ::std::ops::FnOnce(__egui::DragValue<'x>) -> __egui::DragValue<'x>,
             > = match m {
                 NodeM::Speed => {
-                    let v = hot_f64(a, c, 0)?;
+                    let v = hot_f64_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.speed(v))
                 }
                 NodeM::Range => {
-                    let r = hot_range_or_inf(a, c, 0)?;
+                    let r = hot_range(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| match r {
                         HotRange::Int(..) => d.range(r.ints()),
                         HotRange::Float(..) => d.range(r.floats()),
@@ -596,7 +581,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |d| d.update_while_editing(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_size2(a, c, 0)?;
+                    let v = hot_vec2_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |d| d.min_size(v))
                 }
                 _ => return ::std::result::Result::Err(unknown("DragValue")),
@@ -617,7 +602,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.password(v))
                 }
                 NodeM::DesiredWidth => {
-                    let v = hot_extent_or_inf(a, c, 0)?;
+                    let v = hot_f32_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.desired_width(v))
                 }
                 NodeM::DesiredRows => {
@@ -670,7 +655,7 @@ pub fn hot_place_widget_call(
                     ::std::boxed::Box::new(move |e| e.horizontal_align(v))
                 }
                 NodeM::MinSize => {
-                    let v = hot_size2(a, c, 0)?;
+                    let v = hot_vec2_any(a, c, 0)?;
                     ::std::boxed::Box::new(move |e| e.min_size(v))
                 }
                 NodeM::Prefix => {
@@ -707,7 +692,18 @@ pub fn hot_place_widget_show(
             how.add(ui, cb.indeterminate(w.indeterminate))
         }),
         NodeKind::Slider(w) => {
-            let HotSlider { place, range, ops } = w;
+            let HotSlider {
+                place,
+                range,
+                logarithmic,
+                ops,
+            } = w;
+            if range.is_infinite() && !logarithmic {
+                return ::std::result::Result::Err(::std::string::String::from(
+                    "`Slider::new` with an infinite end (`0.0..=f64::INFINITY`) needs \
+                     `.logarithmic(true)`: egui's linear slider cannot spread an infinite range",
+                ));
+            }
             match place.get() {
                 hot_ui::HotVal::Int(_) => hot_with_place::<i64, _>(&place, "Slider::new", |v| {
                     let mut s = __egui::Slider::new(v, range.ints());

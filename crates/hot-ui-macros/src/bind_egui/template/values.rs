@@ -346,7 +346,7 @@ pub fn hot_value_method(
         let t = t.clone();
         let v = match m {
             ValM::Size => t.size(hot_text_size(args, c, 0)?),
-            ValM::ExtraLetterSpacing => t.extra_letter_spacing(hot_f32(args, c, 0)?),
+            ValM::ExtraLetterSpacing => t.extra_letter_spacing(hot_num(args, c, 0, HotNum::LetterSpacing)?),
             ValM::LineHeight => {
                 t.line_height(hot_arg(args, c, 0, "an Option<f32>", |h| match h {
                     hot_ui::HotVal::Opt(::std::option::Option::None) => {
@@ -410,10 +410,10 @@ pub fn hot_value_method(
             ValM::B => n(0).and_then(|_| op(byte(col.b()))),
             ValM::A => n(0).and_then(|_| op(byte(col.a()))),
             ValM::GammaMultiply => {
-                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_unit(args, c, 0)?))))
+                n(1).and_then(|_| op(opaque(col.gamma_multiply(hot_num(args, c, 0, HotNum::Factor)?))))
             }
             ValM::LinearMultiply => {
-                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_unit(args, c, 0)?))))
+                n(1).and_then(|_| op(opaque(col.linear_multiply(hot_num(args, c, 0, HotNum::Factor)?))))
             }
             ValM::ToOpaque => n(0).and_then(|_| op(opaque(col.to_opaque()))),
             ValM::Additive => n(0).and_then(|_| op(opaque(col.additive()))),
@@ -422,7 +422,7 @@ pub fn hot_value_method(
             ValM::LerpToGamma => n(2).and_then(|_| {
                 op(opaque(col.lerp_to_gamma(
                     hot_color(args, c, 0)?,
-                    hot_unit(args, c, 1)?,
+                    hot_f32_any(args, c, 1)?,
                 )))
             }),
             ValM::Blend => n(1).and_then(|_| op(opaque(col.blend(hot_color(args, c, 0)?)))),
@@ -450,7 +450,7 @@ pub fn hot_value_method(
         let p = *p;
         return match m {
             ValM::ToVec2 => n(0).and_then(|_| op(opaque(p.to_vec2()))),
-            ValM::Distance => n(1).and_then(|_| op(float(p.distance(hot_pos2(args, c, 0)?)))),
+            ValM::Distance => n(1).and_then(|_| op(float(p.distance(hot_pos2_any(args, c, 0)?)))),
             ValM::Floor => n(0).and_then(|_| op(opaque(p.floor()))),
             ValM::Round => n(0).and_then(|_| op(opaque(p.round()))),
             ValM::Ceil => n(0).and_then(|_| op(opaque(p.ceil()))),
@@ -468,11 +468,11 @@ pub fn hot_value_method(
             ValM::LeftTop => n(0).and_then(|_| op(opaque(r.left_top()))),
             ValM::RightBottom => n(0).and_then(|_| op(opaque(r.right_bottom()))),
             ValM::Contains => {
-                n(1).and_then(|_| op(hot_ui::HotVal::Bool(r.contains(hot_pos2(args, c, 0)?))))
+                n(1).and_then(|_| op(hot_ui::HotVal::Bool(r.contains(hot_pos2_any(args, c, 0)?))))
             }
-            ValM::Expand => n(1).and_then(|_| op(opaque(r.expand(hot_f32(args, c, 0)?)))),
-            ValM::Shrink => n(1).and_then(|_| op(opaque(r.shrink(hot_f32(args, c, 0)?)))),
-            ValM::Translate => n(1).and_then(|_| op(opaque(r.translate(hot_vec2(args, c, 0)?)))),
+            ValM::Expand => n(1).and_then(|_| op(opaque(r.expand(hot_f32_any(args, c, 0)?)))),
+            ValM::Shrink => n(1).and_then(|_| op(opaque(r.shrink(hot_f32_any(args, c, 0)?)))),
+            ValM::Translate => n(1).and_then(|_| op(opaque(r.translate(hot_vec2_any(args, c, 0)?)))),
             ValM::Floor => n(0).and_then(|_| op(opaque(r.floor()))),
             ValM::Round => n(0).and_then(|_| op(opaque(r.round()))),
             ValM::Ceil => n(0).and_then(|_| op(opaque(r.ceil()))),

@@ -154,23 +154,23 @@ pub fn hot_window_call(
                 NodeM::Resizable => w.window.resizable(hot_vec2b(a, c, 0)?),
                 NodeM::TitleBar => w.window.title_bar(hot_bool(a, c, 0)?),
                 NodeM::DefaultOpen => w.window.default_open(hot_bool(a, c, 0)?),
-                NodeM::DefaultPos => w.window.default_pos(hot_pos2(a, c, 0)?),
-                NodeM::FixedPos => w.window.fixed_pos(hot_pos2(a, c, 0)?),
-                NodeM::CurrentPos => w.window.current_pos(hot_pos2(a, c, 0)?),
-                NodeM::DefaultSize => w.window.default_size(hot_size2(a, c, 0)?),
-                NodeM::FixedSize => w.window.fixed_size(hot_size2(a, c, 0)?),
-                NodeM::DefaultWidth => w.window.default_width(hot_extent(a, c, 0)?),
-                NodeM::DefaultHeight => w.window.default_height(hot_extent(a, c, 0)?),
-                NodeM::MinWidth => w.window.min_width(hot_extent(a, c, 0)?),
-                NodeM::MinHeight => w.window.min_height(hot_extent(a, c, 0)?),
-                NodeM::MaxWidth => w.window.max_width(hot_extent_or_inf(a, c, 0)?),
-                NodeM::MaxHeight => w.window.max_height(hot_extent_or_inf(a, c, 0)?),
-                NodeM::MinSize => w.window.min_size(hot_size2(a, c, 0)?),
-                NodeM::MaxSize => w.window.max_size(hot_size2_or_inf(a, c, 0)?),
+                NodeM::DefaultPos => w.window.default_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+                NodeM::FixedPos => w.window.fixed_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+                NodeM::CurrentPos => w.window.current_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+                NodeM::DefaultSize => w.window.default_size(hot_num2(a, c, 0, HotNum::AtLeast32)?),
+                NodeM::FixedSize => w.window.fixed_size(hot_vec2_any(a, c, 0)?),
+                NodeM::DefaultWidth => w.window.default_width(hot_num(a, c, 0, HotNum::AtLeast32)?),
+                NodeM::DefaultHeight => w.window.default_height(hot_num(a, c, 0, HotNum::NotNegInf)?),
+                NodeM::MinWidth => w.window.min_width(hot_f32_any(a, c, 0)?),
+                NodeM::MinHeight => w.window.min_height(hot_f32_any(a, c, 0)?),
+                NodeM::MaxWidth => w.window.max_width(hot_f32_any(a, c, 0)?),
+                NodeM::MaxHeight => w.window.max_height(hot_f32_any(a, c, 0)?),
+                NodeM::MinSize => w.window.min_size(hot_vec2_any(a, c, 0)?),
+                NodeM::MaxSize => w.window.max_size(hot_vec2_any(a, c, 0)?),
                 NodeM::Anchor => {
                     hot_arity(a, c, 2)?;
                     w.window
-                        .anchor(hot_opaque(a, c, 0, "an Align2")?, hot_vec2(a, c, 1)?)
+                        .anchor(hot_opaque(a, c, 0, "an Align2")?, hot_num2(a, c, 1, HotNum::Coord)?)
                 }
                 NodeM::Pivot => w.window.pivot(hot_opaque(a, c, 0, "an Align2")?),
                 NodeM::Constrain => w.window.constrain(hot_bool(a, c, 0)?),
@@ -220,10 +220,10 @@ pub fn hot_window_call(
             }
             NodeM::Resizable => p.resizable(hot_bool(a, c, 0)?),
             NodeM::ShowSeparatorLine => p.show_separator_line(hot_bool(a, c, 0)?),
-            NodeM::DefaultSize => p.default_size(hot_extent(a, c, 0)?),
-            NodeM::MinSize => p.min_size(hot_extent(a, c, 0)?),
-            NodeM::MaxSize => p.max_size(hot_extent_or_inf(a, c, 0)?),
-            NodeM::ExactSize => p.exact_size(hot_extent(a, c, 0)?),
+            NodeM::DefaultSize => p.default_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
+            NodeM::MinSize => p.min_size(hot_f32_any(a, c, 0)?),
+            NodeM::MaxSize => p.max_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
+            NodeM::ExactSize => p.exact_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),
             NodeM::DragToOpen => p.drag_to_open(hot_bool(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Panel")),
@@ -266,14 +266,14 @@ pub fn hot_window_call(
             NodeM::Enabled => ar.enabled(hot_bool(a, c, 0)?),
             NodeM::Sense => ar.sense(hot_opaque(a, c, 0, "a Sense")?),
             NodeM::Order => ar.order(hot_enum(a, c, 0, "Order")?),
-            NodeM::DefaultPos => ar.default_pos(hot_pos2(a, c, 0)?),
-            NodeM::FixedPos => ar.fixed_pos(hot_pos2(a, c, 0)?),
-            NodeM::CurrentPos => ar.current_pos(hot_pos2(a, c, 0)?),
-            NodeM::DefaultSize => ar.default_size(hot_size2(a, c, 0)?),
+            NodeM::DefaultPos => ar.default_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+            NodeM::FixedPos => ar.fixed_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+            NodeM::CurrentPos => ar.current_pos(hot_pos(a, c, 0, HotNum::Coord)?),
+            NodeM::DefaultSize => ar.default_size(hot_num2(a, c, 0, HotNum::AtLeast32)?),
             NodeM::Pivot => ar.pivot(hot_opaque(a, c, 0, "an Align2")?),
             NodeM::Anchor => {
                 hot_arity(a, c, 2)?;
-                ar.anchor(hot_opaque(a, c, 0, "an Align2")?, hot_vec2(a, c, 1)?)
+                ar.anchor(hot_opaque(a, c, 0, "an Align2")?, hot_num2(a, c, 1, HotNum::Coord)?)
             }
             NodeM::Constrain => ar.constrain(hot_bool(a, c, 0)?),
             NodeM::FadeIn => ar.fade_in(hot_bool(a, c, 0)?),
@@ -359,8 +359,8 @@ pub fn hot_window_call(
                 return hot_after_closure(NodeOut::Value(hot_opaque_val(r)), err.into_inner());
             }
             NodeM::SelectedText => cb.selected_text(hot_widget_text(a, c, 0)?),
-            NodeM::Width => cb.width(hot_extent(a, c, 0)?),
-            NodeM::Height => cb.height(hot_extent(a, c, 0)?),
+            NodeM::Width => cb.width(hot_f32_any(a, c, 0)?),
+            NodeM::Height => cb.height(hot_f32_any(a, c, 0)?),
             NodeM::WrapMode => cb.wrap_mode(hot_enum(a, c, 0, "TextWrapMode")?),
             NodeM::Wrap => cb.wrap(),
             NodeM::Truncate => cb.truncate(),
@@ -398,10 +398,10 @@ pub fn hot_window_call(
             }
             NodeM::Open => p.open(hot_bool(a, c, 0)?),
             NodeM::CloseBehavior => p.close_behavior(hot_enum(a, c, 0, "PopupCloseBehavior")?),
-            NodeM::Gap => p.gap(hot_extent(a, c, 0)?),
-            NodeM::Width => p.width(hot_extent(a, c, 0)?),
+            NodeM::Gap => p.gap(hot_num(a, c, 0, HotNum::Gap)?),
+            NodeM::Width => p.width(hot_num(a, c, 0, HotNum::AtLeast32)?),
             NodeM::AtPointer => p.at_pointer(),
-            NodeM::AtPosition => p.at_position(hot_pos2(a, c, 0)?),
+            NodeM::AtPosition => p.at_position(hot_pos(a, c, 0, HotNum::Coord)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),
             NodeM::Id => p.id(hot_opaque(a, c, 0, "an Id")?),
             _ => return ::std::result::Result::Err(unknown("Popup")),

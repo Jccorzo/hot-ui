@@ -37,7 +37,7 @@ pub fn hot_widget_ctor<S: ArgSource + ?Sized>(
         }
         FnM::ProgressBarNew => {
             hot_arity(args, c, 1)?;
-            NodeKind::ProgressBar(__egui::ProgressBar::new(hot_f32(args, c, 0)?))
+            NodeKind::ProgressBar(__egui::ProgressBar::new(hot_f32_any(args, c, 0)?))
         }
         FnM::HyperlinkNew => {
             hot_arity(args, c, 1)?;
@@ -87,15 +87,15 @@ pub fn hot_widget_call(
     let next = match kind {
         NodeKind::Button(b) => NodeKind::Button(match m {
             NodeM::Fill => b.fill(hot_color(a, c, 0)?),
-            NodeM::Stroke => b.stroke(hot_stroke(a, c, 0)?),
+            NodeM::Stroke => b.stroke(hot_stroke(a, c, 0, HotNum::Any)?),
             NodeM::Small => b.small(),
             NodeM::Frame => b.frame(hot_bool(a, c, 0)?),
             NodeM::FrameWhenInactive => b.frame_when_inactive(hot_bool(a, c, 0)?),
             NodeM::Sense => b.sense(hot_opaque(a, c, 0, "a Sense")?),
-            NodeM::MinSize => b.min_size(hot_size2(a, c, 0)?),
+            NodeM::MinSize => b.min_size(hot_vec2_any(a, c, 0)?),
             NodeM::CornerRadius => b.corner_radius(hot_corner_radius(a, c, 0)?),
             NodeM::Selected => b.selected(hot_bool(a, c, 0)?),
-            NodeM::Gap => b.gap(hot_extent(a, c, 0)?),
+            NodeM::Gap => b.gap(hot_f32_any(a, c, 0)?),
             NodeM::WrapMode => b.wrap_mode(hot_enum(a, c, 0, "TextWrapMode")?),
             NodeM::Wrap => b.wrap(),
             NodeM::Truncate => b.truncate(),
@@ -116,21 +116,21 @@ pub fn hot_widget_call(
             _ => return ::std::result::Result::Err(unknown("Label")),
         }),
         NodeKind::Separator(s) => NodeKind::Separator(match m {
-            NodeM::Spacing => s.spacing(hot_extent(a, c, 0)?),
+            NodeM::Spacing => s.spacing(hot_num(a, c, 0, HotNum::Extent)?),
             NodeM::Horizontal => s.horizontal(),
             NodeM::Vertical => s.vertical(),
-            NodeM::Grow => s.grow(hot_f32(a, c, 0)?),
-            NodeM::Shrink => s.shrink(hot_f32(a, c, 0)?),
+            NodeM::Grow => s.grow(hot_f32_any(a, c, 0)?),
+            NodeM::Shrink => s.shrink(hot_f32_any(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Separator")),
         }),
         NodeKind::Spinner(s) => NodeKind::Spinner(match m {
-            NodeM::Size => s.size(hot_extent(a, c, 0)?),
+            NodeM::Size => s.size(hot_num(a, c, 0, HotNum::Extent)?),
             NodeM::Color => s.color(hot_color(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Spinner")),
         }),
         NodeKind::ProgressBar(p) => NodeKind::ProgressBar(match m {
-            NodeM::DesiredWidth => p.desired_width(hot_extent(a, c, 0)?),
-            NodeM::DesiredHeight => p.desired_height(hot_extent(a, c, 0)?),
+            NodeM::DesiredWidth => p.desired_width(hot_num(a, c, 0, HotNum::Extent)?),
+            NodeM::DesiredHeight => p.desired_height(hot_num(a, c, 0, HotNum::Extent)?),
             NodeM::Fill => p.fill(hot_color(a, c, 0)?),
             NodeM::Text => p.text(hot_widget_text(a, c, 0)?),
             NodeM::ShowPercentage => p.show_percentage(),

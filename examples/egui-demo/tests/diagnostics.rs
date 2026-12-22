@@ -109,7 +109,7 @@ fn unknown_function() {
 fn wrong_argument_type() {
     assert_diag(
         "ui.add_space(\"wide\");",
-        "`add_space` expects a number between -1e9 and 1e9 as argument 1, got str",
+        "`add_space` expects a number (not NaN) as argument 1, got str",
         None,
     );
     assert_diag(
@@ -235,7 +235,7 @@ fn values_egui_asserts_on_are_diagnostics() {
     for (body, message) in [
         (
             "ui.set_width(-1.0);",
-            "`set_width` expects a size (a number from 0 to 1e9)",
+            "`set_width` expects a size (a number >= 0, or `f32::INFINITY`)",
         ),
         (
             "ui.set_min_height(-1.0);",
@@ -247,11 +247,11 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "ui.allocate_space(egui::vec2(-10.0, 1.0));",
-            "`allocate_space` expects a size (a Vec2 with both parts from 0 to 1e9)",
+            "`allocate_space` expects a Vec2, each part a size (a number >= 0, or `f32::INFINITY`)",
         ),
         (
             "ui.add_sized([-1.0, 1.0], Button::new(\"x\"));",
-            "`add_sized` expects a size",
+            "`add_sized` expects a Vec2, each part a size",
         ),
         (
             "ui.add(egui::Spinner::new().size(-4.0));",
@@ -266,12 +266,8 @@ fn values_egui_asserts_on_are_diagnostics() {
             "`desired_width` expects a size",
         ),
         (
-            "egui::Grid::new(\"g\").min_col_width(-1.0).show(ui, |ui| { ui.label(\"x\"); });",
-            "`min_col_width` expects a size",
-        ),
-        (
             "egui::Grid::new(\"g\").start_row(100000000000).show(ui, |ui| { ui.label(\"x\"); });",
-            "`start_row` expects a row or column number (0 to 65536)",
+            "`start_row` expects a row number (0 to 4194304)",
         ),
         (
             "let mut f = 0.0; ui.add(egui::DragValue::new(&mut f).max_decimals(1000));",
@@ -283,11 +279,11 @@ fn values_egui_asserts_on_are_diagnostics() {
         ),
         (
             "let mut n = 0; ui.add(egui::Slider::new(&mut n, 0..10));",
-            "`Slider::new` expects an inclusive range with finite ends (`0..=10`, `0.0..=1.0`) as argument 2",
+            "`Slider::new` expects an inclusive range (`0..=10`, `0.0..=1.0`) as argument 2",
         ),
         (
             "ui.label(RichText::new(\"x\").size(-1.0));",
-            "`size` expects a text size (above 0, at most 2048)",
+            "`size` expects a text size (above 0, at most 4096)",
         ),
         (
             "ui.label(RichText::new(\"x\").size(0));",
@@ -306,88 +302,110 @@ fn values_egui_asserts_on_are_diagnostics() {
     }
 }
 
-/// The guest's NaN, infinity (`1.0 / 0.0`) and numbers past `f32`'s useful range are
-/// diagnostics wherever egui would assert on them, compute NaN from them, or loop over them.
+/// The numbers compiled egui panics on (in a debug build) are diagnostics: NaN where egui
+/// asserts on it, negative sizes, positions past `f32::MAX / 32`, negative or non-finite
+/// colour factors, a linear slider with an infinite end; and, checked at `show`, what depends
+/// on the scroll axes or the parent layout.
 #[test]
-fn numbers_out_of_domain_are_diagnostics() {
+fn numbers_egui_panics_on_are_diagnostics() {
     let nan = "let nan = 0.0_f32 / 0.0; let inf = 1.0_f32 / 0.0;";
     for (body, message) in [
         (
             "ui.add_space(nan);",
-            "`add_space` expects a number between -1e9 and 1e9",
+            "`add_space` expects a number (not NaN)",
         ),
         (
-            "ui.add_space(inf);",
-            "`add_space` expects a number between -1e9 and 1e9",
+            "ui.allocate_space(egui::vec2(-1.0, 1.0));",
+            "`allocate_space` expects a Vec2, each part a size (a number >= 0, or `f32::INFINITY`)",
         ),
         (
-            "ui.add_space(1e30);",
-            "`add_space` expects a number between -1e9 and 1e9",
+            "ui.label(RichText::new(\"x\").extra_letter_spacing(3.0e9));",
+            "`extra_letter_spacing` expects a spacing between -2^31 and 2^31",
         ),
         (
-            "ui.set_width(inf);",
-            "`set_width` expects a size (a number from 0 to 1e9)",
-        ),
-        (
-            "ui.set_max_width(nan);",
-            "`set_max_width` expects a size (a number from 0 to 1e9, or `f32::INFINITY`)",
+            "ui.set_width(nan);",
+            "`set_width` expects a size (a number >= 0, or `f32::INFINITY`)",
         ),
         ("ui.set_max_width(-inf);", "`set_max_width` expects a size"),
         (
-            "ui.set_opacity(nan);",
-            "`set_opacity` expects a number from 0.0 to 1.0",
-        ),
-        (
-            "ui.set_opacity(1.5);",
-            "`set_opacity` expects a number from 0.0 to 1.0",
-        ),
-        (
-            "ui.multiply_opacity(-0.5);",
-            "`multiply_opacity` expects a number from 0.0 to 1.0",
-        ),
-        (
             "Frame::new().multiply_with_opacity(-0.5).show(ui, |ui| { ui.label(\"x\"); });",
-            "`multiply_with_opacity` expects a number from 0.0 to 1.0",
+            "`multiply_with_opacity` expects a factor (a finite number >= 0)",
         ),
         (
-            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(2.0)));",
-            "`gamma_multiply` expects a number from 0.0 to 1.0",
+            "Frame::new().multiply_with_opacity(inf).show(ui, |ui| { ui.label(\"x\"); });",
+            "`multiply_with_opacity` expects a factor",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(-1.0)));",
+            "`gamma_multiply` expects a factor (a finite number >= 0)",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").color(Color32::RED.linear_multiply(nan)));",
+            "`linear_multiply` expects a factor",
         ),
         (
             "egui::ScrollArea::vertical().vertical_scroll_offset(nan).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset` expects a number between -1e9 and 1e9",
+            "`vertical_scroll_offset` expects a number (not NaN)",
         ),
         (
-            "egui::ScrollArea::vertical().vertical_scroll_offset(3.0e38).show(ui, |ui| { ui.label(\"x\"); });",
-            "`vertical_scroll_offset` expects a number between -1e9 and 1e9",
+            "egui::ScrollArea::horizontal().vertical_scroll_offset(3.0e38).show(ui, |ui| { ui.label(\"x\"); });",
+            "`vertical_scroll_offset(300000000000000000000000000000000000000)` on an axis that does not scroll must be between `-f32::MAX / 32` and `f32::MAX / 32`",
+        ),
+        (
+            "egui::ScrollArea::vertical().hscroll(false).horizontal_scroll_offset(-inf).show(ui, |ui| { ui.label(\"x\"); });",
+            "`horizontal_scroll_offset(-inf)` on an axis that does not scroll",
+        ),
+        (
+            "egui::ScrollArea::vertical().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); });",
+            "`max_width(-inf)` on an axis that does not scroll must be at least `-f32::MAX / 32` here",
+        ),
+        (
+            "ui.horizontal(|ui| { egui::ScrollArea::neither().max_height(-f32::MAX).show(ui, |ui| { ui.label(\"x\"); }); });",
+            "`max_height(-340282350000000000000000000000000000000)` on an axis that does not scroll",
         ),
         (
             "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=(inf as f64)));",
-            "`Slider::new` expects an inclusive range with finite ends",
-        ),
-        (
-            "let mut v = 0.0; ui.add(egui::DragValue::new(&mut v).range((nan as f64)..=1.0));",
-            "`range` expects an inclusive range (`0..=10`, `0.0..=f64::INFINITY`)",
+            "`Slider::new` with an infinite end (`0.0..=f64::INFINITY`) needs `.logarithmic(true)`",
         ),
         (
             "egui::Window::new(\"w\").default_pos(egui::pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`default_pos` expects a Pos2 (both parts between -1e9 and 1e9)",
+            "`default_pos` expects a Pos2, each part a coordinate (a number up to `f32::MAX / 32`, not NaN)",
         ),
         (
             "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(3.0e38, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "`fixed_pos` expects a Pos2",
         ),
         (
-            "egui::Window::new(\"w\").anchor(egui::Align2::CENTER_CENTER, egui::vec2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`anchor` expects a Vec2 (both parts between -1e9 and 1e9)",
+            "egui::Window::new(\"w\").anchor(egui::Align2::CENTER_CENTER, egui::vec2(inf, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`anchor` expects a Vec2, each part a coordinate (a number up to `f32::MAX / 32`, not NaN)",
         ),
         (
-            "egui::Window::new(\"w\").max_size(egui::vec2(nan, inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-            "`max_size` expects a size (a Vec2 with both parts from 0 to 1e9, or `f32::INFINITY`)",
+            "egui::Window::new(\"w\").default_width(-inf).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_width` expects a number from `-f32::MAX / 32` up",
         ),
         (
-            "ui.label(RichText::new(\"x\").color(Color32::RED)); egui::Frame::new().stroke(egui::Stroke::new(nan, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
-            "`stroke` expects",
+            "egui::Window::new(\"w\").default_size(egui::vec2(-inf, 1.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+            "`default_size` expects a Vec2, each part a number from `-f32::MAX / 32` up",
+        ),
+        (
+            "egui::Panel::left(\"p\").exact_size(-inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
+            "`exact_size` expects a number (not -inf)",
+        ),
+        (
+            "Frame::new().stroke(egui::Stroke::new(nan, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
+            "`stroke` expects a Stroke or (width, Color32), the width a finite number",
+        ),
+        (
+            "egui::Grid::new(\"g\").min_col_width(nan).show(ui, |ui| { ui.label(\"x\"); });",
+            "`min_col_width` expects a number (not NaN)",
+        ),
+        (
+            "ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { egui::Grid::new(\"g\").min_col_width(inf).show(ui, |ui| { ui.label(\"x\"); }); });",
+            "`min_col_width(inf)` in a right-to-left layout",
+        ),
+        (
+            "ui.label(RichText::new(\"x\").size(nan));",
+            "`size` expects a text size",
         ),
         (
             "let mut i = 0; egui::ComboBox::from_id_salt(\"c\").show_index(ui, &mut i, 100000000, |i| format!(\"{i}\"));",
@@ -398,23 +416,44 @@ fn numbers_out_of_domain_are_diagnostics() {
     }
 }
 
-/// `f32::INFINITY` means "no limit" to egui for a maximum size and a desired width: those
-/// accept it (here as `1.0 / 0.0`), and the frame runs.
+/// What compiled egui accepts the bridge accepts: `f32::INFINITY` as "no limit", sizes and
+/// spacings that are negative where egui takes them, opacities and colour factors above 1,
+/// a logarithmic slider to infinity, NaN where egui ignores it (`set_opacity`).
 #[test]
-fn infinity_is_accepted_where_egui_means_no_limit() {
-    run_ok(
-        "let inf = 1.0_f32 / 0.0;\n\
-         ui.set_max_width(inf);\n\
-         ui.set_max_height(inf);\n\
-         ui.set_max_size(egui::vec2(inf, inf));\n\
-         ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(inf));\n\
-         egui::ScrollArea::vertical().max_height(inf).max_width(inf).show(ui, |ui| { ui.label(\"x\"); });\n\
-         egui::Grid::new(\"g\").max_col_width(inf).show(ui, |ui| { ui.label(\"x\"); });\n\
-         egui::Window::new(\"w\").max_width(inf).max_height(inf).max_size(egui::vec2(inf, inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });\n\
-         egui::Panel::left(\"p\").max_size(inf).show_inside(ui, |ui| { ui.label(\"x\"); });\n\
-         let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=(1.0_f64 / 0.0)));\n\
-         let mut w = 1.0; ui.add(egui::DragValue::new(&mut w).range((-1.0_f64 / 0.0)..=0.0));",
-    );
+fn numbers_egui_accepts_are_accepted() {
+    for body in [
+        "ui.set_max_width(inf);",
+        "ui.set_max_height(inf);",
+        "ui.set_max_size(egui::vec2(inf, inf));",
+        "ui.add_space(-4.0);",
+        "ui.add_space(-1.0e37);",
+        "ui.add_space(1.0e30);",
+        "ui.allocate_space(egui::vec2(1.0e30, 0.0));",
+        "egui::Grid::new(\"m\").min_col_width(inf).min_row_height(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Panel::left(\"q\").exact_size(-f32::MAX).show_inside(ui, |ui| { ui.label(\"x\"); });",
+        "ui.set_opacity(1.5);",
+        "ui.multiply_opacity(nan);",
+        "ui.set_row_height(-3.0);",
+        "ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(inf));",
+        "egui::ScrollArea::vertical().max_height(inf).max_width(-1.0).vertical_scroll_offset(-f32::MAX).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Grid::new(\"g\").max_col_width(inf).spacing([4.0, -2.0]).min_row_height(-1.0).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Window::new(\"w\").min_width(-5.0).max_width(inf).max_size(egui::vec2(inf, inf)).default_pos(egui::pos2(-1.0e30, -inf)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+        "egui::Panel::left(\"p\").min_size(-1.0).max_size(inf).show_inside(ui, |ui| { ui.label(\"x\"); });",
+        "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(1.5).linear_multiply(2.0).lerp_to_gamma(Color32::BLUE, 1.25)));",
+        "Frame::new().multiply_with_opacity(1.5).inner_margin(-3.0).stroke(egui::Stroke::new(-1.0, Color32::RED)).show(ui, |ui| { ui.label(\"x\"); });",
+        "ui.add(Button::new(\"b\").min_size(egui::vec2(-5.0, nan)).gap(-2.0).stroke(egui::Stroke::new(inf, Color32::RED)));",
+        "ui.add(egui::ProgressBar::new(nan));",
+        "ui.label(RichText::new(\"big\").size(4000.0));",
+        "let mut v = 1.0; ui.add(egui::Slider::new(&mut v, 0.0..=(1.0_f64 / 0.0)).logarithmic(true));",
+        "let mut d = 1.0; ui.add(egui::DragValue::new(&mut d).range((-1.0_f64 / 0.0)..=(0.0_f64 / 0.0)).speed(-1.0));",
+        "ui.horizontal(|ui| { egui::ScrollArea::neither().max_width(-inf).show(ui, |ui| { ui.label(\"x\"); }); });",
+        "egui::ScrollArea::horizontal().max_width(-inf).max_height(inf).show(ui, |ui| { ui.label(\"x\"); });",
+        "egui::Grid::new(\"h\").num_columns(1000000000).show(ui, |ui| { ui.label(\"x\"); });",
+    ] {
+        let full = format!("let inf = 1.0_f32 / 0.0; let nan = 0.0_f32 / 0.0; {body}");
+        let r = std::panic::catch_unwind(|| run_ok(&full));
+        assert!(r.is_ok(), "{body}");
+    }
 }
 
 /// The same with the constants written as in compiled code (`f32::INFINITY`, `f32::NAN`,
@@ -424,46 +463,32 @@ fn number_constants_reach_the_same_checks() {
     run_ok(
         "ui.set_max_width(f32::INFINITY);\n\
          ui.add(egui::TextEdit::singleline(&mut String::new()).desired_width(f32::INFINITY));\n\
-         egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| { ui.label(\"x\"); });\n\
-         let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));",
+         egui::ScrollArea::vertical().max_height(f32::INFINITY).vertical_scroll_offset(f32::MAX).show(ui, |ui| { ui.label(\"x\"); });\n\
+         let mut v = 1.0; ui.add(egui::DragValue::new(&mut v).range(0.0..=f64::INFINITY));\n\
+         let mut w = 1.0; ui.add(egui::Slider::new(&mut w, 0.0..=f64::INFINITY).logarithmic(true));\n\
+         egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX / 32.0, -f32::MAX)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
     );
     for (body, message) in [
         (
             "ui.add_space(f32::NAN);",
-            "`add_space` expects a number between -1e9 and 1e9",
+            "`add_space` expects a number (not NaN)",
         ),
-        (
-            "ui.add_space(f32::INFINITY);",
-            "`add_space` expects a number between -1e9 and 1e9",
-        ),
-        (
-            "ui.add_space(f32::MAX);",
-            "`add_space` expects a number between -1e9 and 1e9",
-        ),
-        ("ui.set_width(f32::INFINITY);", "`set_width` expects a size"),
-        (
-            "ui.set_max_width(f32::NAN);",
-            "`set_max_width` expects a size",
-        ),
+        ("ui.set_width(f32::NAN);", "`set_width` expects a size"),
         (
             "ui.set_max_width(f32::NEG_INFINITY);",
             "`set_max_width` expects a size",
         ),
         (
             "let mut v = 0.0; ui.add(egui::Slider::new(&mut v, 0.0..=f64::INFINITY));",
-            "`Slider::new` expects an inclusive range with finite ends",
-        ),
-        (
-            "let mut v = 0.0; ui.add(egui::DragValue::new(&mut v).range(f64::NAN..=1.0));",
-            "`range` expects an inclusive range",
+            "`Slider::new` with an infinite end (`0.0..=f64::INFINITY`) needs `.logarithmic(true)`",
         ),
         (
             "egui::Area::new(egui::Id::new(\"a\")).fixed_pos(egui::pos2(f32::MAX, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
             "`fixed_pos` expects a Pos2",
         ),
         (
-            "ui.set_opacity(f32::NAN);",
-            "`set_opacity` expects a number from 0.0 to 1.0",
+            "ui.label(RichText::new(\"x\").color(Color32::RED.gamma_multiply(f32::INFINITY)));",
+            "`gamma_multiply` expects a factor",
         ),
     ] {
         assert_diag(body, message, None);
