@@ -1728,6 +1728,14 @@ impl Rw<'_> {
                 }
             }
         }
+        // `f(*x)`: a copy of what `x` points to, never `x`'s place (which a bare name would be).
+        if let ExprKind::Unary {
+            op: UnOp::Deref, ..
+        } = &e.kind
+        {
+            let v = self.expr(e, env);
+            return if v.as_var().is_some() { deref(v) } else { v };
+        }
         if let Some((hoists, p)) = self.returned_place(e, env) {
             let p = wrap_hoists(hoists, p, e.span);
             return mk(ExprKind::RefMut(Box::new(p)), e.span);

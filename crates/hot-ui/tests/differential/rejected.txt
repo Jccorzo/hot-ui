@@ -1,5 +1,5 @@
 # Cases rustc rejected at the last regeneration, by first error.
-# generated 26116, kept 17874, rejected 8242
+# generated 26123, kept 17881, rejected 8242
 # feasible dimension pairs 11333, uncovered by kept cases 410
 # uncovered: target=field ctx=closure_sib
 # uncovered: target=nested ctx=closure_sib

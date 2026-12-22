@@ -1006,4 +1006,39 @@ fn z_@ID(v: &Vec<i64>) -> usize { v.len() - 1 }
 fn w_@ID(v: &mut Vec<i64>) -> usize { let n = v.len(); v.push(1); n - 1 }"###,
         r###"let v = vec![1, 2]; let n = if v.is_empty() { 0 } else { v.len() - 1 }; let (a, b) = (v.len(), 1); let q = v.iter().map(|x: &i64| x.checked_sub(5)).collect::<Vec<_>>(); let k = a - b; format!("{n} {k} {:?}", q)"###,
     ),
+    (
+        "deref_arg_a",
+        r###""###,
+        r###"let mut n = 1i64; let mut f1 = |x: &mut i64| { let mut f2 = |mut x: i64| { x = 42; x }; f2(*x) }; let k = f1(&mut n); format!("{n} {k}")"###,
+    ),
+    (
+        "deref_arg_b",
+        r###""###,
+        r###"let mut n = 1i64; let r = &mut n; let mut f2 = |mut x: i64| { x += 42; x }; let k = f2(*r); format!("{n} {k}")"###,
+    ),
+    (
+        "deref_arg_c",
+        r###"fn h_@ID(x: &mut i64) -> i64 { let f = |mut y: i64| { y += 5; y }; f(*x) + f((*x)) }"###,
+        r###"let mut n = 1i64; let k = h_@ID(&mut n); format!("{n} {k}")"###,
+    ),
+    (
+        "deref_arg_d",
+        r###""###,
+        r###"let mut n = 1i64; let mut f1 = |x: &mut i64| { let mut f2 = |mut x: i64| { let mut f3 = || { x = 42; }; f3(); x }; f2(*x) + f2((*x)) }; let k = f1(&mut n); format!("{n} {k}")"###,
+    ),
+    (
+        "deref_arg_e",
+        r###""###,
+        r###"let mut v = vec![1i64]; let mut f2 = |mut x: i64| { x += 1; x }; let mut t = 0; for x in v.iter_mut() { t += f2(*x); } let f3 = |mut o: Option<i64>| { o.take() }; let mut o = Some(4); let p = &mut o; let q = f3(*p); format!("{:?} {t} {:?} {:?}", v, o, q)"###,
+    ),
+    (
+        "deref_arg_f",
+        r###""###,
+        r###"let mut n = 1i64; let mut f1 = |x: &mut i64| { let mut f2 = |y: &mut i64| { *y += 1; }; f2(x); f2(&mut *x); }; f1(&mut n); let mut g = |k: &mut i64| { let mut j = |mut x: i64| { x += 1; x }; *k += j(*k); }; g(&mut n); format!("{n}")"###,
+    ),
+    (
+        "deref_arg_g",
+        r###""###,
+        r###"let n = 1i64; let mut f2 = |mut x: i64| { x += 1; x }; let a = f2(n); let b = f2(n); let m = 3i64; let mut m2 = m; let c = f2(m2); m2 += 1; let r = &m2; let d = f2(*r); format!("{n} {a} {b} {c} {d} {m2}")"###,
+    ),
 ];
