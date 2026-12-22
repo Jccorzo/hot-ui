@@ -508,6 +508,40 @@ impl Lower<'_> {
         })
     }
 
+    /// Whether receiver `r` is a `&mut` to the value: `&mut self`, `self: &mut Self`,
+    /// `self: &mut Card`. A receiver behind a pointer (`self: Box<Self>`) is refused.
+    fn receiver_by_mut_ref(&self, r: &syn::Receiver) -> LResult<bool> {
+        if r.colon_token.is_none() {
+            return Ok(r.reference.is_some() && r.mutability.is_some());
+        }
+        fn plain(mut ty: &syn::Type) -> &syn::Type {
+            while let syn::Type::Paren(syn::TypeParen { elem, .. })
+            | syn::Type::Group(syn::TypeGroup { elem, .. }) = ty
+            {
+                ty = elem;
+            }
+            ty
+        }
+        let (inner, by_mut) = match plain(&r.ty) {
+            syn::Type::Reference(t) => (plain(&t.elem), t.mutability.is_some()),
+            t => (t, false),
+        };
+        let itself = match inner {
+            syn::Type::Path(p) if p.qself.is_none() => p.path.segments.last().is_some_and(|s| {
+                !["Box", "Rc", "Arc", "Pin"].contains(&s.ident.to_string().as_str())
+            }),
+            _ => false,
+        };
+        if !itself {
+            return self.err(
+                r.ty.span(),
+                "this receiver type is not supported in a hot view: take `self`, `&self` or \
+                 `&mut self`",
+            );
+        }
+        Ok(by_mut)
+    }
+
     /// `kind`, a loop, with its label if it has one.
     fn labeled(&self, label: Option<&syn::Label>, kind: ExprKind, span: Span) -> ExprKind {
         match label {
@@ -1360,7 +1394,7 @@ fn lower_fn_mode(
                 params.push(ParamIr {
                     name: "self".to_string(),
                     kind: ParamKind::Value,
-                    by_mut_ref: r.reference.is_some() && r.mutability.is_some(),
+                    by_mut_ref: l.receiver_by_mut_ref(r)?,
                 });
             }
             syn::FnArg::Receiver(r) => {
