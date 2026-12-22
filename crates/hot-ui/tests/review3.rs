@@ -1,0 +1,212 @@
+//! Review 3 of the branch: defects in the fixes for review 2, each a failing test kept
+//! `#[ignore]`d. Every expectation is what the same code gives compiled by rustc.
+
+#![cfg(feature = "vm")]
+
+mod imm;
+use imm::*;
+
+use hot_ui::{EvalLimits, HotEngine, HotPlace, HotVal, RtVal};
+
+const TYPES: &str = r#"
+#[derive(Clone, Debug, Default)]
+pub struct Item { pub on: bool, pub name: String }
+
+#[derive(Clone, Debug, Default)]
+pub enum Mode { #[default] Off, Custom(f64), Named { label: String } }
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub on: bool, pub name: String, pub v: f64, pub count: i64,
+    pub items: Vec<Item>, pub selected: Option<Item>, pub mode: Mode,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct S { pub n: i64, pub xs: Vec<i64> }
+
+pub fn init() -> State {
+    State {
+        on: false,
+        name: "a".to_string(),
+        v: 1.0,
+        count: 0,
+        items: vec![Item { on: false, name: "x".to_string() }, Item { on: true, name: "y".to_string() }],
+        selected: Some(Item { on: false, name: "sel".to_string() }),
+        mode: Mode::Custom(1.0),
+    }
+}
+"#;
+
+fn engine(body: &str) -> HotEngine {
+    let mut e = HotEngine::new(EvalLimits::DEFAULT);
+    e.upsert_module("m", &format!("{TYPES}\n{body}"))
+        .expect("upserts");
+    e
+}
+
+fn try_run(e: &HotEngine, f: &str) -> (Result<HotVal, hot_ui::HotDiagnostic>, HotPlace, Ui) {
+    let backend = Imm::new();
+    let init = e
+        .call(&backend, "m", "init", Vec::new(), None, None, &mut ())
+        .expect("init runs")
+        .into_hot()
+        .unwrap_or(HotVal::Unit);
+    let place = HotPlace::new(init);
+    let mut ui = Ui::default();
+    let out = e
+        .call(
+            &backend,
+            "m",
+            f,
+            vec![RtVal::Window, RtVal::MutRef(place.clone())],
+            None,
+            Some(&mut ui),
+            &mut (),
+        )
+        .map(|v| v.into_hot().unwrap_or(HotVal::Unit));
+    (out, place, ui)
+}
+
+const U: &str = "ui: &mut Ui, state: &mut State";
+
+/// Runs `f`; `Err(text)` when the run failed, panics with the host panic's message when the
+/// host panicked (which the engine promises never happens).
+fn outcome(e: &HotEngine, f: &str) -> Result<HotVal, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| try_run(e, f).0)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(d)) => Err(d.message),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            panic!("{f}: the host panicked: {msg}")
+        }
+    }
+}
+
+/// Each function returns what the same code returns compiled by rustc (checked by hand).
+fn rust_ints(body: &str, want: &[(&str, i64)]) {
+    let e = engine(&body.replace("U", U));
+    let mut bad = Vec::new();
+    for (f, n) in want {
+        match outcome(&e, f) {
+            Ok(HotVal::Int(got)) if got == *n => {}
+            other => bad.push(format!("{f}: rustc gives {n}, the engine {other:?}")),
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// `break 'l value` out of a `&mut` loop puts the element back before it evaluates the value:
+/// a change the value makes to the element is lost.
+#[test]
+#[ignore = "review3: `break 'l value` puts the &mut loop element back before evaluating the value"]
+fn review3_break_value_changing_the_element_is_lost() {
+    rust_ints(
+        "pub fn f(U) -> i64 { let mut v = vec![1, 2, 3]; let r = 'o: loop { for x in v.iter_mut() { break 'o { *x += 100; 7 }; } break 0; }; v[0] * 10 + r }",
+        &[("f", 1017)],
+    );
+}
+
+/// A `move` closure that captures a `&mut` is compiled as a closure without `move`: the
+/// copied variables it captures are shared with the function, so a change on either side is
+/// seen by the other.
+#[test]
+#[ignore = "review3: a move closure capturing a &mut shares its other captures instead of copying them"]
+fn review3_move_closure_with_a_mut_ref_shares_its_copies() {
+    rust_ints(
+        r#"
+pub fn inside(U) -> i64 { let mut n = 1; let r = &mut state.count; let mut f = move || { n += 1; *r += n; }; f(); f(); state.count * 10 + n }
+pub fn outside(U) -> i64 { let mut n = 1; let r = &mut state.count; let mut f = move || { *r += n; }; n = 100; f(); state.count * 1000 + n }
+"#,
+        &[("inside", 51), ("outside", 1100)],
+    );
+}
+
+/// A widget built over a `&mut` loop element and added after the loop (valid Rust: the
+/// element borrows live as long as the list's) edits the element's copy, which was put back
+/// already: the edit is lost without a diagnostic.
+#[test]
+#[ignore = "review3: a widget over a &mut loop element added after the loop writes a dead copy"]
+fn review3_widget_over_a_loop_element_added_later_is_a_silent_copy() {
+    rust_ints(
+        r#"
+pub fn after(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new(); for x in vs.iter_mut() { ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (vs[0] * 100.0 + vs[1]) as i64 }
+pub fn changed(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new(); for x in vs.iter_mut() { *x += 10.0; ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (vs[0] * 100.0 + vs[1]) as i64 }
+"#,
+        &[("after", 203), ("changed", 1213)],
+    );
+}
+
+/// `place op= &value` evaluates the place first in Rust; the index hoisting leaves a variable
+/// index in place, so a right side that changes the variable moves the write.
+#[test]
+#[ignore = "review3: `v[i] += &{ i += 1; .. }` writes v[1]; rustc writes v[0]"]
+fn review3_compound_assign_reads_a_variable_index_after_the_right_side() {
+    rust_ints(
+        r#"pub fn f(U) -> i64 { let mut v = vec![String::new(), String::new()]; let mut i = 0; v[i] += &{ i += 1; format!("{i}") }; v[0].len() as i64 * 10 + v[1].len() as i64 }"#,
+        &[("f", 10)],
+    );
+}
+
+/// The smallest render-op budget `f` of `body` runs within.
+fn min_ops(body: &str, f: &str) -> u32 {
+    let (mut lo, mut hi) = (1u32, 10_000_000u32);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let limits = EvalLimits::DEFAULT
+            .with_max_render_ops(mid)
+            .with_max_callback_ops(mid);
+        let mut e = HotEngine::new(limits);
+        e.upsert_module("m", &format!("{TYPES}\n{}", body.replace("U", U)))
+            .expect("upserts");
+        if try_run(&e, f).0.is_ok() {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo
+}
+
+/// `sort` and `sort_by_key` charge nothing for comparing numbers or strings (only parts of
+/// lists and structs are counted): a sort of 4000 integers, about 46k comparisons, costs no
+/// operation, so `loop { v.sort(); .. }` over a 16k list runs one sort per operation, about
+/// 50k sorts in a default render budget (minutes of host time in a debug build).
+#[test]
+#[ignore = "review3: sort/sort_by_key charge no fuel per comparison of scalars; a run is not bounded"]
+fn review3_sort_charges_fuel_for_its_comparisons() {
+    let body = r#"
+pub fn base(U) -> i64 { let v: Vec<i64> = (0..4000).map(|i| (i * 7919) % 4000).collect(); v.len() as i64 }
+pub fn sort(U) -> i64 { let mut v: Vec<i64> = (0..4000).map(|i| (i * 7919) % 4000).collect(); v.sort(); v.len() as i64 }
+pub fn key(U) -> i64 { let mut v: Vec<i64> = (0..4000).map(|i| (i * 7919) % 4000).collect(); v.sort_by_key(|x| *x); v.len() as i64 }
+"#;
+    let base = min_ops(body, "base");
+    let sort = min_ops(body, "sort") - base;
+    let key = min_ops(body, "key") - base;
+    // At least one operation per element: a merge sort of 4000 does ~12 comparisons each.
+    assert!(sort >= 4000, "sort: {sort} operations");
+    assert!(
+        key >= 2 * 4000,
+        "sort_by_key: {key} operations (4000 of them key calls)"
+    );
+}
+
+/// `f32` constants are `f32` values widened to `f64`; printed, they show the `f64` digits,
+/// not the `f32` ones compiled Rust prints.
+#[test]
+#[ignore = "review3: f32 constants print as widened f64 (`f32::EPSILON` is 0.00000011920928955078125)"]
+fn review3_f32_constants_print_as_rust_prints_them() {
+    let e = engine(
+        &"pub fn f(U) -> String { format!(\"{} {} {}\", f32::EPSILON, std::f32::consts::PI, f32::MAX) }"
+            .replace("U", U),
+    );
+    assert_eq!(
+        outcome(&e, "f"),
+        Ok(HotVal::Str(
+            "0.00000011920929 3.1415927 340282350000000000000000000000000000000".into()
+        ))
+    );
+}
