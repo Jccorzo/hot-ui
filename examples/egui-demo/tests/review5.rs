@@ -160,7 +160,7 @@ fn one_id_on_two_layers_does_not_panic_the_host() {
     no_host_panic(
         &[
             "egui::Window::new(\"w\").show(ui.ctx(), |ui| { ui.label(\"a\"); }); egui::Window::new(\"w\").order(egui::Order::Foreground).show(ui.ctx(), |ui| { ui.label(\"b\"); });",
-            "egui::Area::new(egui::Id::new(\"x\")).show(ui.ctx(), |ui| { ui.label(\"a\"); }); egui::Modal::new(egui::Id::new(\"x\")).show(ui.ctx(), |ui| { ui.label(\"b\"); });",
+            "egui::Area::new(egui::Id::unique(\"x\")).show(ui.ctx(), |ui| { ui.label(\"a\"); }); egui::Modal::new(egui::Id::unique(\"x\")).show(ui.ctx(), |ui| { ui.label(\"b\"); });",
         ],
         direct,
     );
@@ -212,7 +212,7 @@ fn a_wrapping_justified_layout_does_not_panic_the_host() {
     no_host_panic(
         &[
             "egui::Window::new(\"w\").show(ui.ctx(), |ui| { ui.with_layout(egui::Layout::left_to_right(egui::Align::Min).with_main_wrap(true).with_main_justify(true), |ui| { ui.label(\"a\"); }); });",
-            "egui::Modal::new(egui::Id::new(\"m\")).show(ui.ctx(), |ui| { ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::TopDown).with_main_wrap(true), |ui| { ui.label(\"a\"); }); });",
+            "egui::Modal::new(egui::Id::unique(\"m\")).show(ui.ctx(), |ui| { ui.with_layout(egui::Layout::centered_and_justified(egui::Direction::TopDown).with_main_wrap(true), |ui| { ui.label(\"a\"); }); });",
         ],
         direct,
     );
@@ -222,10 +222,10 @@ fn a_wrapping_justified_layout_does_not_panic_the_host() {
 fn unchecked_numbers_in_a_floating_container_do_not_panic_the_host() {
     no_host_panic(
         &[
-            "egui::Modal::new(egui::Id::new(\"m\")).show(ui.ctx(), |ui| { ui.label(egui::RichText::new(\"a\").line_height(Some(f32::INFINITY))); });",
-            "egui::Area::new(egui::Id::new(\"a\")).show(ui.ctx(), |ui| { egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(f32::INFINITY).show(ui, |ui| { ui.label(\"a\"); }); });",
-            "egui::Area::new(egui::Id::new(\"a\")).fixed_pos([0.0, f32::NEG_INFINITY]).constrain(false).show(ui.ctx(), |ui| { ui.label(\"a\"); });",
-            "egui::Area::new(egui::Id::new(\"a\")).default_size([8.0, f32::MAX]).pivot(egui::Align2::RIGHT_BOTTOM).constrain(false).show(ui.ctx(), |ui| {});",
+            "egui::Modal::new(egui::Id::unique(\"m\")).show(ui.ctx(), |ui| { ui.label(egui::RichText::new(\"a\").line_height(Some(f32::INFINITY))); });",
+            "egui::Area::new(egui::Id::unique(\"a\")).show(ui.ctx(), |ui| { egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(f32::INFINITY).show(ui, |ui| { ui.label(\"a\"); }); });",
+            "egui::Area::new(egui::Id::unique(\"a\")).fixed_pos([0.0, f32::NEG_INFINITY]).constrain(false).show(ui.ctx(), |ui| { ui.label(\"a\"); });",
+            "egui::Area::new(egui::Id::unique(\"a\")).default_size([8.0, f32::MAX]).pivot(egui::Align2::RIGHT_BOTTOM).constrain(false).show(ui.ctx(), |ui| {});",
         ],
         direct,
     );

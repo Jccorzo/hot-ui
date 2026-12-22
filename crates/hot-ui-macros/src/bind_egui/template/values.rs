@@ -167,9 +167,14 @@ pub fn hot_value_fn<S: ArgSource + ?Sized>(
             n(0)?;
             hot_val(__egui::Sense::click_and_drag())
         }
-        FnM::IdNew => {
+        // `Id::new` is `Id::unique` under its older name, which egui deprecates.
+        FnM::IdUnique | FnM::IdNew => {
             n(1)?;
-            hot_val(__egui::Id::new(hot_salt(args, c, 0)?))
+            hot_val(__egui::Id::unique(hot_salt(args, c, 0)?))
+        }
+        FnM::IdSaltNew => {
+            n(1)?;
+            hot_val(__egui::IdSalt::new(hot_salt(args, c, 0)?))
         }
         FnM::FontIdNew => {
             n(2)?;
@@ -524,7 +529,18 @@ pub fn hot_value_method(
         let id = *id;
         return match m {
             ValM::With => n(1).and_then(|_| op(opaque(id.with(hot_salt(args, c, 0)?)))),
+            ValM::WithSalt => n(1).and_then(|_| {
+                op(opaque(
+                    id.with_salt(hot_opaque(args, c, 0, "an IdSalt")?),
+                ))
+            }),
             ValM::Value => n(0).and_then(|_| op(hot_ui::HotVal::from_u64(id.value()))),
+            _ => none(),
+        };
+    }
+    if let ::std::option::Option::Some(salt) = o.downcast_ref::<__egui::IdSalt>() {
+        return match m {
+            ValM::Value => n(0).and_then(|_| op(hot_ui::HotVal::from_u64(salt.value()))),
             _ => none(),
         };
     }
@@ -723,6 +739,7 @@ fn hot_value_eq(l: &hot_ui::OpaqueVal, r: &hot_ui::HotVal) -> ::std::option::Opt
         .or_else(|| same::<__egui::Rect>(l, r))
         .or_else(|| same::<__egui::Align>(l, r))
         .or_else(|| same::<__egui::Id>(l, r))
+        .or_else(|| same::<__egui::IdSalt>(l, r))
         .or_else(|| same::<__egui::Stroke>(l, r))
         .or_else(|| same::<__egui::TextStyle>(l, r))
         .or_else(|| same::<__egui::Direction>(l, r))

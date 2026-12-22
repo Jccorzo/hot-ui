@@ -48,7 +48,7 @@ fn review2_non_finite_numbers_reach_egui_asserts() {
         "Window::new(\"w\").default_pos(pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
         "Window::new(\"w\").current_pos(pos2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
         "Window::new(\"w\").anchor(Align2::CENTER_CENTER, vec2(nan, 0.0)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
-        "Area::new(Id::new(\"a\")).fixed_pos(pos2(nan, nan)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
+        "Area::new(Id::unique(\"a\")).fixed_pos(pos2(nan, nan)).show(ui.ctx(), |ui| { ui.label(\"x\"); });",
     ] {
         // The same with the numbers written as constants (`f32::NAN`, `f64::INFINITY`).
         let constants = body

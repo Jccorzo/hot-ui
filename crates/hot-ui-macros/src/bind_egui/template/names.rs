@@ -480,8 +480,9 @@ hot_egui_names! {
         // Align
         Flip = "flip",
         ToFactor = "to_factor",
-        // Id
+        // Id, IdSalt
         With = "with",
+        WithSalt = "with_salt",
         Value = "value",
         // Sense
         Union = "union",
@@ -597,7 +598,9 @@ hot_egui_names! {
         SenseClick = "Sense::click",
         SenseDrag = "Sense::drag",
         SenseClickAndDrag = "Sense::click_and_drag",
+        IdUnique = "Id::unique",
         IdNew = "Id::new",
+        IdSaltNew = "IdSalt::new",
         FontIdNew = "FontId::new",
         FontIdProportional = "FontId::proportional",
         FontIdMonospace = "FontId::monospace",

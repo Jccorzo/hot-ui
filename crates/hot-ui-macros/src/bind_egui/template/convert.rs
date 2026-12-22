@@ -759,7 +759,7 @@ pub fn hot_enum<S: ArgSource + ?Sized, T: ::std::clone::Clone + 'static>(
 
 /// An id salt (`impl Hash`): hashes exactly as the compiled value it stands for would, so an
 /// interpreted `ui.push_id(i, ..)` gets the same `Id` as the compiled one.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum HotSalt {
     /// A string (`&str` and `String` hash alike).
     Str(::std::rc::Rc<str>),
@@ -775,6 +775,8 @@ pub enum HotSalt {
     Char(char),
     /// An `Id`.
     Id(__egui::Id),
+    /// An `IdSalt`.
+    Salt(__egui::IdSalt),
     /// A tuple: its fields in order.
     Tuple(::std::vec::Vec<HotSalt>),
 }
@@ -790,10 +792,33 @@ impl ::std::hash::Hash for HotSalt {
             HotSalt::Bool(b) => b.hash(state),
             HotSalt::Char(c) => c.hash(state),
             HotSalt::Id(id) => id.hash(state),
+            HotSalt::Salt(salt) => salt.hash(state),
             HotSalt::Tuple(items) => {
                 for item in items {
                     item.hash(state);
                 }
+            }
+        }
+    }
+}
+
+/// As the value it stands for: with its debug assertions on, egui prints an `Id` with the
+/// source it was made from (`Id::unique("a")`).
+impl ::std::fmt::Debug for HotSalt {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match self {
+            HotSalt::Str(s) => ::std::fmt::Debug::fmt(s, f),
+            HotSalt::Int(n) => ::std::fmt::Debug::fmt(n, f),
+            HotSalt::Bool(b) => ::std::fmt::Debug::fmt(b, f),
+            HotSalt::Char(c) => ::std::fmt::Debug::fmt(c, f),
+            HotSalt::Id(id) => ::std::fmt::Debug::fmt(id, f),
+            HotSalt::Salt(salt) => ::std::fmt::Debug::fmt(salt, f),
+            HotSalt::Tuple(items) => {
+                let mut t = f.debug_tuple("");
+                for item in items {
+                    t.field(item);
+                }
+                t.finish()
             }
         }
     }
@@ -813,7 +838,8 @@ fn hot_warn_negative_salt(n: i64) {
     }
 }
 
-/// An id salt from a value: a string, an integer, a bool, a char, an `Id`, or a tuple of those.
+/// An id salt from a value: a string, an integer, a bool, a char, an `Id`, an `IdSalt`, or a tuple of
+/// those.
 pub fn hot_to_salt(h: &hot_ui::HotVal) -> ::std::option::Option<HotSalt> {
     ::std::option::Option::Some(match h {
         hot_ui::HotVal::Str(s) => HotSalt::Str(s.clone()),
@@ -831,7 +857,10 @@ pub fn hot_to_salt(h: &hot_ui::HotVal) -> ::std::option::Option<HotSalt> {
                 .map(hot_to_salt)
                 .collect::<::std::option::Option<_>>()?,
         ),
-        hot_ui::HotVal::Opaque(o) => HotSalt::Id(*o.downcast_ref::<__egui::Id>()?),
+        hot_ui::HotVal::Opaque(o) => match o.downcast_ref::<__egui::Id>() {
+            ::std::option::Option::Some(id) => HotSalt::Id(*id),
+            ::std::option::Option::None => HotSalt::Salt(*o.downcast_ref::<__egui::IdSalt>()?),
+        },
         _ => return ::std::option::Option::None,
     })
 }
@@ -846,7 +875,7 @@ pub fn hot_salt<S: ArgSource + ?Sized>(
         args,
         call,
         i,
-        "an id salt (a string, an integer, an Id or a tuple of those)",
+        "an id salt (a string, an integer, an Id, an IdSalt or a tuple of those)",
         hot_to_salt,
     )
 }
@@ -873,7 +902,7 @@ pub fn hot_val<T: ::std::clone::Clone + 'static>(v: T) -> hot_ui::HotVal {
         __egui::Vec2, __egui::Pos2, __egui::Rect, __egui::TextStyle, __egui::FontFamily,
     );
     shown!(opaque_debug:
-        __egui::Color32, __egui::Rgba, __egui::Id, __egui::Sense, __egui::Margin,
+        __egui::Color32, __egui::Rgba, __egui::Id, __egui::IdSalt, __egui::Sense, __egui::Margin,
         __egui::Stroke, __egui::CornerRadius, __egui::FontId, __egui::RichText,
         __egui::WidgetText, __egui::Align, __egui::Align2, __egui::Layout, __egui::Direction,
         __egui::TextWrapMode, __egui::CursorIcon, __egui::Response, __egui::Vec2b,
