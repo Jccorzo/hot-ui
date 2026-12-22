@@ -215,8 +215,20 @@ impl UiBackend for Imm {
                 let Some(RtVal::Node(knob)) = args.pop() else {
                     return Err("`add` expects a widget".into());
                 };
+                // A knob over an integer counts by one.
+                if let HotVal::Int(n) = knob.place.get() {
+                    knob.place.set(HotVal::Int(n + 1));
+                    return unit;
+                }
                 let v = knob.place.get().as_float().ok_or("a knob holds a number")?;
                 knob.place.set(HotVal::Float(v + knob.step));
+                unit
+            }
+            // Adds one to the `&mut i64` it is given.
+            "inc" => {
+                let p = place(&args, 0, "`inc`")?;
+                let n = p.get().as_int().ok_or("`inc` expects `&mut i64`")?;
+                p.set(HotVal::Int(n + 1));
                 unit
             }
             "group" => {
@@ -305,6 +317,7 @@ impl UiBackend for Imm {
             "scope",
             "scope_quiet",
             "bounds",
+            "inc",
         ])
     }
 

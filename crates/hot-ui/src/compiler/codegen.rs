@@ -2243,6 +2243,10 @@ impl<'c, 'a> Gen<'c, 'a> {
                 PatIr::Ident { name, sub: None } if !g.is_scope_const(name) => {
                     let slot = g.new_slot(name)?;
                     g.closure_params.push(slot);
+                    // Declared `&mut T`: a place, as a function's `&mut` parameter is.
+                    if by_mut {
+                        g.mut_params.push(slot);
+                    }
                     g.scopes[0].push((name.clone(), slot, None));
                     g.mark_cell(name, slot);
                     if i == 0 {
@@ -2268,6 +2272,11 @@ impl<'c, 'a> Gen<'c, 'a> {
             let is_ref = self.ref_slots.contains(parent_slot);
             if is_ref {
                 g.ref_slots.push(slot);
+            }
+            // A `&mut` parameter the closure captures is still the caller's place when the
+            // closure hands it on as it is (`ui.text_edit_singleline(text)`).
+            if self.mut_params.contains(parent_slot) {
+                g.mut_params.push(slot);
             }
             let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);

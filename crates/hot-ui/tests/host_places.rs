@@ -490,3 +490,84 @@ pub fn view(ui: &mut Ui, state: &mut State) -> (f64, f64, f64) {
     );
     assert_eq!(field(&state, "v"), &HotVal::Float(3.0));
 }
+
+/// A `&mut i64` handed on as it is (Rust reborrows it) is the same place, whatever binds it
+/// (a parameter, a `let` alias, a `&mut` loop variable, a pattern binding), wherever it is used
+/// (directly, in a closure the host runs, a `move` one, one the run runs in place, two deep),
+/// and whatever it is handed to (a host method on `ui`, a host function, a widget constructor
+/// added later, an interpreted helper).
+#[test]
+fn a_mut_reference_handed_on_bare_is_the_place_everywhere() {
+    let binders: [(&str, &str); 5] = [
+        ("param", "fn body_{k}(ui: &mut Ui, n: &mut i64) { {ctx} }\npub fn f_{k}(ui: &mut Ui, state: &mut State) { body_{k}(ui, &mut state.count); }"),
+        ("alias", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let n = &mut state.count; {ctx} }"),
+        ("loop", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let mut cs = vec![state.count]; for n in cs.iter_mut() { {ctx} } state.count = cs[0]; }"),
+        ("pattern", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let State { count: n, .. } = state; {ctx} }"),
+        ("match", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { match &mut state.count { n => { {ctx} } } }"),
+    ];
+    let contexts = [
+        ("direct", "{sink}"),
+        ("closure", "ui.group(|ui| { {sink} });"),
+        ("move", "ui.group(move |ui| { {sink} });"),
+        ("in_run", "ui.scope(|ui| { {sink} });"),
+        ("deep", "ui.group(|ui| { ui.scope(|ui| { {sink} }); });"),
+    ];
+    let sinks = [
+        ("method", "ui.inc(n);"),
+        ("hostfn", "bump(n);"),
+        ("node", "let k = Knob::new(n); ui.add(k);"),
+        ("helper", "helper(n);"),
+    ];
+    let mut src = String::from("fn helper(n: &mut i64) { *n += 1; }\n");
+    let mut names = Vec::new();
+    for (b, btpl) in binders {
+        for (c, ctpl) in contexts {
+            for (s, stpl) in sinks {
+                let k = format!("{b}_{c}_{s}");
+                let ctx = ctpl.replace("{sink}", stpl);
+                src.push_str(&btpl.replace("{ctx}", &ctx).replace("{k}", &k));
+                src.push('\n');
+                names.push(k);
+            }
+        }
+    }
+    let e = engine(&src);
+    let mut bad = Vec::new();
+    for k in &names {
+        let (out, place, _) = try_run(&e, &format!("f_{k}"));
+        match out {
+            Ok(_) => {
+                let got = place.get();
+                if field(&got, "count") != &HotVal::Int(1) {
+                    bad.push(format!("{k}: count {:?}", field(&got, "count")));
+                }
+            }
+            Err(d) => bad.push(format!("{k}: {d}")),
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        names.len(),
+        bad.join("\n")
+    );
+}
+
+/// A closure parameter declared `&mut`, captured by an inner closure and handed on as it is.
+#[test]
+fn a_closure_parameter_captured_by_an_inner_closure_is_the_place() {
+    let e = engine(
+        r#"
+pub fn f(ui: &mut Ui, state: &mut State) {
+    ui.edit(|v: &mut i64| {
+        let mut again = || bump(v);
+        again();
+        again();
+    });
+}
+"#,
+    );
+    let (_, _, log) = run(&e, "f");
+    assert_eq!(log, vec!["edited 3"]);
+}

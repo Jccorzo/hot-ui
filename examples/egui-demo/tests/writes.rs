@@ -358,7 +358,6 @@ guest!(captured_bare {
 /// A `&mut` parameter captured by a closure and handed on bare (Rust reborrows it): the
 /// interpreted closure sees a copy of the value, not the place.
 #[test]
-#[ignore = "engine: a `&mut` parameter captured by a closure loses its place when handed on bare"]
 fn a_mut_parameter_captured_and_handed_on_bare() {
     let steps = [
         Step::Idle,
