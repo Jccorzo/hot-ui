@@ -146,7 +146,6 @@ pub fn changed(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new();
 /// `place op= &value` evaluates the place first in Rust; the index hoisting leaves a variable
 /// index in place, so a right side that changes the variable moves the write.
 #[test]
-#[ignore = "review3: `v[i] += &{ i += 1; .. }` writes v[1]; rustc writes v[0]"]
 fn review3_compound_assign_reads_a_variable_index_after_the_right_side() {
     rust_ints(
         r#"pub fn f(U) -> i64 { let mut v = vec![String::new(), String::new()]; let mut i = 0; v[i] += &{ i += 1; format!("{i}") }; v[0].len() as i64 * 10 + v[1].len() as i64 }"#,
@@ -241,4 +240,13 @@ fn a_label_outside_the_closure_is_a_compile_error() {
         };
         assert!(msg.contains(want), "{src}: {msg}");
     }
+}
+
+/// On a primitive the right side comes first, so a variable index it changes is read after it.
+#[test]
+fn compound_assign_on_a_primitive_reads_the_index_after_the_right_side() {
+    rust_ints(
+        "pub fn f(U) -> i64 { let mut v = vec![0, 0]; let mut i = 0; v[i] += { i += 1; 5 }; v[0] * 10 + v[1] }",
+        &[("f", 5)],
+    );
 }

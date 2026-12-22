@@ -2488,7 +2488,7 @@ fn not_primitive_operand(e: &ExprIr) -> bool {
     )
 }
 
-/// Moves the index expressions of the place `t` that are more than a literal or a variable to
+/// Moves the index expressions of the place `t` that are more than a literal to
 /// temporaries (`lets`, in order), leaving the temporaries' names in their place.
 fn hoist_indexes(t: &mut ExprIr, lets: &mut Vec<(String, ExprIr)>, n: usize) {
     match &mut t.kind {
@@ -2499,7 +2499,8 @@ fn hoist_indexes(t: &mut ExprIr, lets: &mut Vec<(String, ExprIr)>, n: usize) {
         ExprKind::Field { base, .. } => hoist_indexes(base, lets, n),
         ExprKind::Index { base, index } => {
             hoist_indexes(base, lets, n);
-            if !matches!(index.kind, ExprKind::Lit(_) | ExprKind::Path(_)) {
+            // A variable index too: the right side may change it (`v[i] += &{ i += 1; .. }`).
+            if !matches!(index.kind, ExprKind::Lit(_)) {
                 let name = format!("#ix{n}_{}", lets.len());
                 let span = index.span;
                 let e = std::mem::replace(
