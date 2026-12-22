@@ -1066,10 +1066,7 @@ impl Rw<'_> {
         let els = version(self, false);
         let cond = ExprKind::Call {
             func: Box::new(var(IS_BUILTIN, span)),
-            args: vec![
-                var(&root, span),
-                mk(ExprKind::Lit(LitIr::Str(path)), span),
-            ],
+            args: vec![var(&root, span), mk(ExprKind::Lit(LitIr::Str(path)), span)],
         };
         mk(
             ExprKind::If {

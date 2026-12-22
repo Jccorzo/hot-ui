@@ -574,4 +574,109 @@ fn fs_@ID() -> Vec<f64> { vec![0.0, 1.5, -1.5, 255.9, 256.0, -128.9, 1e10, -1e10
         r###"fn g_@ID(v: &mut Vec<i64>) { let r = &mut v[1]; v.push(1); }"###,
         r###"let mut v = vec![1, 2]; g_@ID(&mut v); let mut f = |k: usize| { let r = &mut v[k]; *r += 1; }; f(0); f(1); let mut w = vec![Some(1), None]; let z = &mut w[0]; *z = None; format!("{:?} {:?}", v, w)"###,
     ),
+    (
+        "names2_a",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut s = Sh_@ID::A(1); let mut c = cn_@ID(); let r = upd_@ID(&mut s, &mut c); format!("{:?} {:?} {r}", s, c)"###,
+    ),
+    (
+        "names2_b",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut v = vec![Sh_@ID::A(1), Sh_@ID::B { k: 9 }]; let a = v[0].take(); let b = v[1].replace(3); let mut f = |i: usize| v[i].take(); let c = f(0) + f(1); for s in v.iter_mut() { s.take(); } for s in &mut v { s.replace(1); s.take(); } v.iter_mut().for_each(|s| { s.take(); }); format!("{:?} {a} {:?} {c}", v, b)"###,
+    ),
+    (
+        "names2_c",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut c = cn_@ID(); c.clear().extend(&cn_@ID()).extend(&cn_@ID()); let e = c.is_empty(); c.list.sort(); c.list.clear(); c.list.extend(vec![4, 2]); let d = c.clone().sort(); if c.contains(3) && !c.is_empty() { c.n *= 10; } while !c.contains(1) { if c.n > 60 { break; } } format!("{:?} {e} {:?}", c, d)"###,
+    ),
+    (
+        "names2_d",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut o = Some(Sh_@ID::A(5)); let t = o.as_mut().map(|s| s.take()); let u = if let Some(s) = &mut o { s.replace(2) } else { Sh_@ID::A(0) }; let w = o.replace(Sh_@ID::A(8)); let x = o.take(); let mut m = (Sh_@ID::A(1), cn_@ID()); m.0.take(); m.1.contains(9); let mut g = move || { m.0.take() + if m.1.contains(1) { 1 } else { 0 } + m.1.n }; let y = g() + g(); format!("{:?} {:?} {:?} {:?} {:?} {y}", o, t, u, w, x)"###,
+    ),
+    (
+        "names2_e",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut st: Vec<(Sh_@ID, Vec<i64>)> = vec![(Sh_@ID::A(1), vec![2, 1]), (Sh_@ID::A(2), vec![])]; for (s, l) in st.iter_mut() { l.push(s.take()); l.sort(); s.replace(l.len() as i64); } let k: Vec<i64> = st.iter_mut().map(|p| p.0.take()).collect(); let mut h = || { let (s, l) = &mut st[1]; s.take(); l.push(7); l.retain(|x| *x > 3); }; h(); h(); format!("{:?} {:?}", st, k)"###,
+    ),
+    (
+        "names2_f",
+        r###"#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_@ID { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_@ID { A(i64), B { k: i64 } }
+impl Sh_@ID { pub fn replace(&mut self, k: i64) -> Sh_@ID { let o = self.clone(); *self = Sh_@ID::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_@ID::A(n) => { *n += 1; *n } Sh_@ID::B { k } => { *k -= 1; *k } } } }
+impl Cn_@ID { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_@ID) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_@ID { Cn_@ID { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_@ID() -> Cn_@ID { Cn_@ID { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_@ID(s: &mut Sh_@ID, c: &mut Cn_@ID) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }"###,
+        r###"let mut s = Sh_@ID::A(1); let old = std::mem::replace(&mut s, Sh_@ID::B { k: 4 }); let r = &mut s; r.take(); let q = r.replace(6); let mut a = Sh_@ID::A(3); std::mem::swap(&mut a, r); r.take(); a.take(); match &mut a { Sh_@ID::B { k } => *k *= 3, _ => {} } let mut st = String::from("a-b"); let z = st.replace("-", "+"); st.clear(); st.push('q'); format!("{:?} {:?} {:?} {:?} {z}{st}", s, old, q, a)"###,
+    ),
+    (
+        "names3_a",
+        r###"struct K_@ID { n: i64 }
+impl K_@ID { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_@ID) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_@ID { K_@ID { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_@ID(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }"###,
+        r###"let mut k = K_@ID { n: 4 }; let mut t = 0; while let Some(x) = k.next() { t += x; } let u = k.unwrap() + k.len(); let m = k.min(3).min(2); let z = K_@ID { n: 5 }.map(|x| x * 2).len(); let l = vec![1, 2, 3].len() as i64 + "abc".len() as i64 + Some(4).unwrap(); format!("{t} {u} {m} {z} {l} {}", k.n)"###,
+    ),
+    (
+        "names3_b",
+        r###"struct K_@ID { n: i64 }
+impl K_@ID { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_@ID) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_@ID { K_@ID { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_@ID(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }"###,
+        r###"let mut a = mkc_@ID(1); let mut b = mkc_@ID(10); let x = a(1) + b(1); let y = a(1) * b(1); let mut v = vec![mkc_@ID(0), mkc_@ID(5)]; for f in v.iter_mut() { f(1); } let mut s = 0; for f in &mut v { s += f(1); } let mut c = (mkc_@ID(1), mkc_@ID(2)); s += (c.0)(1) + (c.0)(1) + (c.1)(1); format!("{x} {y} {s} {}", (v[1])(0))"###,
+    ),
+    (
+        "names3_c",
+        r###"struct K_@ID { n: i64 }
+impl K_@ID { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_@ID) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_@ID { K_@ID { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_@ID(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }"###,
+        r###"let mut n = 0i64; let mut hits = vec![]; let mut a = move |k: i64| { n += k; n }; for i in 0..3 { let mut b = a; hits.push(b(i)); hits.push(a(1)); } let w: Vec<i64> = vec![1, 2, 3].into_iter().map(a).collect(); let u: Vec<i64> = vec![1, 2].into_iter().map(|x| a(x)).collect(); let r = &mut a; let q = &mut *r; let g = q(1) + q(1); format!("{:?} {:?} {:?} {g} {}", hits, w, u, a(0))"###,
+    ),
+    (
+        "names3_d",
+        r###"struct K_@ID { n: i64 }
+impl K_@ID { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_@ID) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_@ID { K_@ID { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_@ID(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }"###,
+        r###"let mut n = 0i64; let a = move || { n += 1; n }; let o = Some(a); let mut c1 = o.unwrap(); let mut c2 = o.unwrap(); c1(); let x = c1() * 10 + c2(); let t = (a, a); let (mut p, mut q) = t; p(); let y = p() * 10 + q(); let mut z = if x > 0 { a } else { c1 }; z(); let w = match y { 0 => a, _ => z }; let mut w = w; format!("{x} {y} {}", w())"###,
+    ),
+    (
+        "closures2_a",
+        r###""###,
+        r###"let mut n = 0i64; let a = move || { n += 1; n }; let arr = [a, a]; let mut b = arr; (b[0])(); let x = (b[0])(); let mut c = arr; let y = (c[0])(); let v = vec![a, a]; let mut w = v.clone(); (w[1])(); let mut u = v; let z = (u[1])(); let mut g: Vec<i64> = vec![]; for mut f in u.into_iter() { f(); g.push(f()); } let mut o = Some(a); let mut k = o; if let Some(f) = o.as_mut() { f(); } let mut m = o.unwrap(); let q = m(); let e = (k.unwrap())(); let h = k.as_mut().unwrap()(); format!("{x} {y} {z} {:?} {q} {e} {h}", g)"###,
+    ),
 ];

@@ -282987,6 +282987,11 @@ pub fn case_4c13e279() -> String {
 let o: Vec<usize> = vs_4c13e279().iter().map(|x| *x as usize).collect(); format!("{:?} {:?} {:?}", o, 300 as i64 as usize, -1i64 as usize)
 }
 --> [0, 1, 18446744073709551615, 97, 127, 128, 255, 256, 300, 18446744073709551488, 18446744073709551487, 65535, 65536, 2147483647, 2147483648, 18446744071562067967, 4294967295, 4294967296, 9223372036854775807, 9223372036854775808] 300 18446744073709551615
+=== 56b5012c small hand=closures2_a
+pub fn case_56b5012c() -> String {
+let mut n = 0i64; let a = move || { n += 1; n }; let arr = [a, a]; let mut b = arr; (b[0])(); let x = (b[0])(); let mut c = arr; let y = (c[0])(); let v = vec![a, a]; let mut w = v.clone(); (w[1])(); let mut u = v; let z = (u[1])(); let mut g: Vec<i64> = vec![]; for mut f in u.into_iter() { f(); g.push(f()); } let mut o = Some(a); let mut k = o; if let Some(f) = o.as_mut() { f(); } let mut m = o.unwrap(); let q = m(); let e = (k.unwrap())(); let h = k.as_mut().unwrap()(); format!("{x} {y} {z} {:?} {q} {e} {h}", g)
+}
+--> 2 1 1 [2, 3] 2 1 1
 === a59cfb3a small hand=closures_a
 fn run_a59cfb3a(mut f: impl FnMut() -> i64) -> i64 { f() }
 fn run2_a59cfb3a(mut f: impl FnMut() -> i64) -> i64 { let mut g = f; g() + g() }
@@ -283153,6 +283158,116 @@ pub fn case_10b04ea4() -> String {
 let mut out = Vec::new(); for a in vs_10b04ea4() { for b in vs_10b04ea4() { if a >= 0 && b >= 0 && a < b && false { continue; } out.push((a, b, a.wrapping_sub(b))); } } format!("{:?}", out)
 }
 --> [(0, 0, 0), (0, 1, -1), (0, -1, 1), (0, -7, 7), (0, 3, -3), (0, 9223372036854775807, -9223372036854775807), (0, -9223372036854775808, -9223372036854775808), (0, 9223372036854775806, -9223372036854775806), (0, -9223372036854775807, 9223372036854775807), (1, 0, 1), (1, 1, 0), (1, -1, 2), (1, -7, 8), (1, 3, -2), (1, 9223372036854775807, -9223372036854775806), (1, -9223372036854775808, -9223372036854775807), (1, 9223372036854775806, -9223372036854775805), (1, -9223372036854775807, -9223372036854775808), (-1, 0, -1), (-1, 1, -2), (-1, -1, 0), (-1, -7, 6), (-1, 3, -4), (-1, 9223372036854775807, -9223372036854775808), (-1, -9223372036854775808, 9223372036854775807), (-1, 9223372036854775806, -9223372036854775807), (-1, -9223372036854775807, 9223372036854775806), (-7, 0, -7), (-7, 1, -8), (-7, -1, -6), (-7, -7, 0), (-7, 3, -10), (-7, 9223372036854775807, 9223372036854775802), (-7, -9223372036854775808, 9223372036854775801), (-7, 9223372036854775806, 9223372036854775803), (-7, -9223372036854775807, 9223372036854775800), (3, 0, 3), (3, 1, 2), (3, -1, 4), (3, -7, 10), (3, 3, 0), (3, 9223372036854775807, -9223372036854775804), (3, -9223372036854775808, -9223372036854775805), (3, 9223372036854775806, -9223372036854775803), (3, -9223372036854775807, -9223372036854775806), (9223372036854775807, 0, 9223372036854775807), (9223372036854775807, 1, 9223372036854775806), (9223372036854775807, -1, -9223372036854775808), (9223372036854775807, -7, -9223372036854775802), (9223372036854775807, 3, 9223372036854775804), (9223372036854775807, 9223372036854775807, 0), (9223372036854775807, -9223372036854775808, -1), (9223372036854775807, 9223372036854775806, 1), (9223372036854775807, -9223372036854775807, -2), (-9223372036854775808, 0, -9223372036854775808), (-9223372036854775808, 1, 9223372036854775807), (-9223372036854775808, -1, -9223372036854775807), (-9223372036854775808, -7, -9223372036854775801), (-9223372036854775808, 3, 9223372036854775805), (-9223372036854775808, 9223372036854775807, 1), (-9223372036854775808, -9223372036854775808, 0), (-9223372036854775808, 9223372036854775806, 2), (-9223372036854775808, -9223372036854775807, -1), (9223372036854775806, 0, 9223372036854775806), (9223372036854775806, 1, 9223372036854775805), (9223372036854775806, -1, 9223372036854775807), (9223372036854775806, -7, -9223372036854775803), (9223372036854775806, 3, 9223372036854775803), (9223372036854775806, 9223372036854775807, -1), (9223372036854775806, -9223372036854775808, -2), (9223372036854775806, 9223372036854775806, 0), (9223372036854775806, -9223372036854775807, -3), (-9223372036854775807, 0, -9223372036854775807), (-9223372036854775807, 1, -9223372036854775808), (-9223372036854775807, -1, -9223372036854775806), (-9223372036854775807, -7, -9223372036854775800), (-9223372036854775807, 3, 9223372036854775806), (-9223372036854775807, 9223372036854775807, 2), (-9223372036854775807, -9223372036854775808, 1), (-9223372036854775807, 9223372036854775806, 3), (-9223372036854775807, -9223372036854775807, 0)]
+=== fccaf146 small hand=names2_a
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_fccaf146 { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_fccaf146 { A(i64), B { k: i64 } }
+impl Sh_fccaf146 { pub fn replace(&mut self, k: i64) -> Sh_fccaf146 { let o = self.clone(); *self = Sh_fccaf146::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_fccaf146::A(n) => { *n += 1; *n } Sh_fccaf146::B { k } => { *k -= 1; *k } } } }
+impl Cn_fccaf146 { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_fccaf146) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_fccaf146 { Cn_fccaf146 { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_fccaf146() -> Cn_fccaf146 { Cn_fccaf146 { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_fccaf146(s: &mut Sh_fccaf146, c: &mut Cn_fccaf146) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_fccaf146() -> String {
+let mut s = Sh_fccaf146::A(1); let mut c = cn_fccaf146(); let r = upd_fccaf146(&mut s, &mut c); format!("{:?} {:?} {r}", s, c)
+}
+--> B { k: 3 } Cn_fccaf146 { n: 12, inner: None, list: [3, 1, 2] } 15
+=== fbcaefb3 small hand=names2_b
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_fbcaefb3 { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_fbcaefb3 { A(i64), B { k: i64 } }
+impl Sh_fbcaefb3 { pub fn replace(&mut self, k: i64) -> Sh_fbcaefb3 { let o = self.clone(); *self = Sh_fbcaefb3::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_fbcaefb3::A(n) => { *n += 1; *n } Sh_fbcaefb3::B { k } => { *k -= 1; *k } } } }
+impl Cn_fbcaefb3 { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_fbcaefb3) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_fbcaefb3 { Cn_fbcaefb3 { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_fbcaefb3() -> Cn_fbcaefb3 { Cn_fbcaefb3 { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_fbcaefb3(s: &mut Sh_fbcaefb3, c: &mut Cn_fbcaefb3) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_fbcaefb3() -> String {
+let mut v = vec![Sh_fbcaefb3::A(1), Sh_fbcaefb3::B { k: 9 }]; let a = v[0].take(); let b = v[1].replace(3); let mut f = |i: usize| v[i].take(); let c = f(0) + f(1); for s in v.iter_mut() { s.take(); } for s in &mut v { s.replace(1); s.take(); } v.iter_mut().for_each(|s| { s.take(); }); format!("{:?} {a} {:?} {c}", v, b)
+}
+--> [B { k: -1 }, B { k: -1 }] 2 B { k: 9 } 5
+=== facaee20 small hand=names2_c
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_facaee20 { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_facaee20 { A(i64), B { k: i64 } }
+impl Sh_facaee20 { pub fn replace(&mut self, k: i64) -> Sh_facaee20 { let o = self.clone(); *self = Sh_facaee20::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_facaee20::A(n) => { *n += 1; *n } Sh_facaee20::B { k } => { *k -= 1; *k } } } }
+impl Cn_facaee20 { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_facaee20) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_facaee20 { Cn_facaee20 { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_facaee20() -> Cn_facaee20 { Cn_facaee20 { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_facaee20(s: &mut Sh_facaee20, c: &mut Cn_facaee20) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_facaee20() -> String {
+let mut c = cn_facaee20(); c.clear().extend(&cn_facaee20()).extend(&cn_facaee20()); let e = c.is_empty(); c.list.sort(); c.list.clear(); c.list.extend(vec![4, 2]); let d = c.clone().sort(); if c.contains(3) && !c.is_empty() { c.n *= 10; } while !c.contains(1) { if c.n > 60 { break; } } format!("{:?} {e} {:?}", c, d)
+}
+--> Cn_facaee20 { n: 91, inner: None, list: [4, 2] } false Cn_facaee20 { n: -5, inner: None, list: [4, 2] }
+=== 01caf925 small hand=names2_d
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_01caf925 { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_01caf925 { A(i64), B { k: i64 } }
+impl Sh_01caf925 { pub fn replace(&mut self, k: i64) -> Sh_01caf925 { let o = self.clone(); *self = Sh_01caf925::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_01caf925::A(n) => { *n += 1; *n } Sh_01caf925::B { k } => { *k -= 1; *k } } } }
+impl Cn_01caf925 { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_01caf925) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_01caf925 { Cn_01caf925 { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_01caf925() -> Cn_01caf925 { Cn_01caf925 { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_01caf925(s: &mut Sh_01caf925, c: &mut Cn_01caf925) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_01caf925() -> String {
+let mut o = Some(Sh_01caf925::A(5)); let t = o.as_mut().map(|s| s.take()); let u = if let Some(s) = &mut o { s.replace(2) } else { Sh_01caf925::A(0) }; let w = o.replace(Sh_01caf925::A(8)); let x = o.take(); let mut m = (Sh_01caf925::A(1), cn_01caf925()); m.0.take(); m.1.contains(9); let mut g = move || { m.0.take() + if m.1.contains(1) { 1 } else { 0 } + m.1.n }; let y = g() + g(); format!("{:?} {:?} {:?} {:?} {:?} {y}", o, t, u, w, x)
+}
+--> None Some(6) A(6) Some(B { k: 2 }) Some(A(8)) 32
+=== 00caf792 small hand=names2_e
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_00caf792 { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_00caf792 { A(i64), B { k: i64 } }
+impl Sh_00caf792 { pub fn replace(&mut self, k: i64) -> Sh_00caf792 { let o = self.clone(); *self = Sh_00caf792::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_00caf792::A(n) => { *n += 1; *n } Sh_00caf792::B { k } => { *k -= 1; *k } } } }
+impl Cn_00caf792 { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_00caf792) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_00caf792 { Cn_00caf792 { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_00caf792() -> Cn_00caf792 { Cn_00caf792 { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_00caf792(s: &mut Sh_00caf792, c: &mut Cn_00caf792) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_00caf792() -> String {
+let mut st: Vec<(Sh_00caf792, Vec<i64>)> = vec![(Sh_00caf792::A(1), vec![2, 1]), (Sh_00caf792::A(2), vec![])]; for (s, l) in st.iter_mut() { l.push(s.take()); l.sort(); s.replace(l.len() as i64); } let k: Vec<i64> = st.iter_mut().map(|p| p.0.take()).collect(); let mut h = || { let (s, l) = &mut st[1]; s.take(); l.push(7); l.retain(|x| *x > 3); }; h(); h(); format!("{:?} {:?}", st, k)
+}
+--> [(B { k: 2 }, [1, 2, 2]), (B { k: -2 }, [7, 7])] [2, 0]
+=== ffcaf5ff small hand=names2_f
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cn_ffcaf5ff { pub n: i64, pub inner: Option<Box<i64>>, pub list: Vec<i64> }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sh_ffcaf5ff { A(i64), B { k: i64 } }
+impl Sh_ffcaf5ff { pub fn replace(&mut self, k: i64) -> Sh_ffcaf5ff { let o = self.clone(); *self = Sh_ffcaf5ff::B { k }; o } pub fn take(&mut self) -> i64 { match self { Sh_ffcaf5ff::A(n) => { *n += 1; *n } Sh_ffcaf5ff::B { k } => { *k -= 1; *k } } } }
+impl Cn_ffcaf5ff { pub fn clear(&mut self) -> &mut Self { self.n = 0; self } pub fn extend(&mut self, o: &Cn_ffcaf5ff) -> &mut Self { self.n += o.n; self } pub fn sort(self) -> Cn_ffcaf5ff { Cn_ffcaf5ff { n: -self.n, ..self } } pub fn is_empty(&mut self) -> bool { self.n += 1; false } pub fn contains(&mut self, k: i64) -> bool { self.n += k; k > 1 } }
+fn cn_ffcaf5ff() -> Cn_ffcaf5ff { Cn_ffcaf5ff { n: 2, inner: None, list: vec![3, 1, 2] } }
+fn upd_ffcaf5ff(s: &mut Sh_ffcaf5ff, c: &mut Cn_ffcaf5ff) -> i64 { let mut f = || { s.take(); s.replace(4); c.contains(5); }; f(); f(); s.take() + c.n }
+pub fn case_ffcaf5ff() -> String {
+let mut s = Sh_ffcaf5ff::A(1); let old = std::mem::replace(&mut s, Sh_ffcaf5ff::B { k: 4 }); let r = &mut s; r.take(); let q = r.replace(6); let mut a = Sh_ffcaf5ff::A(3); std::mem::swap(&mut a, r); r.take(); a.take(); match &mut a { Sh_ffcaf5ff::B { k } => *k *= 3, _ => {} } let mut st = String::from("a-b"); let z = st.replace("-", "+"); st.clear(); st.push('q'); format!("{:?} {:?} {:?} {:?} {z}{st}", s, old, q, a)
+}
+--> A(4) A(1) B { k: 3 } B { k: 15 } a+bq
+=== 99f14ce1 small hand=names3_a
+struct K_99f14ce1 { n: i64 }
+impl K_99f14ce1 { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_99f14ce1) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_99f14ce1 { K_99f14ce1 { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_99f14ce1(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }
+pub fn case_99f14ce1() -> String {
+let mut k = K_99f14ce1 { n: 4 }; let mut t = 0; while let Some(x) = k.next() { t += x; } let u = k.unwrap() + k.len(); let m = k.min(3).min(2); let z = K_99f14ce1 { n: 5 }.map(|x| x * 2).len(); let l = vec![1, 2, 3].len() as i64 + "abc".len() as i64 + Some(4).unwrap(); format!("{t} {u} {m} {z} {l} {}", k.n)
+}
+--> 6 19 2 11 10 3
+=== 96f14828 small hand=names3_b
+struct K_96f14828 { n: i64 }
+impl K_96f14828 { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_96f14828) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_96f14828 { K_96f14828 { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_96f14828(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }
+pub fn case_96f14828() -> String {
+let mut a = mkc_96f14828(1); let mut b = mkc_96f14828(10); let x = a(1) + b(1); let y = a(1) * b(1); let mut v = vec![mkc_96f14828(0), mkc_96f14828(5)]; for f in v.iter_mut() { f(1); } let mut s = 0; for f in &mut v { s += f(1); } let mut c = (mkc_96f14828(1), mkc_96f14828(2)); s += (c.0)(1) + (c.0)(1) + (c.1)(1); format!("{x} {y} {s} {}", (v[1])(0))
+}
+--> 13 36 17 7
+=== 97f149bb small hand=names3_c
+struct K_97f149bb { n: i64 }
+impl K_97f149bb { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_97f149bb) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_97f149bb { K_97f149bb { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_97f149bb(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }
+pub fn case_97f149bb() -> String {
+let mut n = 0i64; let mut hits = vec![]; let mut a = move |k: i64| { n += k; n }; for i in 0..3 { let mut b = a; hits.push(b(i)); hits.push(a(1)); } let w: Vec<i64> = vec![1, 2, 3].into_iter().map(a).collect(); let u: Vec<i64> = vec![1, 2].into_iter().map(|x| a(x)).collect(); let r = &mut a; let q = &mut *r; let g = q(1) + q(1); format!("{:?} {:?} {:?} {g} {}", hits, w, u, a(0))
+}
+--> [0, 1, 2, 2, 4, 3] [4, 6, 9] [4, 6] 15 8
+=== 9cf1519a small hand=names3_d
+struct K_9cf1519a { n: i64 }
+impl K_9cf1519a { fn len(self: &mut Self) -> i64 { self.n += 1; self.n } fn next(self: &mut K_9cf1519a) -> Option<i64> { self.n -= 1; if self.n < 0 { None } else { Some(self.n) } } fn map(self, f: impl Fn(i64) -> i64) -> K_9cf1519a { K_9cf1519a { n: f(self.n) } } fn unwrap(&mut self) -> i64 { self.n += 10; self.n } fn min(&mut self, o: i64) -> i64 { self.n = o; o } }
+fn mkc_9cf1519a(k: i64) -> impl FnMut(i64) -> i64 { let mut n = k; move |i| { n += i; n } }
+pub fn case_9cf1519a() -> String {
+let mut n = 0i64; let a = move || { n += 1; n }; let o = Some(a); let mut c1 = o.unwrap(); let mut c2 = o.unwrap(); c1(); let x = c1() * 10 + c2(); let t = (a, a); let (mut p, mut q) = t; p(); let y = p() * 10 + q(); let mut z = if x > 0 { a } else { c1 }; z(); let w = match y { 0 => a, _ => z }; let mut w = w; format!("{x} {y} {}", w())
+}
+--> 21 21 2
 === a4a91dbc small hand=names_a
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct G_a4a91dbc { pub n: i64, pub xs: Vec<i64>, pub o: Option<i64> }

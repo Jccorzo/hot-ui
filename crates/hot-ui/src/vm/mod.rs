@@ -402,8 +402,8 @@ impl<B: UiBackend> VmClosure<B> {
                 || self.given.contains(&(self.proto.nparams + k as u16));
             out.push(match cap {
                 cap if shared => cap.try_clone()?,
-                Slot::Cell(c) => Slot::new_cell(Slot::from_rt(own_copy(&c.borrow(), false)?)),
-                Slot::Other(v) => Slot::Other(Box::new(own_copy(v, false)?)),
+                Slot::Cell(c) => Slot::new_cell(Slot::from_rt(own_copy(&c.borrow())?)),
+                Slot::Other(v) => Slot::Other(Box::new(own_copy(v)?)),
                 cap => cap.try_clone()?,
             });
         }
@@ -432,7 +432,7 @@ fn taken<B: UiBackend>(v: &mut RtVal<B>, how: u8) {
     #[inline(never)]
     fn closure<B: UiBackend>(v: &mut RtVal<B>, how: u8) {
         if how != crate::compiler::codegen::Taken::Ref as u8 {
-            if let Some(c) = own_copy(v, false) {
+            if let Some(c) = own_copy(v) {
                 *v = c;
             }
             return;
@@ -446,20 +446,22 @@ fn taken<B: UiBackend>(v: &mut RtVal<B>, how: u8) {
         }
     }
     if how != crate::compiler::codegen::Taken::Place as u8
-        && matches!(v, RtVal::Closure(_) | RtVal::Tuple(_) | RtVal::Opt(Some(_)))
+        && matches!(
+            v,
+            RtVal::Closure(_) | RtVal::Tuple(_) | RtVal::List(_) | RtVal::Opt(Some(_))
+        )
     {
         closure(v, how);
     }
 }
 
 /// A copy of `v` in which each `move` closure has its own copy of what it captured. `None` when
-/// something in it cannot be copied. With `lists`, those in a list too (`.clone()`; a list read
-/// as a value is moved).
-fn own_copy<B: UiBackend>(v: &RtVal<B>, lists: bool) -> Option<RtVal<B>> {
+/// something in it cannot be copied.
+fn own_copy<B: UiBackend>(v: &RtVal<B>) -> Option<RtVal<B>> {
     let all = |items: &[RtVal<B>]| {
         items
             .iter()
-            .map(|i| own_copy(i, lists))
+            .map(|i| own_copy(i))
             .collect::<Option<Vec<_>>>()
     };
     match v {
@@ -469,8 +471,8 @@ fn own_copy<B: UiBackend>(v: &RtVal<B>, lists: bool) -> Option<RtVal<B>> {
             })))
         }
         RtVal::Tuple(items) => Some(RtVal::Tuple(all(items)?)),
-        RtVal::List(items) if lists => Some(RtVal::List(all(items)?)),
-        RtVal::Opt(Some(v)) => Some(RtVal::Opt(Some(Box::new(own_copy(v, lists)?)))),
+        RtVal::List(items) => Some(RtVal::List(all(items)?)),
+        RtVal::Opt(Some(v)) => Some(RtVal::Opt(Some(Box::new(own_copy(v)?)))),
         v => v.try_clone(),
     }
 }
@@ -2162,7 +2164,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let inner = self.nest_rt(&val, 1, false, span)?;
                         let mut out = Vec::with_capacity(n as usize);
                         for _ in 0..n {
-                            let Some(c) = own_copy(&val, true) else {
+                            let Some(c) = own_copy(&val) else {
                                 return self.fail(span, "cannot repeat non-cloneable value");
                             };
                             out.push(c);
@@ -4430,7 +4432,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 _ => self.fail(span, format!("unknown method `.{method}()` on HotCallback")),
             },
             RtVal::Closure(_) | RtVal::Tuple(_) if method == "clone" && args.is_empty() => {
-                Ok(own_copy(&recv, true).unwrap_or(recv))
+                Ok(own_copy(&recv).unwrap_or(recv))
             }
             RtVal::Window => rt::eval_window_method(self, method, args, span),
             RtVal::Cx => rt::eval_cx_method(self, method, args, span),
@@ -4439,7 +4441,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let args = self.unrange(args, span)?;
                 let opt = match (opt, method) {
                     (Some(v), "clone" | "cloned" | "copied") => {
-                        Some(own_copy(&v, true).map_or(v, Box::new))
+                        Some(own_copy(&v).map_or(v, Box::new))
                     }
                     (opt, _) => opt,
                 };
@@ -4450,7 +4452,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let items = match method {
                     "clone" | "cloned" | "copied" => items
                         .into_iter()
-                        .map(|v| own_copy(&v, true).unwrap_or(v))
+                        .map(|v| own_copy(&v).unwrap_or(v))
                         .collect(),
                     _ => items,
                 };

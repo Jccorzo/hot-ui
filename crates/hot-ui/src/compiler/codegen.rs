@@ -139,7 +139,7 @@ pub(crate) enum Taken {
     Value,
     /// By reference (`&mut a`): the same state, also when the reference is passed on.
     Ref,
-    /// Where it is (`v[0]()`, the receiver of a method, the base of a field).
+    /// Where it is (`v[0]()`, the receiver of `.iter_mut()`, the base of a field).
     Place,
 }
 
@@ -1990,7 +1990,13 @@ impl<'c, 'a> Gen<'c, 'a> {
         }
         let mut_local = if in_place { recv_local } else { None };
         if mut_local.is_none() {
-            self.expr_taken(recv, Taken::Place)?;
+            // What `o.unwrap()` gives is a copy when `o` can be used again.
+            let how = match method {
+                "as_mut" | "as_deref_mut" | "iter_mut" | "get_mut" | "first_mut" | "last_mut"
+                | "by_ref" => Taken::Place,
+                _ => Taken::Value,
+            };
+            self.expr_taken(recv, how)?;
         }
         let (arg_locals, places, muts) = self.args(args, span)?;
         self.mut_wrap(argc, muts, span)?;
