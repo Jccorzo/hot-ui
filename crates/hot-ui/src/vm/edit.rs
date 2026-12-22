@@ -612,6 +612,14 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             Some(RtVal::Data(HotVal::Str(s))) => s.clone(),
             _ => unreachable!("checked by the caller"),
         };
+        // An edit writes the string anew: its bytes and those it is given, counted.
+        let mut bytes = cur.len();
+        for a in &args {
+            if let Some(HotVal::Str(t)) = a.as_hot() {
+                bytes += t.len();
+            }
+        }
+        self.spend((bytes / deep::STR_BYTES_PER_OP) as u64, span)?;
         let boundary = |v: usize| -> Result<usize, String> {
             if v > cur.len() || !cur.is_char_boundary(v) {
                 return Err(format!(

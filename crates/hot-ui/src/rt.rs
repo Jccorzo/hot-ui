@@ -1526,6 +1526,28 @@ pub(crate) fn eval_data_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
 
     // String methods.
     if let HotVal::Str(ref s) = val {
+        // Each reads the string and the strings it is given (and writes a result about as
+        // long): one operation per `STR_BYTES_PER_OP` bytes. `repeat` writes its result.
+        if !matches!(method, "len" | "is_empty" | "as_str") {
+            let mut bytes = s.len() as u64;
+            for a in &args {
+                if let Some(HotVal::Str(t)) = a.as_hot() {
+                    bytes += t.len() as u64;
+                }
+            }
+            if method == "repeat" {
+                let n = args
+                    .first()
+                    .and_then(RtVal::as_hot)
+                    .and_then(HotVal::int_value)
+                    .unwrap_or(0)
+                    .clamp(0, i128::from(u32::MAX)) as u64;
+                let total = u128::from(s.len() as u64) * u128::from(n);
+                rt.check_str(total, span)?;
+                bytes = bytes.saturating_add(total as u64);
+            }
+            rt.charge(bytes / crate::deep::STR_BYTES_PER_OP as u64, span)?;
+        }
         match method {
             "len" => return Ok(RtVal::Data(HotVal::Int(s.len() as i64))),
             "is_empty" => return Ok(RtVal::Data(HotVal::Bool(s.is_empty()))),

@@ -881,7 +881,9 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         stopped: Result<(), Stop>,
         span: Span,
     ) -> EResult<String> {
-        let spent = u32::try_from(out.spent()).unwrap_or(u32::MAX);
+        // The values the text visited, and its bytes written.
+        let bytes = (out.len() / deep::STR_BYTES_PER_OP) as u64;
+        let spent = u32::try_from(out.spent().saturating_add(bytes)).unwrap_or(u32::MAX);
         self.fuel = self.fuel.saturating_sub(spent);
         match stopped {
             Ok(()) => Ok(out.into_string()),
@@ -1466,15 +1468,16 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 continue;
                             }
                         }
-                        if let (
-                            crate::diag::BinOp::Add,
-                            Some(HotVal::Str(x)),
-                            Some(HotVal::Str(y)),
-                        ) = (bop, l.as_hot(), r.as_hot())
+                        if let (Some(HotVal::Str(x)), Some(HotVal::Str(y))) =
+                            (l.as_hot(), r.as_hot())
                         {
+                            // Concatenation and comparison read (and write) the bytes.
                             let n = x.len() as u128 + y.len() as u128;
-                            self.vm_check_str(n, span)?;
-                            self.alloc(n as usize, span)?;
+                            if bop == crate::diag::BinOp::Add {
+                                self.vm_check_str(n, span)?;
+                                self.alloc(n as usize, span)?;
+                            }
+                            self.spend((n / deep::STR_BYTES_PER_OP as u128) as u64, span)?;
                         }
                         let v = rt::apply_binop(self.backend, bop, l, r, |item| {
                             module.outside.allows(item)

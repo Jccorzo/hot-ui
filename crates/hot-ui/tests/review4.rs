@@ -268,7 +268,7 @@ pub fn literal((P)) -> i64 { (f32::EPSILON == 1.1920929e-7f32 && std::f32::const
 /// Older than this range: a substring search costs one operation whatever the length, so a
 /// default render budget buys some 20k searches of 200 KB (two minutes in a debug build).
 #[test]
-#[ignore = "review4: `str::contains` on long strings costs one operation; a run is not bounded in time"]
+
 fn review4_a_string_search_is_charged_for_its_length() {
     let mut e = HotEngine::new(EvalLimits::DEFAULT.with_max_render_ops(2_000));
     e.upsert_module(
