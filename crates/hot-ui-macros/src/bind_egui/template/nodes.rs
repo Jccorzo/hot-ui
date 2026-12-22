@@ -38,7 +38,7 @@ pub enum NodeKind {
     /// `CollapsingHeader::new(..)`.
     CollapsingHeader(__egui::CollapsingHeader<'static>),
     /// `Grid::new(..)`.
-    Grid(HotGrid),
+    Grid(__egui::Grid),
     /// `Checkbox::new(&mut on, ..)`.
     Checkbox(HotCheckbox),
     /// `Slider::new(&mut v, range)`.
@@ -134,6 +134,16 @@ pub fn hot_node_call(
     args: &mut hot_ui::Args<'_, EguiBackend>,
     ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
 ) -> ::std::result::Result<hot_ui::NodeCall<EguiBackend>, ::std::string::String> {
+    hot_guarded(ctx, method, |ctx| hot_node_call_unguarded(node, m, method, args, ctx))
+}
+
+fn hot_node_call_unguarded(
+    node: &mut EguiNode,
+    m: NodeM,
+    method: &str,
+    args: &mut hot_ui::Args<'_, EguiBackend>,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<hot_ui::NodeCall<EguiBackend>, ::std::string::String> {
     if let ::std::option::Option::Some(want) = hot_node_arity(m) {
         if args.len() != want {
             return ::std::result::Result::Err(format!(
@@ -186,6 +196,7 @@ pub fn hot_node_arity(m: NodeM) -> ::std::option::Option<usize> {
         | NodeM::ShowCollapsible
         | NodeM::ShowUi
         | NodeM::ShowIndex => return ::std::option::Option::None,
+        NodeM::ShowRows => 4,
         NodeM::ShowUnindented => 2,
         NodeM::Wrap
         | NodeM::Truncate

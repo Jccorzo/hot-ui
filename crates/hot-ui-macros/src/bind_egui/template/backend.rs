@@ -134,6 +134,95 @@ impl EguiBackend {
     }
 }
 
+// The layout guard (on every `Ui` method, builder method and `Response` method: the calls
+// that get the `Ui`; constructors do not lay anything out). egui's text layout places glyphs
+// on an integer pixel grid and overflows (a panic in a debug build) past 2^31 pixels, and its
+// layout sums overflow to infinity near
+// `f32::MAX`; how close a `Ui` gets depends on every space, size and spacing before it, so no
+// check on one argument can tell. The bridge checks the `Ui` instead: before each call that
+// gets it, after the call, and on entering each `|ui| ..` closure, the `Ui`'s cursor and
+// used area must be within `HOT_MAX_LAYOUT` points (across, scaled down past a zoom of 2 so
+// the pixel range holds). A call that moves it out fails the run; with the step limit on
+// spaces and sizes (`HOT_MAX_STEP`) and on one text's width (`HOT_MAX_TEXT_EXTENT`), the `Ui`
+// then still stands well inside egui's own limits, so the host can go on drawing in it.
+
+/// The range the layout guard keeps a `Ui` in, in points either way (2^28): ten million rows
+/// of 20 points fit, and twice it in pixels is a quarter of the 2^31 where egui's text layout
+/// overflows.
+pub const HOT_MAX_LAYOUT: f32 = 268_435_456.0;
+
+/// How `ui` stands out of the layout guard's range, or `None` when it is inside: a few float
+/// compares.
+#[inline]
+pub fn hot_layout_fault(ui: &__egui::Ui) -> ::std::option::Option<::std::string::String> {
+    let ppp = ui.painter().pixels_per_point();
+    let bx = if ppp > 2.0 { 2.0 * HOT_MAX_LAYOUT / ppp } else { HOT_MAX_LAYOUT };
+    let by = HOT_MAX_LAYOUT;
+    let cur = ui.cursor();
+    let (axis, next) = match ui.layout().main_dir() {
+        __egui::Direction::LeftToRight => ('x', cur.min.x),
+        __egui::Direction::RightToLeft => ('x', cur.max.x),
+        __egui::Direction::TopDown => ('y', cur.min.y),
+        __egui::Direction::BottomUp => ('y', cur.max.y),
+    };
+    let used = ui.min_rect();
+    let in_x = |v: f32| v.abs() <= bx;
+    let in_y = |v: f32| v.abs() <= by;
+    let next_ok = if axis == 'x' { in_x(next) } else { in_y(next) };
+    if next_ok
+        && in_x(used.min.x)
+        && in_x(used.max.x)
+        && in_y(used.min.y)
+        && in_y(used.max.y)
+        && !cur.any_nan()
+        && !ui.max_rect().any_nan()
+    {
+        return ::std::option::Option::None;
+    }
+    let fault = if !next_ok {
+        format!("the next widget goes at {axis} = {next}")
+    } else if !in_x(used.min.x) {
+        format!("its content reaches x = {}", used.min.x)
+    } else if !in_x(used.max.x) {
+        format!("its content reaches x = {}", used.max.x)
+    } else if !in_y(used.min.y) {
+        format!("its content reaches y = {}", used.min.y)
+    } else if !in_y(used.max.y) {
+        format!("its content reaches y = {}", used.max.y)
+    } else {
+        ::std::string::String::from("its layout region is NaN")
+    };
+    ::std::option::Option::Some(format!(
+        "{fault}; the bridge keeps a `Ui` within {bx:.0} points either way across and {by:.0} down, where egui's layout and text stay safe (its text layout overflows past 2^31 pixels)"
+    ))
+}
+
+/// Runs bridge call `call` with the layout guard around it: the `ui` must be in range before
+/// it and after it.
+#[inline]
+pub fn hot_guarded<'a, T>(
+    ctx: &mut hot_ui::Ctx<'a, EguiBackend>,
+    call: &str,
+    f: impl FnOnce(&mut hot_ui::Ctx<'a, EguiBackend>) -> ::std::result::Result<T, ::std::string::String>,
+) -> ::std::result::Result<T, ::std::string::String> {
+    if let ::std::option::Option::Some(ui) = ctx.window.as_deref() {
+        if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
+            return ::std::result::Result::Err(format!(
+                "`{call}`: the `ui` is out of the layout range: {fault}. An earlier call moved it there: usually spaces, sizes or spacings added up (`add_space`, `allocate_space`, `add_sized`, `min_size`, `set_min_width`), or a container placed far out"
+            ));
+        }
+    }
+    let out = f(ctx)?;
+    if let ::std::option::Option::Some(ui) = ctx.window.as_deref() {
+        if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
+            return ::std::result::Result::Err(format!(
+                "`{call}` moved the `ui` out of the layout range: {fault}. Spaces, sizes or spacings added up past it"
+            ));
+        }
+    }
+    ::std::result::Result::Ok(out)
+}
+
 /// The `ui`, the backend and the app context of a call, borrowed apart, so a closure run
 /// against a child `Ui` can re-enter the interpreter while egui holds the parent.
 pub fn hot_split_ctx<'c, 'a>(
@@ -164,13 +253,33 @@ pub fn hot_run_ui_closure(
     cx: &mut (),
     err: &mut ::std::option::Option<::std::string::String>,
 ) -> hot_ui::HotVal {
+    hot_run_ui_closure_with(backend, closure, ui, ::std::vec::Vec::new(), cx, err)
+}
+
+/// [`hot_run_ui_closure`] for a closure that takes more after the `ui` (`|ui, rows| ..`).
+pub fn hot_run_ui_closure_with(
+    backend: &EguiBackend,
+    closure: &hot_ui::HotClosure<EguiBackend>,
+    ui: &mut __egui::Ui,
+    more: ::std::vec::Vec<hot_ui::RtVal<EguiBackend>>,
+    cx: &mut (),
+    err: &mut ::std::option::Option<::std::string::String>,
+) -> hot_ui::HotVal {
     if err.is_some() {
+        return hot_ui::HotVal::Unit;
+    }
+    if let ::std::option::Option::Some(fault) = hot_layout_fault(ui) {
+        *err = ::std::option::Option::Some(format!(
+            "the `ui` of a `|ui| ..` closure is out of the layout range: {fault}. Its container was placed there by an earlier space, size or spacing, or by a far position or offset"
+        ));
         return hot_ui::HotVal::Unit;
     }
     let args = if closure.arity() == 0 {
         ::std::vec::Vec::new()
     } else {
-        vec![hot_ui::RtVal::Window]
+        let mut args = vec![hot_ui::RtVal::Window];
+        args.extend(more);
+        args
     };
     match hot_ui::call_closure_in_run(backend, closure, args, ::std::option::Option::Some(ui), cx) {
         ::std::result::Result::Ok(v) => match v.into_hot() {

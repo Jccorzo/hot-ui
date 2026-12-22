@@ -1,7 +1,8 @@
 //! What compiled egui accepts the bridge accepts, with the same result: for every method
 //! whose argument the bridge validates, unusual but legitimate values (negative, zero, small
-//! fractions, above 1, 1e6, infinities where egui takes them) run compiled and interpreted,
-//! and both succeed and draw the same frames. The other half of `tests/sweep.rs`, which
+//! fractions, above 1, 1e6, up to the layout guard's step of 2^26 points, infinities where
+//! egui takes them and the guard does not refuse them) run compiled and interpreted, and both
+//! succeed and draw the same frames. The other half of `tests/sweep.rs`, which
 //! checks that what egui panics on is refused.
 //!
 //! [`REGISTRY`] names the parity case of each validated method; `every_validated_method_has_a_parity_case`
@@ -49,8 +50,8 @@ fn parity(src: &str, mut compiled: impl FnMut(&mut egui::Ui)) {
 
 guest!(ui_space {
     pub fn view(ui: &mut egui::Ui) {
-        // (Infinities are fine one at a time, but `inf` then `-inf` puts the cursor at NaN.)
-        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6] {
+        // Up to the layout guard's step, 2^26 points, either way.
+        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6, 6.0e7, -6.0e7] {
             ui.scope(|ui| {
                 ui.add_space(x);
                 ui.label("after add_space");
@@ -62,16 +63,18 @@ guest!(ui_space {
             ui.add_space(1.0e6);
             ui.label("h2");
         });
-        for x in [0.0, 0.25, 1.5, 1.0e6] {
+        for x in [0.0, 0.25, 1.5, 1.0e6, 6.0e7] {
             ui.add_sized([x, x], egui::Button::new("sized"));
             ui.allocate_space(egui::vec2(x, 0.25));
             ui.allocate_exact_size(egui::vec2(0.25, x), egui::Sense::click());
             ui.allocate_response(egui::vec2(x, x), egui::Sense::hover());
         }
-        ui.scope(|ui| {
-            ui.add_space(f32::INFINITY);
-        });
-        ui.allocate_space(egui::vec2(f32::INFINITY, 0.0));
+        for x in [-3.0, 0.0, 1.5, 1.0e6, 6.0e7] {
+            ui.horizontal(|ui| {
+                ui.set_row_height(x);
+                ui.label("row");
+            });
+        }
     }
 });
 
@@ -82,7 +85,7 @@ fn ui_space_and_allocation() {
 
 guest!(ui_sizes {
     pub fn view(ui: &mut egui::Ui) {
-        for x in [0.0, 0.25, 1.5, 1.0e6] {
+        for x in [0.0, 0.25, 1.5, 1.0e6, 6.0e7] {
             ui.scope(|ui| {
                 ui.set_min_width(x);
                 ui.set_min_height(x);
@@ -99,17 +102,13 @@ guest!(ui_sizes {
                 ui.label("sizes");
             });
         }
-        for x in [0.0, 0.25, 1.5, 1.0e6, f32::INFINITY] {
+        for x in [0.0, 0.25, 1.5, 1.0e6, 6.0e7] {
             ui.scope(|ui| {
                 ui.set_max_width(x);
                 ui.set_max_height(x);
                 ui.label("max");
             });
         }
-        ui.scope(|ui| {
-            ui.set_max_size(egui::vec2(f32::INFINITY, f32::INFINITY));
-            ui.label("no limit");
-        });
     }
 });
 
@@ -146,7 +145,7 @@ fn frame_stroke_and_opacity() {
 guest!(scroll_offsets {
     pub fn view(ui: &mut egui::Ui) {
         let mut i = 0;
-        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, 2.6e8, -2.6e8] {
             egui::ScrollArea::vertical()
                 .id_salt(format!("v{i}"))
                 .max_height(30.0)
@@ -165,8 +164,8 @@ guest!(scroll_offsets {
                 });
             i += 1;
         }
-        // On an axis that does not scroll: anything from `-f32::MAX / 32` to `f32::MAX / 32`.
-        for x in [-1.0e6, -3.0, 0.0, 0.25, 1.0e6, f32::MAX / 32.0, -f32::MAX / 32.0] {
+        // On an axis that does not scroll it moves the content: up to the layout guard's range.
+        for x in [-1.0e6, -3.0, 0.0, 0.25, 1.0e6, 2.6e8, -2.6e8] {
             egui::ScrollArea::horizontal()
                 .id_salt(format!("off{i}"))
                 .vertical_scroll_offset(x)
@@ -241,15 +240,11 @@ fn scroll_max_sizes() {
 
 guest!(grids {
     pub fn view(ui: &mut egui::Ui) {
-        // An infinite column width is fine, before content that widens the parent (the
-        // right-to-left grid below would then put the grid at minus infinity).
-        egui::Grid::new("inf").min_col_width(f32::INFINITY).show(ui, |ui| {
-            ui.label("first");
-        });
         let mut i = 0;
-        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6] {
+        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6, 6.0e7] {
             egui::Grid::new(format!("g{i}"))
                 .min_col_width(x)
+                .min_row_height(x)
                 .spacing([x, -2.0])
                 .show(ui, |ui| {
                     ui.label("a");
@@ -266,9 +261,10 @@ guest!(grids {
                 ui.label("next");
             });
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::Grid::new("rtl").min_col_width(1.0e6).show(ui, |ui| {
-                ui.label("rtl");
+        // (A grid in a right-to-left layout is refused: egui stretches it to minus infinity.)
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            egui::Grid::new("ltr").min_col_width(1.0e6).show(ui, |ui| {
+                ui.label("ltr");
             });
         });
 
@@ -363,8 +359,31 @@ guest!(widgets {
         for x in [0.0, 0.25, 1.5, 100.0] {
             ui.add(egui::Spinner::new().size(x));
         }
-        ui.add(egui::ProgressBar::new(0.5).desired_width(f32::INFINITY));
-        ui.add(egui::ProgressBar::new(0.5).desired_height(f32::INFINITY));
+        for x in [-3.0, 0.0, 0.25, 1.5, 100.0, 1.0e6, -1.0e6, 6.0e7] {
+            ui.add(
+                egui::Button::new("b")
+                    .right_text("r")
+                    .min_size(egui::vec2(x, x))
+                    .gap(x)
+                    .stroke(egui::Stroke::new(x, egui::Color32::RED)),
+            );
+        }
+        let mut i = 0;
+        for x in [-3.0, 0.0, 1.5, 100.0, 1.0e6, 6.0e7] {
+            let mut sel = 0;
+            egui::ComboBox::from_id_salt(format!("w{i}"))
+                .width(x)
+                .show_index(ui, &mut sel, 2, |k| format!("item {k}"));
+            let mut v = 1.0;
+            ui.add(egui::DragValue::new(&mut v).min_size(egui::vec2(x, x)));
+            let mut t = String::from("text");
+            ui.add(egui::TextEdit::singleline(&mut t).min_size(egui::vec2(x, x)));
+            i += 1;
+        }
+        for n in [0, 1, 5, 1000] {
+            let mut t = String::from("rows");
+            ui.add(egui::TextEdit::multiline(&mut t).desired_rows(n));
+        }
     }
 });
 
@@ -453,9 +472,10 @@ fn area_positions_and_sizes() {
 guest!(panels {
     pub fn view(ui: &mut egui::Ui) {
         let mut i = 0;
-        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, f32::INFINITY, -f32::MAX] {
+        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6, 6.0e7] {
             egui::Panel::left(format!("l{i}"))
                 .default_size(x)
+                .min_size(x)
                 .max_size(x)
                 .show(ui, |ui| {
                     ui.label("p");
@@ -465,6 +485,9 @@ guest!(panels {
             });
             i += 1;
         }
+        egui::Panel::right("no max").max_size(f32::INFINITY).show(ui, |ui| {
+            ui.label("p");
+        });
     }
 });
 
@@ -475,7 +498,7 @@ fn panel_sizes() {
 
 guest!(popups {
     pub fn view(ui: &mut egui::Ui) {
-        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e30] {
+        for x in [-3.0, -0.25, 0.0, 0.25, 1.5, 1.0e6, -1.0e6] {
             let r = ui.button("p");
             egui::Popup::from_response(&r)
                 .open(true)
@@ -518,6 +541,30 @@ fn combo_show_index_lengths() {
     parity(combo::SRC, combo::view);
 }
 
+guest!(rows {
+    pub fn view(ui: &mut egui::Ui) {
+        let mut i = 0;
+        for h in [0.0, 0.25, 18.0, 1000.0] {
+            for n in [0, 1, 100, 100000] {
+                egui::ScrollArea::vertical()
+                    .id_salt(format!("r{i}"))
+                    .max_height(60.0)
+                    .show_rows(ui, h, n, |ui, rows| {
+                        for r in rows {
+                            ui.label(format!("row {r}"));
+                        }
+                    });
+                i += 1;
+            }
+        }
+    }
+});
+
+#[test]
+fn scroll_area_rows() {
+    parity(rows::SRC, rows::view);
+}
+
 /// The parity case of every method whose argument the bridge validates, keyed as
 /// `Type.Method` (`Ui` for `Ui` methods, `Fn` for constructors), with the variant names of
 /// the bridge's name tables.
@@ -535,14 +582,17 @@ const REGISTRY: &[(&str, fn())] = &[
     ("Ui.SetHeight", ui_sizes),
     ("Ui.SetMinSize", ui_sizes),
     ("Ui.SetMaxSize", ui_sizes),
+    ("Ui.SetRowHeight", ui_space_and_allocation),
     ("Frame.Stroke", frame_stroke_and_opacity),
     ("Frame.MultiplyWithOpacity", frame_stroke_and_opacity),
     ("ScrollArea.VerticalScrollOffset", scroll_offsets),
     ("ScrollArea.HorizontalScrollOffset", scroll_offsets),
     ("ScrollArea.MaxWidth", scroll_max_sizes),
     ("ScrollArea.MaxHeight", scroll_max_sizes),
+    ("ScrollArea.ShowRows", scroll_area_rows),
     ("Grid.MinColWidth", grid_sizes),
     ("Grid.StartRow", grid_sizes),
+    ("Grid.MinRowHeight", grid_sizes),
     ("Fn.SliderNew", slider_ranges_and_decimals),
     ("Slider.MinDecimals", slider_ranges_and_decimals),
     ("Slider.MaxDecimals", slider_ranges_and_decimals),
@@ -556,12 +606,20 @@ const REGISTRY: &[(&str, fn())] = &[
     ("Fn.FontIdMonospace", text_sizes_and_spacing),
     ("RichText.Size", text_sizes_and_spacing),
     ("RichText.ExtraLetterSpacing", text_sizes_and_spacing),
+    ("RichText.Font", text_sizes_and_spacing),
     ("Color32.GammaMultiply", colour_factors),
     ("Color32.LinearMultiply", colour_factors),
     ("Separator.Spacing", widget_sizes),
     ("Spinner.Size", widget_sizes),
     ("ProgressBar.DesiredWidth", widget_sizes),
     ("ProgressBar.DesiredHeight", widget_sizes),
+    ("Button.MinSize", widget_sizes),
+    ("Button.Gap", widget_sizes),
+    ("Button.Stroke", widget_sizes),
+    ("ComboBox.Width", widget_sizes),
+    ("DragValue.MinSize", widget_sizes),
+    ("TextEdit.MinSize", widget_sizes),
+    ("TextEdit.DesiredRows", widget_sizes),
     ("Window.DefaultPos", window_positions_and_sizes),
     ("Window.FixedPos", window_positions_and_sizes),
     ("Window.CurrentPos", window_positions_and_sizes),
@@ -577,6 +635,7 @@ const REGISTRY: &[(&str, fn())] = &[
     ("Panel.DefaultSize", panel_sizes),
     ("Panel.MaxSize", panel_sizes),
     ("Panel.ExactSize", panel_sizes),
+    ("Panel.MinSize", panel_sizes),
     ("Popup.Gap", popup_gap_width_position),
     ("Popup.Width", popup_gap_width_position),
     ("Popup.AtPosition", popup_gap_width_position),
@@ -629,6 +688,8 @@ fn validates(line: &str) -> bool {
         "hot_text_size(",
         "hot_decimals(",
         "hot_range(",
+        "hot_text_rows(",
+        "hot_text_extent(",
     ]
     .iter()
     .any(|r| line.contains(r))
@@ -683,6 +744,7 @@ fn validated_methods(file: &str, src: &str) -> Vec<String> {
                 .rev()
                 .find_map(|l| {
                     let t = l.trim_start();
+                    let t = t.strip_prefix('(').unwrap_or(t);
                     (t.starts_with("NodeKind::") && t.contains("=>"))
                         .then(|| ident_after(t, "NodeKind::"))
                         .flatten()

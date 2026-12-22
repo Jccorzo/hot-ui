@@ -123,3 +123,45 @@ fn hundred_writing_widgets() {
         iff.as_secs_f64() / cf.as_secs_f64()
     );
 }
+
+/// The cost of the layout guard: each guarded call checks the `ui` before and after it
+/// (`hot_layout_fault`, a few float compares), compared with the interpreted time per widget.
+#[test]
+#[ignore = "timing; run with --release --ignored --nocapture"]
+fn layout_guard_cost() {
+    use egui_demo::hot_egui::hot_layout_fault;
+    const CHECKS: u32 = 1_000_000;
+    let ctx = egui::Context::default();
+    let mut per_check = Duration::ZERO;
+    let out = ctx.run_ui(common::input(0, vec![]), |ui| {
+        ui.label("a widget, so the ui has content");
+        let mut faults = 0;
+        let start = Instant::now();
+        for _ in 0..CHECKS {
+            faults += usize::from(hot_layout_fault(std::hint::black_box(&*ui)).is_some());
+        }
+        per_check = start.elapsed() / CHECKS;
+        assert_eq!(faults, 0);
+    });
+    common::frame_text_cheap(out);
+    let engine = engine();
+    let backend = EguiBackend::current();
+    let (_, view) = measure(|ui| {
+        backend
+            .run_view(
+                &engine,
+                "views::bench",
+                "bench",
+                ui,
+                vec![HotVal::Int(ROWS as i64)],
+            )
+            .unwrap();
+    });
+    let widgets = (ROWS * 3 + ROWS / 4) as u32;
+    let per_widget = view / widgets;
+    println!("layout guard: {per_check:?} per check; interpreted view: {per_widget:?} per widget");
+    println!(
+        "  two checks per call: {:.3}% of the time per widget",
+        200.0 * per_check.as_secs_f64() / per_widget.as_secs_f64()
+    );
+}

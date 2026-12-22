@@ -220,10 +220,10 @@ pub fn hot_window_call(
             }
             NodeM::Resizable => p.resizable(hot_bool(a, c, 0)?),
             NodeM::ShowSeparatorLine => p.show_separator_line(hot_bool(a, c, 0)?),
-            NodeM::DefaultSize => p.default_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
-            NodeM::MinSize => p.min_size(hot_f32_any(a, c, 0)?),
-            NodeM::MaxSize => p.max_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
-            NodeM::ExactSize => p.exact_size(hot_num(a, c, 0, HotNum::NotNegInf)?),
+            NodeM::DefaultSize => p.default_size(hot_num(a, c, 0, HotNum::Step)?),
+            NodeM::MinSize => p.min_size(hot_num(a, c, 0, HotNum::Step)?),
+            NodeM::MaxSize => p.max_size(hot_num(a, c, 0, HotNum::StepOrInf)?),
+            NodeM::ExactSize => p.exact_size(hot_num(a, c, 0, HotNum::Step)?),
             NodeM::Frame => p.frame(hot_opaque(a, c, 0, "a Frame")?),
             NodeM::DragToOpen => p.drag_to_open(hot_bool(a, c, 0)?),
             _ => return ::std::result::Result::Err(unknown("Panel")),
@@ -359,7 +359,7 @@ pub fn hot_window_call(
                 return hot_after_closure(NodeOut::Value(hot_opaque_val(r)), err.into_inner());
             }
             NodeM::SelectedText => cb.selected_text(hot_widget_text(a, c, 0)?),
-            NodeM::Width => cb.width(hot_f32_any(a, c, 0)?),
+            NodeM::Width => cb.width(hot_num(a, c, 0, HotNum::Step)?),
             NodeM::Height => cb.height(hot_f32_any(a, c, 0)?),
             NodeM::WrapMode => cb.wrap_mode(hot_enum(a, c, 0, "TextWrapMode")?),
             NodeM::Wrap => cb.wrap(),

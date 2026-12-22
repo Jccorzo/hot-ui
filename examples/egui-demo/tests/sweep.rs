@@ -5,6 +5,12 @@
 //! diagnostic or a normal frame; never a panic (egui `debug_assert!`s, in this debug build)
 //! and never a long stall.
 //!
+//! Each bad value also runs in a rotating context (each layout direction, a wrapping layout,
+//! a grid's own `ui`), is repeated when it is a moderate number (so spaces and sizes add up
+//! past the layout guard's range), is followed by a rotating partner call and by a label, and
+//! the host then draws in the same `ui`: a panic anywhere in that frame is a failure, since the
+//! guard's promise is that the host can go on drawing after a refused call.
+//!
 //! The parameters are found by probing: each callable is called with candidate arguments of
 //! every kind the bridge reads, position by position, until its error stops naming that
 //! position. A name the sweep cannot find working arguments for must be listed in
@@ -21,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use egui_demo::EguiBackend;
 use egui_demo::hot_egui::{
-    FnM, NodeM, PathM, RespM, UiM, ValM, hot_call_fn, hot_node_arity, hot_node_call, hot_path_data,
-    hot_response_method, hot_ui_method, hot_value_method,
+    FnM, HotGridUi, NodeM, PathM, RespM, UiM, ValM, hot_call_fn, hot_node_arity, hot_node_call,
+    hot_path_data, hot_response_method, hot_ui_method, hot_value_method,
 };
 use hot_ui::{Args, Ctx, HotClosure, HotEngine, HotPlace, HotVal, NodeCall, RtVal};
 
@@ -196,6 +202,9 @@ fn bad_floats() -> Vec<f64> {
         1e30,
         1e-30,
         -1e30,
+        // Moderate: under the step limit, repeated past the layout guard's range.
+        6e7,
+        -6e7,
     ]
 }
 
@@ -389,7 +398,46 @@ struct Sweep {
     pool: Vec<Kind>,
     ctors: Vec<NodeCtor>,
     values: Vec<Recv>,
+    /// Bad values run so far: picks the context and the partner.
+    round: std::cell::Cell<usize>,
+    /// How many times to make the call with the bad value.
+    repeats: std::cell::Cell<usize>,
+    /// Calls that follow a bad one, in turn (with good arguments).
+    partners: Vec<(Target, Vec<Kind>)>,
 }
+
+/// Runs `f` in context `k`: the `ui` itself, each other layout direction, a wrapping layout,
+/// or the own `ui` of a grid (marked as the bridge marks the grids it shows).
+fn in_context(k: usize, ui: &mut egui::Ui, f: &mut dyn FnMut(&mut egui::Ui)) {
+    use egui::{Align, Layout};
+    match k {
+        0 => f(ui),
+        1 => {
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| f(ui));
+        }
+        2 => {
+            ui.with_layout(Layout::left_to_right(Align::Min), |ui| f(ui));
+        }
+        3 => {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| f(ui));
+        }
+        4 => {
+            ui.with_layout(
+                Layout::left_to_right(Align::Min).with_main_wrap(true),
+                |ui| f(ui),
+            );
+        }
+        _ => {
+            egui::Grid::new("sweep grid").show(ui, |ui| {
+                let _grid = HotGridUi::enter(ui);
+                f(ui);
+            });
+        }
+    }
+}
+
+/// The number of contexts of [`in_context`].
+const CONTEXTS: usize = 6;
 
 /// The receiver of a value method.
 #[derive(Clone, Debug)]
@@ -414,6 +462,16 @@ impl Sweep {
         // Probing needs one frame; a bad value runs two (a window shows its contents from
         // its second frame).
         let frames = if bad_at.is_some() { 2 } else { 1 };
+        let round = self.round.get();
+        let (context, repeats, partner) = match bad_at {
+            Some(_) => {
+                self.round.set(round + 1);
+                let partner = (!self.partners.is_empty())
+                    .then(|| self.partners[(round * 7919) % self.partners.len()].clone());
+                (round % CONTEXTS, self.repeats.get(), partner)
+            }
+            None => (0, 1, None),
+        };
         let (ctx, start) = self.ctx.borrow().clone();
         *self.made.borrow_mut() = None;
         let mut first: Option<Result<(), String>> = None;
@@ -421,20 +479,44 @@ impl Sweep {
             for frame in 0..frames {
                 let out = ctx.run_ui(common::input(start + frame, vec![]), |ui| {
                     let response = ui.label("sample");
-                    let mut cx = ();
                     let ectx = ui.ctx().clone();
-                    let mut c = Ctx {
-                        window: Some(ui),
-                        cx: &mut cx,
-                        backend: &self.backend,
-                    };
-                    let mut vals = self.args(args, bad_at, &mut c, &ectx, &response);
-                    let r = self.make(target, &mut vals, &mut c, &ectx, &response);
-                    if first.is_none() {
-                        if let Ok(RtVal::Data(HotVal::Opaque(o))) = &r {
-                            *self.made.borrow_mut() = Some(o.type_name().to_string());
+                    in_context(context, ui, &mut |ui| {
+                        let mut cx = ();
+                        let mut c = Ctx {
+                            window: Some(ui),
+                            cx: &mut cx,
+                            backend: &self.backend,
+                        };
+                        let mut r = Ok(RtVal::Data(HotVal::Unit));
+                        for _ in 0..repeats {
+                            let mut vals = self.args(args, bad_at, &mut c, &ectx, &response);
+                            r = self.make(target, &mut vals, &mut c, &ectx, &response);
+                            if r.is_err() {
+                                break;
+                            }
                         }
-                        first = Some(r.map(|_| ()));
+                        if first.is_none() {
+                            if let Ok(RtVal::Data(HotVal::Opaque(o))) = &r {
+                                *self.made.borrow_mut() = Some(o.type_name().to_string());
+                            }
+                            first = Some(r.as_ref().map(|_| ()).map_err(|e| e.clone()));
+                        }
+                        if bad_at.is_some() {
+                            // The run would stop at an error; the follow-ups run anyway, as
+                            // the next guest call or the host's next widget would.
+                            if let Some((t, kinds)) = &partner {
+                                let mut vals = self.args(kinds, None, &mut c, &ectx, &response);
+                                let _ = self.make(*t, &mut vals, &mut c, &ectx, &response);
+                            }
+                            let text = vec![RtVal::Data(HotVal::str("after"))];
+                            let _ = hot_ui_method(UiM::Label, text, &mut c);
+                        }
+                    });
+                    if bad_at.is_some() {
+                        ui.label("host after");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("host wrapped");
+                        });
                     }
                 });
                 common::frame_text_cheap(out);
@@ -477,7 +559,8 @@ impl Sweep {
                 Some((at, v)) if at == i => v.try_clone().expect("clonable"),
                 _ if *k == Kind::Node => {
                     let text = [RtVal::Data(HotVal::str("x"))];
-                    hot_call_fn(FnM::LabelNew, &text[..], c).expect("a label")
+                    // Refused by the layout guard once the `ui` is out of range.
+                    hot_call_fn(FnM::LabelNew, &text[..], c).unwrap_or(RtVal::Data(HotVal::Unit))
                 }
                 _ => good(*k, &self.c, ectx, response),
             })
@@ -668,6 +751,9 @@ fn bad_numbers_never_panic_the_host() {
         pool: pool(),
         ctors: Vec::new(),
         values: vec![Recv::Sample(Kind::Response), Recv::Sample(Kind::Context)],
+        round: std::cell::Cell::new(0),
+        repeats: std::cell::Cell::new(1),
+        partners: Vec::new(),
     };
     let mut targets: Vec<(String, Target)> = Vec::new();
     for m in UiM::ALL {
@@ -794,12 +880,18 @@ fn bad_numbers_never_panic_the_host() {
     }
 
     // The sweep.
+    s.partners = probed
+        .iter()
+        .filter(|(name, _, _)| name.starts_with("ui."))
+        .map(|(_, t, kinds)| (*t, kinds.clone()))
+        .collect();
     let mut failures = Vec::new();
     let mut fed = 0;
     for (name, t, kinds) in &probed {
         for (pos, k) in kinds.iter().enumerate() {
             for (label, v) in bad(*k) {
                 fed += 1;
+                s.repeats.set(if label.contains("6e7") { 8 } else { 1 });
                 let start = Instant::now();
                 let outcome = s.call(*t, kinds, Some((pos, &v)));
                 let took = start.elapsed();

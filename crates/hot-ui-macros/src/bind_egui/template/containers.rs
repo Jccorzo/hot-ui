@@ -6,16 +6,14 @@
 // the container list of `hot_node_call` (`nodes.rs`).
 
 /// A `ScrollArea` being built, with what egui's own type does not let the bridge read back:
-/// which axes scroll, and the max sizes and scroll offsets asked for (`[x, y]`). On an axis
-/// that does not scroll egui lays the content out at the offset, which overflows past
-/// `f32::MAX / 32` either way, and at the max size, which overflows below `-f32::MAX / 32`
-/// when the axis is the parent layout's cross axis or the parent runs backwards
-/// (`bottom_up`, `right_to_left`). Both are checked at `show`, when all of that is known.
+/// which axes scroll, and the max sizes asked for (`[x, y]`). On an axis that does not scroll
+/// egui lays the content out at the max size, which overflows below `-f32::MAX / 32` when the
+/// axis is the parent layout's cross axis or the parent runs backwards (`bottom_up`,
+/// `right_to_left`); that is checked at `show`, when all of it is known.
 pub struct HotScrollArea {
     area: __egui::ScrollArea,
     scroll: [bool; 2],
     max: [::std::option::Option<f32>; 2],
-    offset: [::std::option::Option<f32>; 2],
 }
 
 impl HotScrollArea {
@@ -25,7 +23,6 @@ impl HotScrollArea {
             area,
             scroll,
             max: [::std::option::Option::None; 2],
-            offset: [::std::option::Option::None; 2],
         }
     }
 
@@ -48,45 +45,7 @@ impl HotScrollArea {
             }
             area = if axis == 0 { area.max_width(v) } else { area.max_height(v) };
         }
-        for (axis, name) in [(0, "horizontal_scroll_offset"), (1, "vertical_scroll_offset")] {
-            let ::std::option::Option::Some(v) = self.offset[axis] else { continue };
-            if !self.scroll[axis] && !(v.abs() <= HOT_MAX_COORD) {
-                return ::std::result::Result::Err(format!(
-                    "`{name}({v})` on an axis that does not scroll must be between `-f32::MAX / 32` and `f32::MAX / 32`: egui lays the content out at it"
-                ));
-            }
-            area = if axis == 0 {
-                area.horizontal_scroll_offset(v)
-            } else {
-                area.vertical_scroll_offset(v)
-            };
-        }
         ::std::result::Result::Ok(area)
-    }
-}
-
-/// A `Grid` being built, with its `min_col_width`: egui lays a grid out right to left from
-/// `-min_col_width`, so `f32::INFINITY` there is checked at `show`, against the parent `Ui`.
-pub struct HotGrid {
-    grid: __egui::Grid,
-    min_col_width: ::std::option::Option<f32>,
-}
-
-impl HotGrid {
-    /// The `Grid` to show in `ui`, or why egui would panic showing it there.
-    pub fn finish(self, ui: &__egui::Ui) -> ::std::result::Result<__egui::Grid, ::std::string::String> {
-        match self.min_col_width {
-            ::std::option::Option::None => ::std::result::Result::Ok(self.grid),
-            ::std::option::Option::Some(v)
-                if v == f32::INFINITY
-                    && ui.layout().main_dir() == __egui::Direction::RightToLeft =>
-            {
-                ::std::result::Result::Err(::std::string::String::from(
-                    "`min_col_width(inf)` in a right-to-left layout: egui places the columns at minus infinity",
-                ))
-            }
-            ::std::option::Option::Some(v) => ::std::result::Result::Ok(self.grid.min_col_width(v)),
-        }
     }
 }
 
@@ -149,14 +108,83 @@ pub fn hot_container_ctor<S: ArgSource + ?Sized>(
         }
         FnM::GridNew => {
             hot_arity(args, c, 1)?;
-            NodeKind::Grid(HotGrid {
-                grid: __egui::Grid::new(hot_salt(args, c, 0)?),
-                min_col_width: ::std::option::Option::None,
-            })
+            NodeKind::Grid(__egui::Grid::new(hot_salt(args, c, 0)?))
         }
         _ => return ::std::result::Result::Ok(::std::option::Option::None),
     };
     ::std::result::Result::Ok(::std::option::Option::Some(EguiNode::new(kind)))
+}
+
+::std::thread_local! {
+    static HOT_GRID_UIS: ::std::cell::RefCell<::std::vec::Vec<usize>> =
+        const { ::std::cell::RefCell::new(::std::vec::Vec::new()) };
+}
+
+/// The `Ui` of a `Grid` the bridge shows, known by its address while the grid's closure runs:
+/// egui asserts that `add_space` is not called on it, and does not say which `Ui` is a grid.
+pub struct HotGridUi;
+
+impl HotGridUi {
+    /// Marks `ui` as a grid's `Ui` until the guard is dropped.
+    pub fn enter(ui: &__egui::Ui) -> HotGridUi {
+        let at = ui as *const __egui::Ui as usize;
+        HOT_GRID_UIS.with(|g| g.borrow_mut().push(at));
+        HotGridUi
+    }
+
+    /// Whether `ui` is the `Ui` of a grid the bridge is showing.
+    pub fn is_grid(ui: &__egui::Ui) -> bool {
+        let at = ui as *const __egui::Ui as usize;
+        HOT_GRID_UIS.with(|g| g.borrow().last() == ::std::option::Option::Some(&at))
+    }
+}
+
+impl ::std::ops::Drop for HotGridUi {
+    fn drop(&mut self) {
+        HOT_GRID_UIS.with(|g| {
+            g.borrow_mut().pop();
+        });
+    }
+}
+
+/// `scroll_area.show_rows(ui, row_height, total_rows, |ui, rows| ..)`, its row height and
+/// count read: the closure gets the range of rows in view. All the rows must fit in the layout
+/// guard's range.
+fn hot_show_rows(
+    s: HotScrollArea,
+    row_height: f32,
+    total_rows: usize,
+    a: &hot_ui::Args<'_, EguiBackend>,
+    c: &str,
+    ctx: &mut hot_ui::Ctx<'_, EguiBackend>,
+) -> ::std::result::Result<NodeOut, ::std::string::String> {
+    let closure = hot_closure(a, c, 3)?;
+    let (ui, backend, cx) = hot_split_ctx(ctx, c)?;
+    let height = (row_height + ui.spacing().item_spacing.y) * total_rows as f32;
+    if !(height <= HOT_MAX_LAYOUT) {
+        return ::std::result::Result::Err(format!(
+            "`show_rows`: {total_rows} rows of {row_height} points make the content {height} points tall; the bridge keeps a `Ui` within {HOT_MAX_LAYOUT:.0} points, where egui's layout and text stay safe"
+        ));
+    }
+    let area = s.finish(ui)?;
+    let mut err = ::std::option::Option::None;
+    let r = area.show_rows(ui, row_height, total_rows, |child, rows| {
+        let range = hot_ui::HotVal::range(
+            hot_ui::HotVal::Int(rows.start as i64),
+            hot_ui::HotVal::Int(rows.end as i64),
+            false,
+        );
+        hot_run_ui_closure_with(backend, &closure, child, vec![hot_ui::RtVal::Data(range)], cx, &mut err)
+    });
+    hot_after_closure(
+        NodeOut::Value(hot_opaque_val(ScrollAreaOutput {
+            inner: r.inner,
+            id: r.id,
+            content_size: r.content_size,
+            inner_rect: r.inner_rect,
+        })),
+        err,
+    )
 }
 
 /// Applies builder method `m` (named `method`) to the container `kind`, or shows it.
@@ -169,6 +197,16 @@ pub fn hot_container_call(
 ) -> ::std::result::Result<NodeOut, ::std::string::String> {
     let a = &*args;
     let c = method;
+    let kind = match (kind, m) {
+        (NodeKind::ScrollArea(s), NodeM::ShowRows) => {
+            hot_arity(a, c, 4)?;
+            hot_expect_ui(a, c, 0)?;
+            let row_height = hot_num(a, c, 1, HotNum::Size)?;
+            let total_rows = hot_usize(a, c, 2)?;
+            return hot_show_rows(s, row_height, total_rows, a, c, ctx);
+        }
+        (k, _) => k,
+    };
     if matches!(m, NodeM::Show | NodeM::ShowUnindented) {
         hot_arity(a, c, 2)?;
         hot_expect_ui(a, c, 0)?;
@@ -183,7 +221,15 @@ pub fn hot_container_call(
                 hot_opaque_val(InnerResponse::new(r.inner, r.response))
             }
             NodeKind::Grid(g) if m == NodeM::Show => {
-                let r = g.finish(ui)?.show(ui, |child| run(child));
+                if ui.layout().main_dir() == __egui::Direction::RightToLeft {
+                    return ::std::result::Result::Err(::std::string::String::from(
+                        "`Grid::show` in a right-to-left layout: egui does not lay grids out right to left (it stretches the grid to minus infinity, and a second one panics); show it in `ui.vertical(|ui| ..)` or a left-to-right layout",
+                    ));
+                }
+                let r = g.show(ui, |child| {
+                    let _cell = HotGridUi::enter(child);
+                    run(child)
+                });
                 hot_opaque_val(InnerResponse::new(r.inner, r.response))
             }
             NodeKind::ScrollArea(s) if m == NodeM::Show => {
@@ -218,7 +264,7 @@ pub fn hot_container_call(
             NodeM::InnerMargin => f.inner_margin(hot_margin(a, c, 0)?),
             NodeM::OuterMargin => f.outer_margin(hot_margin(a, c, 0)?),
             NodeM::Fill => f.fill(hot_color(a, c, 0)?),
-            NodeM::Stroke => f.stroke(hot_stroke(a, c, 0, HotNum::Finite)?),
+            NodeM::Stroke => f.stroke(hot_stroke(a, c, 0, HotNum::Space)?),
             NodeM::CornerRadius => f.corner_radius(hot_corner_radius(a, c, 0)?),
             NodeM::MultiplyWithOpacity => f.multiply_with_opacity(hot_num(a, c, 0, HotNum::Factor)?),
             _ => return ::std::result::Result::Err(unknown("Frame")),
@@ -251,12 +297,10 @@ pub fn hot_container_call(
                 NodeM::StickToRight => w.area.stick_to_right(hot_bool(a, c, 0)?),
                 NodeM::StickToBottom => w.area.stick_to_bottom(hot_bool(a, c, 0)?),
                 NodeM::HorizontalScrollOffset => {
-                    w.offset[0] = ::std::option::Option::Some(hot_num(a, c, 0, HotNum::NotNan)?);
-                    w.area
+                    w.area.horizontal_scroll_offset(hot_num(a, c, 0, HotNum::Offset)?)
                 }
                 NodeM::VerticalScrollOffset => {
-                    w.offset[1] = ::std::option::Option::Some(hot_num(a, c, 0, HotNum::NotNan)?);
-                    w.area
+                    w.area.vertical_scroll_offset(hot_num(a, c, 0, HotNum::Offset)?)
                 }
                 _ => return ::std::result::Result::Err(unknown("ScrollArea")),
             };
@@ -279,23 +323,17 @@ pub fn hot_container_call(
             NodeM::WrapMode => h.wrap_mode(hot_enum(a, c, 0, "TextWrapMode")?),
             _ => return ::std::result::Result::Err(unknown("CollapsingHeader")),
         }),
-        NodeKind::Grid(mut w) => {
-            w.grid = match m {
-                NodeM::NumColumns => w.grid.num_columns(hot_usize(a, c, 0)?),
-                NodeM::Striped => w.grid.striped(hot_bool(a, c, 0)?),
-                NodeM::MinColWidth => {
-                    w.min_col_width =
-                        ::std::option::Option::Some(hot_num(a, c, 0, HotNum::NotNan)?);
-                    w.grid
-                }
-                NodeM::MinRowHeight => w.grid.min_row_height(hot_f32_any(a, c, 0)?),
-                NodeM::MaxColWidth => w.grid.max_col_width(hot_f32_any(a, c, 0)?),
-                NodeM::Spacing => w.grid.spacing(hot_vec2_any(a, c, 0)?),
-                NodeM::StartRow => w.grid.start_row(hot_grid_row(a, c, 0)?),
-                _ => return ::std::result::Result::Err(unknown("Grid")),
-            };
-            NodeKind::Grid(w)
-        }
+        NodeKind::Grid(g) => NodeKind::Grid(match m {
+            NodeM::NumColumns => g.num_columns(hot_usize(a, c, 0)?),
+            NodeM::Striped => g.striped(hot_bool(a, c, 0)?),
+            NodeM::MinColWidth => g.min_col_width(hot_num(a, c, 0, HotNum::Space)?),
+            NodeM::MinRowHeight => g.min_row_height(hot_num(a, c, 0, HotNum::Step)?),
+            NodeM::MaxColWidth => g.max_col_width(hot_f32_any(a, c, 0)?),
+            // Any: egui keeps half of it on each side of a cell as an `i8`, which saturates.
+            NodeM::Spacing => g.spacing(hot_vec2_any(a, c, 0)?),
+            NodeM::StartRow => g.start_row(hot_grid_row(a, c, 0)?),
+            _ => return ::std::result::Result::Err(unknown("Grid")),
+        }),
         other => return ::std::result::Result::Err(unknown(other.type_name())),
     };
     ::std::result::Result::Ok(NodeOut::Node(next))
