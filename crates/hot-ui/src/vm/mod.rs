@@ -1835,6 +1835,13 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                             continue;
                         }
                         let recv = self.pop();
+                        if desc.option_edit
+                            && matches!(&recv, RtVal::Data(HotVal::Opt(_)) | RtVal::Opt(_))
+                        {
+                            let v = self.option_edit(recv, desc, args, base, span)?;
+                            self.push(v);
+                            continue;
+                        }
                         if let RtVal::Cx | RtVal::Window = &recv {
                             let window = matches!(recv, RtVal::Window);
                             if !self.context_allows(window, &desc.name) {
@@ -4426,6 +4433,44 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 format!("`cx.update` takes a closure of 1 or 2 arguments, not {n}"),
             ),
         }
+    }
+
+    /// `Option::take`, `replace` and `insert` on the option `old`, a copy of the one in the
+    /// frame's local `desc.recv_local`, where the changed one goes. (`insert` gives the value:
+    /// uses of the place it returns are rewritten, see `compiler::alias`.)
+    fn option_edit(
+        &mut self,
+        old: RtVal<B>,
+        desc: &crate::compiler::MethodDesc,
+        args: Vec<RtVal<B>>,
+        base: usize,
+        span: Span,
+    ) -> EResult<RtVal<B>> {
+        let Some(slot) = desc.recv_local else {
+            return self.fail(
+                span,
+                format!(
+                    "`.{}()` changes an `Option`: call it on a variable, field or list element, \
+                     so the change is kept",
+                    desc.name
+                ),
+            );
+        };
+        let mut out = old;
+        let new = rt::pack_opt(args.into_iter().next().map(|v| {
+            if &*desc.name == "insert" {
+                if let Some(c) = v.try_clone() {
+                    out = c;
+                }
+            }
+            v
+        }));
+        self.nest_rt(&new, 0, false, span)?;
+        match &mut self.stack[base + slot as usize] {
+            Slot::Cell(c) => *c.borrow_mut() = new,
+            at => *at = Slot::from_rt(new),
+        }
+        Ok(out)
     }
 
     /// A mutating method (`push`, `pop`, `extend`, `push_str`, `retain`, `sort_by_key`) on a

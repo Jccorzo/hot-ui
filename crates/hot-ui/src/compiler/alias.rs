@@ -91,7 +91,12 @@ type Env = HashMap<String, Alias>;
 const ACCESSORS: &[&str] = &["get_mut", "first_mut", "last_mut", "as_mut"];
 
 /// The body of a function whose parameters are `params`, its `&mut` bindings rewritten.
-pub(crate) fn rewrite_fn(params: &[ParamIr], body: &BlockIr) -> BlockIr {
+/// `declared` tells whether some interpreted type has a method of a name.
+pub(crate) fn rewrite_fn(
+    params: &[ParamIr],
+    body: &BlockIr,
+    declared: &dyn Fn(&str) -> bool,
+) -> BlockIr {
     let mut env = Env::new();
     for p in params.iter().filter(|p| p.by_mut_ref && p.name != "_") {
         env.insert(
@@ -103,7 +108,7 @@ pub(crate) fn rewrite_fn(params: &[ParamIr], body: &BlockIr) -> BlockIr {
             },
         );
     }
-    Rw { next: 0 }.block(body, &env)
+    Rw { next: 0, declared }.block(body, &env)
 }
 
 /// Where the parts a pattern binds are.
@@ -128,8 +133,57 @@ enum Scrut {
     },
 }
 
-struct Rw {
+struct Rw<'d> {
     next: usize,
+    declared: &'d dyn Fn(&str) -> bool,
+}
+
+/// `e` where a place is wanted, what must run before it (the `let`s of temporaries a rewrite
+/// put in a block around the place) moved to `out`: `{ let ix = i; v[ix] }.n` is `v[ix].n`.
+fn lift(e: ExprIr, out: &mut Vec<StmtIr>) -> ExprIr {
+    let span = e.span;
+    let own = |b: &BlockIr| {
+        b.tail.as_deref().is_some_and(|t| {
+            is_place(t)
+                || matches!(&t.kind, ExprKind::MethodCall { method, .. } if method == "iter_mut")
+        }) && b.stmts.iter().all(|s| {
+            matches!(s, StmtIr::Let { pat: PatIr::Ident { name, sub: None }, .. }
+                    if name.starts_with("__hot_"))
+        })
+    };
+    match e.kind {
+        ExprKind::Block(b) if own(&b) => {
+            out.extend(b.stmts);
+            *b.tail.expect("checked above")
+        }
+        ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } => {
+            let n = out.len();
+            let inner = lift(*expr, out);
+            if out.len() > n {
+                return at(inner, span);
+            }
+            deref(inner)
+        }
+        ExprKind::RefMut(inner) => mk(ExprKind::RefMut(Box::new(lift(*inner, out))), span),
+        ExprKind::Field { base, member } => mk(
+            ExprKind::Field {
+                base: Box::new(lift(*base, out)),
+                member,
+            },
+            span,
+        ),
+        ExprKind::Index { base, index } => mk(
+            ExprKind::Index {
+                base: Box::new(lift(*base, out)),
+                index,
+            },
+            span,
+        ),
+        kind => mk(kind, span),
+    }
 }
 
 fn mk(kind: ExprKind, span: Span) -> ExprIr {
@@ -248,6 +302,7 @@ fn let_stmt(name: &str, init: ExprIr) -> StmtIr {
     }
 }
 
+/// `*e`.
 fn deref(e: ExprIr) -> ExprIr {
     let span = e.span;
     mk(
@@ -582,7 +637,7 @@ struct IndexLoop {
     len: ExprIr,
 }
 
-impl Rw {
+impl Rw<'_> {
     /// The loop over the indexes that a `&mut` loop (`for x in place.iter_mut()`,
     /// `.enumerate()`, `&mut place`, `&mut place[a..b]`, a `&mut` parameter `xs`) is, its element `x` standing for the
     /// list's own place `place[i]` (`place[a + i]`), not a copy put back: a place the body
@@ -904,8 +959,12 @@ impl Rw {
     ) -> Option<(ExprIr, Option<ExprIr>)> {
         match &init.kind {
             ExprKind::RefMut(inner) if !is_partial_slice(inner) => {
-                let p = self.expr(inner, env);
-                is_place(&p).then(|| (self.hoist(&p, out), None))
+                let mut lifted = Vec::new();
+                let p = lift(self.expr(inner, env), &mut lifted);
+                is_place(&p).then(|| {
+                    out.extend(lifted);
+                    (self.hoist(&p, out), None)
+                })
             }
             ExprKind::Path(p) if p.len() == 1 => alias(env, &p[0]).map(|a| (a.place.clone(), None)),
             ExprKind::MethodCall {
@@ -920,8 +979,135 @@ impl Rw {
                 );
                 Some((base, Some(at(check, init.span))))
             }
+            ExprKind::MethodCall { .. } => {
+                let (hoists, payload) = self.filler(init, env)?;
+                out.extend(hoists);
+                Some((payload, None))
+            }
             _ => None,
         }
+    }
+
+    /// `o.insert(v)`, `o.get_or_insert(v)`, `o.get_or_insert_with(f)` on an `Option` in a place:
+    /// what fills it, and the place of its payload, which these give a `&mut` to.
+    fn filler(&mut self, e: &ExprIr, env: &Env) -> Option<(Vec<StmtIr>, ExprIr)> {
+        let ExprKind::MethodCall {
+            recv, method, args, ..
+        } = &e.kind
+        else {
+            return None;
+        };
+        let [arg] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(
+            method.as_str(),
+            "insert" | "get_or_insert" | "get_or_insert_with"
+        ) || (self.declared)(method)
+        {
+            return None;
+        }
+        let span = e.span;
+        let mut out = Vec::new();
+        let p = lift(self.expr(recv, env), &mut out);
+        if !is_place(&p) {
+            return None;
+        }
+        let p = self.hoist(&p, &mut out);
+        let fill = |v: ExprIr| at(call_method(p.clone(), "insert", vec![v]), span);
+        let done = if method == "insert" {
+            fill(self.value(arg, env, "the value of an enum"))
+        } else {
+            let v = if method == "get_or_insert" {
+                // Evaluated whether it is used or not.
+                let t = self.temp("new");
+                let v = self.value(arg, env, "the value of an enum");
+                out.push(let_stmt(&t, v));
+                var(&t, arg.span)
+            } else {
+                let func = match &arg.kind {
+                    // `String::new`, or a closure in a variable.
+                    ExprKind::Path(_) | ExprKind::Closure { .. } => self.expr(arg, env),
+                    _ => {
+                        let t = self.temp("f");
+                        let f = self.expr(arg, env);
+                        out.push(let_stmt(&t, f));
+                        var(&t, arg.span)
+                    }
+                };
+                mk(
+                    ExprKind::Call {
+                        func: Box::new(func),
+                        args: Vec::new(),
+                    },
+                    arg.span,
+                )
+            };
+            mk(
+                ExprKind::If {
+                    cond: Box::new(at(call_method(p.clone(), "is_none", Vec::new()), span)),
+                    then: BlockIr {
+                        stmts: vec![StmtIr::Expr(fill(v))],
+                        tail: None,
+                    },
+                    els: None,
+                },
+                span,
+            )
+        };
+        let t = self.temp("filled");
+        out.push(let_stmt(&t, done));
+        Some((out, at(field(p, SOME_PAYLOAD), span)))
+    }
+
+    /// The place `e` gives a `&mut` to, when `e` is a method call that returns one
+    /// (`v.get_mut(i).unwrap()`, `o.get_or_insert(0)`), and what runs before it.
+    fn returned_place(&mut self, e: &ExprIr, env: &Env) -> Option<(Vec<StmtIr>, ExprIr)> {
+        let ExprKind::MethodCall { recv, method, .. } = &e.kind else {
+            return None;
+        };
+        if matches!(method.as_str(), "unwrap" | "expect") {
+            let (hoists, _, place) = self.accessor(recv, env)?;
+            return Some((hoists, at(place, e.span)));
+        }
+        self.filler(e, env)
+    }
+
+    /// Evaluates what `e` does into temporaries (pushed to `out`), before something that has to
+    /// come after it: a place keeps its indexes, any other value goes whole.
+    fn settle(&mut self, e: ExprIr, out: &mut Vec<StmtIr>) -> ExprIr {
+        let span = e.span;
+        match &e.kind {
+            ExprKind::Lit(_) | ExprKind::Path(_) | ExprKind::Closure { .. } => e,
+            ExprKind::RefMut(p) if is_place(p) => {
+                mk(ExprKind::RefMut(Box::new(self.hoist(p, out))), span)
+            }
+            ExprKind::Ref(p) if is_place(p) => {
+                mk(ExprKind::Ref(Box::new(self.hoist(p, out))), span)
+            }
+            _ if is_place(&e) => self.hoist(&e, out),
+            _ => {
+                let t = self.temp("arg");
+                out.push(let_stmt(&t, e));
+                var(&t, span)
+            }
+        }
+    }
+
+    /// The operands of a call, in order, with what [`lift`] takes out of them moved to `out`;
+    /// the operands before one it takes something from are settled first.
+    fn operands(&mut self, items: Vec<ExprIr>, out: &mut Vec<StmtIr>) -> Vec<ExprIr> {
+        let mut done: Vec<ExprIr> = Vec::with_capacity(items.len());
+        for e in items {
+            let mut lifted = Vec::new();
+            let e = lift(e, &mut lifted);
+            if !lifted.is_empty() {
+                done = done.into_iter().map(|d| self.settle(d, out)).collect();
+                out.append(&mut lifted);
+            }
+            done.push(e);
+        }
+        done
     }
 
     /// `recv.get_mut(i)` (`first_mut`, `last_mut`, `as_mut`) on a place: the hoisted index, the
@@ -936,7 +1122,8 @@ impl Rw {
         if !ACCESSORS.contains(&method.as_str()) {
             return None;
         }
-        let r = self.expr(recv, env);
+        let mut hoists = Vec::new();
+        let r = lift(self.expr(recv, env), &mut hoists);
         // `v[a..b].get_mut(k)`, `.first_mut()`, `.last_mut()`: the element of `v` there.
         if let Some((list, from, to, inclusive)) = slice_parts(&r) {
             if !is_place(list) {
@@ -949,7 +1136,6 @@ impl Rw {
                 ("last_mut", []) => int(-1, span),
                 _ => return None,
             };
-            let mut hoists = Vec::new();
             let list = self.hoist(list, &mut hoists);
             let ix = self.temp("ix");
             hoists.push(let_stmt(
@@ -965,7 +1151,6 @@ impl Rw {
         if !is_place(&r) {
             return None;
         }
-        let mut hoists = Vec::new();
         let r = self.hoist(&r, &mut hoists);
         let span = e.span;
         let (value, payload) = match (method.as_str(), args.as_slice()) {
@@ -1031,9 +1216,9 @@ impl Rw {
     fn scrut(&mut self, e: &ExprIr, has_ref_mut: bool, env: &Env) -> Scrut {
         match &e.kind {
             ExprKind::RefMut(inner) if !is_partial_slice(inner) => {
-                let p = self.expr(inner, env);
+                let mut hoists = Vec::new();
+                let p = lift(self.expr(inner, env), &mut hoists);
                 if is_place(&p) {
-                    let mut hoists = Vec::new();
                     let p = self.hoist(&p, &mut hoists);
                     return Scrut::Place {
                         hoists,
@@ -1042,7 +1227,8 @@ impl Rw {
                         all: true,
                     };
                 }
-                return Scrut::Plain(mk(ExprKind::RefMut(Box::new(p)), e.span));
+                let p = mk(ExprKind::RefMut(Box::new(p)), e.span);
+                return Scrut::Plain(wrap_hoists(hoists, p, e.span));
             }
             ExprKind::Path(p) if p.len() == 1 => {
                 if let Some(a) = alias(env, &p[0]) {
@@ -1065,6 +1251,15 @@ impl Rw {
                 }
             }
             _ => {}
+        }
+        // A call that gives a `&mut` (`match o.get_or_insert(s) { S { n, .. } => .. }`).
+        if let Some((hoists, p)) = self.returned_place(e, env) {
+            return Scrut::Place {
+                hoists,
+                value: p.clone(),
+                base: Base::Place(p),
+                all: true,
+            };
         }
         let v = self.expr(e, env);
         if has_ref_mut && is_place(&v) {
@@ -1149,6 +1344,16 @@ impl Rw {
                 e.span,
             );
         }
+        if self.returned_place(e, env).is_some() {
+            return refused(
+                format!(
+                    "this gives a `&mut` reference, which cannot be kept as {what} in a hot \
+                     view: bind it with `let r = ..`, pass it to the call that changes it, or \
+                     copy the value (`*..`, `.clone()`)"
+                ),
+                e.span,
+            );
+        }
         self.expr(e, env)
     }
 
@@ -1163,6 +1368,10 @@ impl Rw {
                     );
                 }
             }
+        }
+        if let Some((hoists, p)) = self.returned_place(e, env) {
+            let p = wrap_hoists(hoists, p, e.span);
+            return mk(ExprKind::RefMut(Box::new(p)), e.span);
         }
         self.expr(e, env)
     }
@@ -1219,10 +1428,11 @@ impl Rw {
                         );
                     }
                 }
-                ExprKind::Call {
-                    func: Box::new(self.expr(func, env)),
-                    args: args.iter().map(|a| self.arg(a, env)).collect(),
-                }
+                let func = Box::new(self.expr(func, env));
+                let args = args.iter().map(|a| self.arg(a, env)).collect();
+                let mut hoists = Vec::new();
+                let args = self.operands(args, &mut hoists);
+                return wrap_hoists(hoists, mk(ExprKind::Call { func, args }, span), span);
             }
             ExprKind::MethodCall {
                 recv,
@@ -1241,40 +1451,31 @@ impl Rw {
                         span,
                     );
                 }
-                if matches!(method.as_str(), "unwrap" | "expect") {
-                    if let Some((hoists, _, place)) = self.accessor(recv, env) {
-                        if hoists.is_empty() {
-                            return at(place, span);
-                        }
-                        return mk(
-                            ExprKind::Block(BlockIr {
-                                stmts: hoists,
-                                tail: Some(Box::new(at(place, span))),
-                            }),
-                            span,
-                        );
-                    }
+                if let Some((hoists, place)) = self.returned_place(e, env) {
+                    return wrap_hoists(hoists, place, span);
                 }
                 // What these keep is data: a `&mut` handed to one would be a copy.
                 let keeps = matches!(
                     method.as_str(),
                     "push" | "insert" | "push_back" | "push_front" | "replace" | "get_or_insert"
                 );
-                ExprKind::MethodCall {
-                    recv: Box::new(self.expr(recv, env)),
-                    method: method.clone(),
-                    args: args
-                        .iter()
-                        .map(|a| {
-                            if keeps {
-                                self.value(a, env, "an element of a list")
-                            } else {
-                                self.arg(a, env)
-                            }
-                        })
-                        .collect(),
-                    turbofish: turbofish.clone(),
+                let mut items = vec![self.expr(recv, env)];
+                for a in args {
+                    items.push(if keeps {
+                        self.value(a, env, "an element of a list")
+                    } else {
+                        self.arg(a, env)
+                    });
                 }
+                let mut hoists = Vec::new();
+                let mut items = self.operands(items, &mut hoists).into_iter();
+                let call = ExprKind::MethodCall {
+                    recv: Box::new(items.next().expect("the receiver")),
+                    method: method.clone(),
+                    args: items.collect(),
+                    turbofish: turbofish.clone(),
+                };
+                return wrap_hoists(hoists, mk(call, span), span);
             }
             ExprKind::Field { base, member } => ExprKind::Field {
                 base: Box::new(self.expr(base, env)),
@@ -1314,16 +1515,24 @@ impl Rw {
                         span,
                     );
                 }
-                let target = Box::new(self.expr(target, env));
-                let value = Box::new(self.value(value, env, "an assigned value"));
-                match &e.kind {
+                let mut lifted = Vec::new();
+                let target = Box::new(lift(self.expr(target, env), &mut lifted));
+                let mut value = Box::new(self.value(value, env, "an assigned value"));
+                let mut hoists = Vec::new();
+                if !lifted.is_empty() {
+                    // Rust evaluates the value first, then the place it goes to.
+                    value = Box::new(self.settle(*value, &mut hoists));
+                    hoists.append(&mut lifted);
+                }
+                let kind = match &e.kind {
                     ExprKind::AssignOp { op, .. } => ExprKind::AssignOp {
                         op: *op,
                         target,
                         value,
                     },
                     _ => ExprKind::Assign { target, value },
-                }
+                };
+                return wrap_hoists(hoists, mk(kind, span), span);
             }
             ExprKind::If { cond, then, els } => ExprKind::If {
                 cond: Box::new(self.expr(cond, env)),
@@ -1657,12 +1866,19 @@ impl Rw {
                 ty: ty.clone(),
             },
             ExprKind::For { pat, iter, body } => {
-                let by_mut = is_mut_iter(iter, env);
-                let iter = match &iter.kind {
-                    ExprKind::Path(p) if p.len() == 1 && alias(env, &p[0]).is_some() => {
+                let mut pre = Vec::new();
+                let returned = self.returned_place(iter, env);
+                let by_mut = returned.is_some() || is_mut_iter(iter, env);
+                let iter = match (&iter.kind, returned) {
+                    // `for x in o.as_mut().unwrap()`.
+                    (_, Some((hoists, p))) => {
+                        pre = hoists;
+                        mk(ExprKind::RefMut(Box::new(p)), iter.span)
+                    }
+                    (ExprKind::Path(p), _) if p.len() == 1 && alias(env, &p[0]).is_some() => {
                         self.arg(iter, env)
                     }
-                    _ => self.expr(iter, env),
+                    _ => lift(self.expr(iter, env), &mut pre),
                 };
                 let (mut inner, out_pat) = self.scope(env, pat, strip_ref_mut(pat), Vec::new());
                 if by_mut {
@@ -1735,9 +1951,10 @@ impl Rw {
                             );
                             // The temporaries before the loop; a label stays on the loop
                             // (see the `Labeled` arm).
+                            pre.extend(lp.lets);
                             return mk(
                                 ExprKind::Block(BlockIr {
-                                    stmts: lp.lets,
+                                    stmts: pre,
                                     tail: Some(Box::new(lp_for)),
                                 }),
                                 span,
@@ -1756,11 +1973,12 @@ impl Rw {
                         );
                     }
                 }
-                ExprKind::For {
+                let kind = ExprKind::For {
                     pat: out_pat,
                     iter: Box::new(iter),
                     body: self.block(body, &inner),
-                }
+                };
+                return wrap_hoists(pre, mk(kind, span), span);
             }
             ExprKind::While { cond, body } => ExprKind::While {
                 cond: Box::new(self.expr(cond, env)),
@@ -1870,8 +2088,13 @@ impl Rw {
                 None => return Some(deref(var(&p[0], e.span))),
                 Some(a) => return Some(deref(at(a.place.clone(), e.span))),
             },
-            _ => return None,
+            _ => {
+                let (hoists, p) = self.returned_place(e, env)?;
+                out.extend(hoists);
+                p
+            }
         };
+        let p = lift(p, out);
         is_place(&p).then(|| self.hoist(&p, out))
     }
 

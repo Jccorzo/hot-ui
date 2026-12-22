@@ -33,7 +33,7 @@ pub(crate) struct ModuleCtx<'a> {
 /// Compiles a function of the module.
 pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
     let mut g = Gen::new(ctx, Rc::from(ir.name.as_str()), ir.span);
-    let rewritten = super::alias::rewrite_fn(&ir.params, &ir.body);
+    let rewritten = super::alias::rewrite_fn(&ir.params, &ir.body, &|m| g.may_be_declared(m));
     let body = ExprIr {
         kind: ExprKind::Block(rewritten.clone()),
         span: ir.span,
@@ -219,6 +219,13 @@ const MUT_METHODS: &[&str] = &[
     "reverse",
     "insert_str",
 ];
+
+/// `Option::take`, `replace` and `insert`, told by their argument counts from the methods of
+/// other values with these names (`iter.take(n)`, `text.replace(a, b)`, `list.insert(i, x)`).
+/// They change an `Option` where it is; the value's type is known only when they run.
+pub(crate) fn is_option_edit(method: &str, argc: usize) -> bool {
+    matches!((method, argc), ("take", 0) | ("replace" | "insert", 1))
+}
 
 impl<'c, 'a> Gen<'c, 'a> {
     fn new(ctx: &'c ModuleCtx<'a>, name: Rc<str>, span: Span) -> Self {
@@ -1827,7 +1834,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             return self.method_call(recv, method, &[start], turbofish, span);
         }
         // A run of calls with literal arguments ending here (`.flex().gap_2().opacity(0.5)`).
-        if literal_call(method, args).is_some() {
+        // Not one that may change its receiver, which needs the place (`state.sel.take().is_some()`).
+        if literal_call(method, args).is_some() && !self.may_be_declared(method) {
             let mut run = vec![(method, args, turbofish, span)];
             let mut base = recv;
             while let ExprKind::MethodCall {
@@ -1837,7 +1845,7 @@ impl<'c, 'a> Gen<'c, 'a> {
                 turbofish,
             } = &base.kind
             {
-                if literal_call(method, args).is_none() {
+                if literal_call(method, args).is_none() || self.may_be_declared(method) {
                     break;
                 }
                 run.push((method, args, turbofish.as_deref(), base.span));
@@ -1849,19 +1857,21 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
         }
         let argc = self.argc(args.len(), span)?;
-        let in_place = MUT_METHODS.contains(&method)
-            || (args.is_empty() && matches!(method, "len" | "is_empty"));
+        let option_edit = is_option_edit(method, args.len());
+        let changes = MUT_METHODS.contains(&method) && !option_edit;
+        let in_place = changes || (args.is_empty() && matches!(method, "len" | "is_empty"));
         let recv_local = unwrap_deref_var(recv).and_then(|v| self.local(v));
         // A mutating method on a field or list element of a local changes it where it is.
-        if recv_local.is_none() && MUT_METHODS.contains(&method) {
+        if recv_local.is_none() && changes {
             if let Some((root, steps)) = self.place_path(recv) {
                 return self.place_method(root, &steps, method, args, turbofish, argc, span);
             }
         }
         // A method declared in interpreted code may take `&mut self`: on a field or list element
         // (`state.counter.inc()`, `rows[i].toggle()`) the receiver is handed over as a place,
-        // a copy put back after the call when the method changed it.
-        if recv_local.is_none() && !in_place && self.may_be_declared(method) {
+        // a copy put back after the call when the method changed it. So is an `Option` that
+        // `take`, `replace` or `insert` may change.
+        if recv_local.is_none() && !in_place && (option_edit || self.may_be_declared(method)) {
             if let Some((root, steps)) = self.place_path(recv) {
                 let (ix, held) = self.place(root, &steps, span)?;
                 self.on_local(Some(root), span, |g| {
@@ -2048,6 +2058,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             turbofish: turbofish.map(Rc::from),
             mut_local,
             recv_local,
+            option_edit: is_option_edit(method, argc as usize),
             node_in_place: !matches!(method, "when" | "when_some" | "when_none" | "map"),
             back,
             id: Default::default(),
@@ -2539,6 +2550,7 @@ fn target_field_read(base: &ExprIr, member: &str, span: Span) -> Box<ExprIr> {
 /// works on a local in place or takes a closure.
 fn literal_call(method: &str, args: &[ExprIr]) -> Option<Vec<HotVal>> {
     if MUT_METHODS.contains(&method)
+        || is_option_edit(method, args.len())
         || matches!(
             method,
             "len" | "is_empty" | "when" | "when_some" | "when_none" | "map"
@@ -2708,6 +2720,7 @@ fn changed_locals(body: &ExprIr) -> std::collections::HashSet<String> {
             // A method that is no built-in may be a declared `&mut self` one, on the variable
             // or on a place below it (`state.counter.inc()`).
             if MUT_METHODS.contains(&method.as_str())
+                || is_option_edit(method, args.len())
                 || !crate::rt::BUILTIN_METHODS.contains(&method.as_str())
             {
                 changed.extend(root_var(recv).map(str::to_string));

@@ -402,6 +402,9 @@ pub(crate) struct MethodDesc {
     /// The local the receiver is (`m.bump()`, `(*m).bump()`), when it is one: a declared
     /// `&mut self` method writes its receiver back there.
     pub recv_local: Option<u16>,
+    /// By its name and argument count, `Option::take`, `replace` or `insert`: on an `Option` it
+    /// writes the option back to `recv_local`.
+    pub option_edit: bool,
     /// On an element, the backend may apply it in place (every method but the ones the VM runs
     /// itself: `when`, `when_some`, `when_none`, `map`).
     pub node_in_place: bool,
