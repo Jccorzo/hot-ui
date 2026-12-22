@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::corpus::{self, Corpus, Entry, PANIC};
 use super::gen::{self, Case};
+use super::{families, fuzz};
 
 /// What became of a batch of cases.
 pub struct Outcome {
@@ -35,7 +36,7 @@ fn normalize(msg: &str) -> String {
 
 fn harness(cases: &[&Case]) -> (String, Vec<(usize, usize, usize)>) {
     // Returns the program and, per case index, its first and last line (1-based).
-    let mut src = String::from(gen::PRELUDE);
+    let mut src = format!("{}{}", gen::PRELUDE, gen::BAG_PRELUDE);
     let mut spans = Vec::new();
     let mut lines = src.lines().count();
     for (k, c) in cases.iter().enumerate() {
@@ -202,7 +203,12 @@ pub fn regenerate() -> (Corpus, String) {
 
     // By-value half.
     let val: Vec<Case> = gen::all_val().iter().map(gen::build_val).collect();
-    let mut batches: Vec<Vec<Case>> = vec![val];
+    let mut batches: Vec<Vec<Case>> = vec![
+        val,
+        families::all(1200),
+        fuzz::all(3000, 5),
+        fuzz::all(3000, 900_000_001),
+    ];
     // `&mut` half, first selection.
     let first: Vec<gen::MutCombo> = gen::initial_mut();
     batches.push(first.iter().map(gen::build_mut).collect());
@@ -300,6 +306,7 @@ pub fn regenerate() -> (Corpus, String) {
     (
         Corpus {
             prelude: gen::PRELUDE.to_string(),
+            bag_prelude: gen::BAG_PRELUDE.to_string(),
             entries: kept,
         },
         summary,

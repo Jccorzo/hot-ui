@@ -23,6 +23,8 @@ mod common;
 
 mod differential {
     pub mod corpus;
+    pub mod families;
+    pub mod fuzz;
     pub mod gen;
     pub mod regen;
     pub(crate) use super::common;
@@ -50,7 +52,7 @@ fn corpus_matches_rustc() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let t = Instant::now();
-    let verdicts = corpus::run_all(&c.prelude, &c.entries, 64);
+    let verdicts = corpus::run_all(&c, 64);
     let took = t.elapsed();
     std::panic::set_hook(hook);
 
@@ -182,15 +184,71 @@ fn probe() {
     let o = differential::regen::compile_and_run(&cases, &dir);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(o.rejected.is_empty(), "rustc rejects: {:?}", o.rejected);
-    let entries: Vec<corpus::Entry> = o.kept.clone();
-    let verdicts = corpus::run_all(differential::gen::PRELUDE, &entries, 64);
-    for (e, v) in entries.iter().zip(&verdicts) {
+    let c = corpus::Corpus {
+        prelude: differential::gen::PRELUDE.into(),
+        bag_prelude: differential::gen::BAG_PRELUDE.into(),
+        entries: o.kept,
+    };
+    let verdicts = corpus::run_all(&c, 64);
+    for (e, v) in c.entries.iter().zip(&verdicts) {
         eprintln!(
             "case_{}: rustc {} => {}: {:?}",
             e.id,
             e.expect,
             v.label(),
             v
+        );
+    }
+}
+
+/// Runs fresh random programs through rustc and the engine and prints the ones that differ,
+/// shortest first (needs rustc; `DIFF_FUZZ=<seed>:<count>`).
+#[test]
+#[ignore = "needs rustc; looks for new failures"]
+fn fuzz() {
+    let arg = std::env::var("DIFF_FUZZ").unwrap_or_else(|_| "1000000:3000".into());
+    let (seed, count) = arg.split_once(':').expect("DIFF_FUZZ=<seed>:<count>");
+    let (seed, count): (u64, usize) = (
+        seed.parse().expect("a seed"),
+        count.parse().expect("a count"),
+    );
+    let dir = differential::regen::scratch_dir();
+    let mut entries = Vec::new();
+    // rustc's borrow checker slows down on one huge file: a few thousand programs a time.
+    for at in (0..count).step_by(2500) {
+        let cases = differential::fuzz::all(2500.min(count - at), seed + at as u64 * 1_000_003);
+        entries.extend(differential::regen::compile_and_run(&cases, &dir).kept);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = corpus::Corpus {
+        prelude: differential::gen::PRELUDE.into(),
+        bag_prelude: differential::gen::BAG_PRELUDE.into(),
+        entries,
+    };
+    let verdicts = corpus::run_all(&c, 64);
+    let mut bad: Vec<_> = c
+        .entries
+        .iter()
+        .zip(&verdicts)
+        .filter(|(_, v)| matches!(v.label(), "WRONG" | "HOST PANIC"))
+        .collect();
+    bad.sort_by_key(|(e, _)| e.source.len());
+    let distinct: std::collections::BTreeSet<&str> =
+        c.entries.iter().map(|e| e.id.as_str()).collect();
+    let refused = verdicts
+        .iter()
+        .filter(|v| v.label() == "diagnostic")
+        .count();
+    eprintln!(
+        "fuzz: {} programs ran ({} distinct, {refused} refused with a diagnostic), {} differ",
+        c.entries.len(),
+        distinct.len(),
+        bad.len()
+    );
+    for (e, v) in bad {
+        eprintln!(
+            "=== {} {}\n{}rustc  {}\nengine {v:?}",
+            e.id, e.desc, e.source, e.expect
         );
     }
 }

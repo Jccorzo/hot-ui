@@ -7,6 +7,8 @@
 //! # comment lines
 //! === prelude
 //! <the prelude>
+//! === prelude bag
+//! <the items added to it for cases that start with `// with Bag`>
 //! === <id> <descriptor>
 //! <helper items and `pub fn case_<id>() -> String`>
 //! --> <rustc's output, `\` and newlines escaped>   (or `--> !panic`)
@@ -17,7 +19,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use hot_ui::{EvalLimits, HotEngine, HotVal};
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
 use super::common::Data;
+use super::gen::BAG_MARK;
 
 pub const PANIC: &str = "!panic";
 
@@ -32,6 +38,8 @@ pub struct Entry {
 
 pub struct Corpus {
     pub prelude: String,
+    /// Added to `prelude` for the cases marked with [`BAG_MARK`].
+    pub bag_prelude: String,
     pub entries: Vec<Entry>,
 }
 
@@ -65,6 +73,8 @@ pub fn write(c: &Corpus, header: &str) -> String {
     }
     out.push_str("=== prelude\n");
     out.push_str(c.prelude.trim_end());
+    out.push_str("\n=== prelude bag\n");
+    out.push_str(c.bag_prelude.trim_end());
     out.push('\n');
     for e in &c.entries {
         out.push_str(&format!("=== {} {}\n", e.id, e.desc));
@@ -84,7 +94,9 @@ pub fn parse(text: &str) -> Corpus {
     let mut prelude = String::new();
     let mut entries = Vec::new();
     let mut cur: Option<Entry> = None;
+    let mut bag_prelude = String::new();
     let mut in_prelude = false;
+    let mut in_bag = false;
     for line in text.lines() {
         if line.starts_with("# ") || line == "#" {
             continue;
@@ -93,8 +105,14 @@ pub fn parse(text: &str) -> Corpus {
             in_prelude = true;
             continue;
         }
+        if line == "=== prelude bag" {
+            in_prelude = false;
+            in_bag = true;
+            continue;
+        }
         if let Some(head) = line.strip_prefix("=== ") {
             in_prelude = false;
+            in_bag = false;
             let (id, desc) = head.split_once(' ').unwrap_or((head, ""));
             cur = Some(Entry {
                 id: id.into(),
@@ -117,12 +135,19 @@ pub fn parse(text: &str) -> Corpus {
         if in_prelude {
             prelude.push_str(line);
             prelude.push('\n');
+        } else if in_bag {
+            bag_prelude.push_str(line);
+            bag_prelude.push('\n');
         } else if let Some(e) = cur.as_mut() {
             e.source.push_str(line);
             e.source.push('\n');
         }
     }
-    Corpus { prelude, entries }
+    Corpus {
+        prelude,
+        bag_prelude,
+        entries,
+    }
 }
 
 /// The allow-list: `<id> <reason>` per line, `#` comments.
@@ -175,31 +200,58 @@ fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
 
 /// Runs every entry on the engine, `chunk` cases per module (a module that does not upsert is
 /// retried one case per module). Verdicts in entry order.
-pub fn run_all(prelude: &str, entries: &[Entry], chunk: usize) -> Vec<Verdict> {
-    let mut out = Vec::with_capacity(entries.len());
-    for (n, group) in entries.chunks(chunk).enumerate() {
-        let mut src = String::from(prelude);
-        for e in group {
-            src.push_str(&e.source);
-            src.push('\n');
-        }
-        let module = format!("d{n}");
-        let mut engine = HotEngine::new(EvalLimits::DEFAULT);
-        let up = catch_unwind(AssertUnwindSafe(|| engine.upsert_module(&module, &src)));
-        match up {
-            Ok(Ok(_)) => {
-                for e in group {
-                    out.push(run_one(&engine, &module, e));
-                }
-            }
-            _ => {
-                for e in group {
-                    out.push(run_alone(prelude, e));
-                }
-            }
+pub fn run_all(c: &Corpus, chunk: usize) -> Vec<Verdict> {
+    // The cases over the second prelude run in modules (and engines) of their own.
+    let both = format!("{}{}", c.prelude, c.bag_prelude);
+    let mut out: Vec<Option<Verdict>> = vec![None; c.entries.len()];
+    for bag in [false, true] {
+        let at: Vec<usize> = (0..c.entries.len())
+            .filter(|&k| c.entries[k].source.starts_with(BAG_MARK) == bag)
+            .collect();
+        let part: Vec<Entry> = at.iter().map(|&k| c.entries[k].clone()).collect();
+        let prelude = if bag { &both } else { &c.prelude };
+        for (k, v) in at.into_iter().zip(run_part(prelude, &part, chunk)) {
+            out[k] = Some(v);
         }
     }
-    out
+    out.into_iter()
+        .map(|v| v.expect("every case ran"))
+        .collect()
+}
+
+/// One result per entry, the groups spread over the machine's cores (each has its own engine).
+fn run_part(prelude: &str, entries: &[Entry], chunk: usize) -> Vec<Verdict> {
+    let groups: Vec<&[Entry]> = entries.chunks(chunk).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(vec![Vec::new(); groups.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let Some(group) = groups.get(n) else {
+                    return;
+                };
+                let verdicts = run_group(prelude, group, &format!("d{n}"));
+                done.lock().expect("no thread panics")[n] = verdicts;
+            });
+        }
+    });
+    done.into_inner().expect("no thread panics").concat()
+}
+
+fn run_group(prelude: &str, group: &[Entry], module: &str) -> Vec<Verdict> {
+    let mut src = String::from(prelude);
+    for e in group {
+        src.push_str(&e.source);
+        src.push('\n');
+    }
+    let mut engine = HotEngine::new(EvalLimits::DEFAULT);
+    let up = catch_unwind(AssertUnwindSafe(|| engine.upsert_module(module, &src)));
+    match up {
+        Ok(Ok(_)) => group.iter().map(|e| run_one(&engine, module, e)).collect(),
+        _ => group.iter().map(|e| run_alone(prelude, e)).collect(),
+    }
 }
 
 fn run_alone(prelude: &str, e: &Entry) -> Verdict {
