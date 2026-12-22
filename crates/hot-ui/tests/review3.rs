@@ -132,14 +132,27 @@ pub fn outside(U) -> i64 { let mut n = 1; let r = &mut state.count; let mut f = 
 /// element borrows live as long as the list's) edits the element's copy, which was put back
 /// already: the edit is lost without a diagnostic.
 #[test]
-#[ignore = "review3: a widget over a &mut loop element added after the loop writes a dead copy"]
+
 fn review3_widget_over_a_loop_element_added_later_is_a_silent_copy() {
     rust_ints(
         r#"
 pub fn after(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new(); for x in vs.iter_mut() { ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (vs[0] * 100.0 + vs[1]) as i64 }
+pub fn kept(U) -> i64 { let mut vs = vec![1, 2]; let mut hs = Vec::new(); for x in vs.iter_mut() { hs.push(move || *x += 10); } for mut h in hs { h(); } vs[0] * 100 + vs[1] }
+pub fn last(U) -> i64 { let mut vs = vec![1, 2]; let mut h = None; for x in vs.iter_mut() { h = Some(move || *x += 10); } if let Some(mut h) = h { h(); } vs[0] * 100 + vs[1] }
+pub fn numbered(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new(); for (i, x) in vs.iter_mut().enumerate() { if i == 1 { continue; } *x += 10.0; ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (vs[0] * 100.0 + vs[1]) as i64 - 3 }
+pub fn fields(U) -> i64 { let mut ks = Vec::new(); for it in state.items.iter_mut() { ks.push(Knob::new(&mut it.on)); ks.len(); } let mut s = S { n: 0, xs: vec![1, 2] }; let mut hs = Vec::new(); for x in s.xs.iter_mut() { hs.push(move || *x += 1); } for mut h in hs { h(); } s.xs[0] * 10 + s.xs[1] }
+pub fn now(U) -> i64 { let mut vs = vec![1.0, 2.0]; for x in vs.iter_mut() { ui.add(Knob::new(x)); *x += 0.0; } (vs[0] * 100.0 + vs[1]) as i64 }
 pub fn changed(U) -> i64 { let mut vs = vec![1.0, 2.0]; let mut ks = Vec::new(); for x in vs.iter_mut() { *x += 10.0; ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (vs[0] * 100.0 + vs[1]) as i64 }
 "#,
-        &[("after", 203), ("changed", 1213)],
+        &[
+            ("after", 203),
+            ("changed", 1213),
+            ("kept", 1112),
+            ("last", 112),
+            ("numbered", 1199),
+            ("fields", 23),
+            ("now", 203),
+        ],
     );
 }
 

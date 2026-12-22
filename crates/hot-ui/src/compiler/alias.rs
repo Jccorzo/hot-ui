@@ -472,6 +472,54 @@ fn split_some(pat: &PatIr, payload: &ExprIr, binds: &mut Binds) -> Result<PatIr,
 }
 
 impl Rw {
+    /// The list a `&mut` loop (`for x in place.iter_mut()`, `.enumerate()`, `&mut place`)
+    /// runs over, when its element `x` is handed out by the body (passed on bare, kept, or
+    /// captured by a `move` closure) and the list is a plain place (a variable or its fields,
+    /// which the body cannot change: Rust borrows them for the loop).
+    fn elements_in_place(
+        &self,
+        iter: &ExprIr,
+        pat: &PatIr,
+        x: &str,
+        body: &BlockIr,
+        span: Span,
+    ) -> Option<ExprIr> {
+        let (mut place, enumerate) = match &iter.kind {
+            ExprKind::RefMut(inner) => (&**inner, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "iter_mut" && args.is_empty() => (&**recv, false),
+            ExprKind::MethodCall {
+                recv, method, args, ..
+            } if method == "enumerate" && args.is_empty() => match &recv.kind {
+                ExprKind::MethodCall {
+                    recv, method, args, ..
+                } if method == "iter_mut" && args.is_empty() => (&**recv, true),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if enumerate != matches!(pat, PatIr::Tuple(_)) {
+            return None;
+        }
+        while let ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } = &place.kind
+        {
+            place = expr;
+        }
+        let mut root = place;
+        while let ExprKind::Field { base, .. } = &root.kind {
+            root = base;
+        }
+        if !matches!(&root.kind, ExprKind::Path(p) if p.len() == 1) {
+            return None;
+        }
+        let body = mk(ExprKind::Block(body.clone()), span);
+        hands_out(&body, x).then(|| place.clone())
+    }
+
     fn temp(&mut self, what: &str) -> String {
         self.next += 1;
         format!("__hot_{what}{}", self.next)
@@ -1283,6 +1331,63 @@ impl Rw {
                         _ => None,
                     };
                     if let Some(n) = item.filter(|n| is_binding(n)) {
+                        // An element the body hands out (to a widget, a list, a `move`
+                        // closure) may outlive the iteration: the loop runs over the indexes,
+                        // the element the list's own place `place[i]`, not a copy put back.
+                        if let Some(lp) = self.elements_in_place(&iter, pat, n, body, span) {
+                            let i = self.temp("i");
+                            let mut stmts = Vec::new();
+                            if let PatIr::Tuple(ps) = &out_pat {
+                                stmts.push(StmtIr::Let {
+                                    pat: ps[0].clone(),
+                                    init: Some(var(&i, span)),
+                                    diverge: None,
+                                });
+                            }
+                            inner.insert(
+                                n.clone(),
+                                Alias {
+                                    place: mk(
+                                        ExprKind::Index {
+                                            base: Box::new(lp.clone()),
+                                            index: Box::new(var(&i, span)),
+                                        },
+                                        span,
+                                    ),
+                                    wrap: true,
+                                    rename: false,
+                                },
+                            );
+                            let body = self.block(body, &inner);
+                            stmts.push(StmtIr::Expr(mk(ExprKind::Block(body), span)));
+                            let len = mk(
+                                ExprKind::MethodCall {
+                                    recv: Box::new(lp),
+                                    method: "len".to_string(),
+                                    args: Vec::new(),
+                                    turbofish: None,
+                                },
+                                span,
+                            );
+                            return mk(
+                                ExprKind::For {
+                                    pat: PatIr::Ident { name: i, sub: None },
+                                    iter: Box::new(mk(
+                                        ExprKind::Range {
+                                            from: Some(Box::new(mk(
+                                                ExprKind::Lit(LitIr::Int(0)),
+                                                span,
+                                            ))),
+                                            to: Some(Box::new(len)),
+                                            inclusive: false,
+                                        },
+                                        span,
+                                    )),
+                                    body: BlockIr { stmts, tail: None },
+                                },
+                                span,
+                            );
+                        }
                         let place = inner
                             .get(n)
                             .map_or_else(|| var(n, span), |a| a.place.clone());
@@ -1479,6 +1584,34 @@ fn mem_fn(p: &[String]) -> Option<&'static str> {
 }
 
 /// Whether a `for` loop over `iter` goes through `&mut` elements.
+/// Whether `body` hands `x` (a `&mut` loop element) on: uses it other than through `*x`,
+/// `x.f`, `x[i]` or `x.m()`, or captures it in a `move` closure.
+fn hands_out(body: &ExprIr, x: &str) -> bool {
+    let is_x = |e: &ExprIr| matches!(&e.kind, ExprKind::Path(p) if p.len() == 1 && p[0] == x);
+    let (mut all, mut through, mut kept) = (0usize, 0usize, false);
+    visit_expr(body, &mut |e| match &e.kind {
+        ExprKind::Path(_) if is_x(e) => all += 1,
+        ExprKind::Unary {
+            op: UnOp::Deref,
+            expr: inner,
+        }
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::Index { base: inner, .. }
+        | ExprKind::MethodCall { recv: inner, .. }
+            if is_x(inner) =>
+        {
+            through += 1
+        }
+        ExprKind::Closure {
+            captures,
+            moves: true,
+            ..
+        } if captures.iter().any(|c| c == x) => kept = true,
+        _ => {}
+    });
+    kept || all > through
+}
+
 fn is_mut_iter(iter: &ExprIr, env: &Env) -> bool {
     match &iter.kind {
         ExprKind::RefMut(_) => true,
