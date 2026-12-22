@@ -448,11 +448,11 @@ impl<'c, 'a> Gen<'c, 'a> {
 
     fn new_slot(&mut self, name: &str) -> R<u16> {
         let n = self.slot_names.len();
-        if n >= u16::MAX as usize {
+        if n >= usize::from(super::IF_PLACE) {
             return Err(self.error(
                 self.span,
                 format!(
-                    "`{}` has too many local variables (at most 65535)",
+                    "`{}` has too many local variables (at most 32768)",
                     self.name
                 ),
             ));
@@ -1716,10 +1716,16 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
         }
         // Only a `&mut` argument writes back: a closure's untyped parameter takes the caller's
-        // local back when given one.
+        // local back when given one; an untyped parameter of this closure passed on bare only
+        // when it is a place on this call (marked, decided at run time).
         for (i, l) in arg_locals.iter_mut().enumerate() {
-            if !muts.iter().any(|m| usize::from(m.at) == i) {
-                *l = None;
+            match muts.iter().find(|m| usize::from(m.at) == i) {
+                None => *l = None,
+                Some(MutArg {
+                    to: MutTo::IfPlace(_),
+                    ..
+                }) => *l = l.map(|s| s | super::IF_PLACE),
+                Some(_) => {}
             }
         }
         Ok((arg_locals, places, muts))

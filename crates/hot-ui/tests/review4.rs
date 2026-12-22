@@ -101,7 +101,6 @@ fn ints(body: &str, want: &[(&str, i64)]) {
 /// does not check that the caller's parameter was a place this call. 46012a9 gave rustc's
 /// result.
 #[test]
-#[ignore = "review4: a by-value closure parameter passed on to a closure is overwritten by the callee's copy"]
 fn review4_a_value_parameter_passed_to_a_closure_is_written_back() {
     ints(
         r#"
@@ -116,7 +115,6 @@ pub fn mapped((P)) -> i64 { let inc = |mut k: i64| { k += 1; k }; let xs = vec![
 /// parameter given a `&mut` place cannot be destructured", though it was given a value.
 /// 46012a9 ran it.
 #[test]
-#[ignore = "review4: a by-value closure parameter passed on to a destructuring closure is refused"]
 fn review4_a_value_parameter_passed_to_a_destructuring_closure_is_refused() {
     ints(
         r#"
@@ -146,7 +144,7 @@ pub fn inside((P)) -> i64 { let mut s = S { n: 1, xs: vec![] }; let r = &mut s.x
 /// loop's copy of the row, put back at the end of its iteration: the kept closures write a
 /// dead copy, silently.
 #[test]
-#[ignore = "review4: an inner &mut loop over the outer loop's element hands out a place in a dead copy"]
+
 fn review4_a_kept_element_of_a_nested_loop_writes_a_dead_copy() {
     ints(
         r#"
@@ -232,5 +230,136 @@ fn review4_a_string_search_is_charged_for_its_length() {
     assert!(
         matches!(&r, Err(m) if m.contains("fuel")),
         "ran within 2000 operations: {r:?}"
+    );
+}
+
+/// The write-back invariant: a call writes back only what the caller passed as a place on that
+/// call. A value argument is never written, through every kind of callee (a function, a
+/// closure by name, a closure called as a value, a builtin's closure, a closure the host runs)
+/// x every parameter form (typed value, `mut` binding typed or not, untyped, typed `&mut` on a
+/// copy, destructured typed or not) x one to three closures in between that pass it on bare.
+#[test]
+fn a_value_argument_is_never_written_back() {
+    // (name, leaf as a closure, leaf as a function, the value, its key, the leaf's result)
+    let forms: [(&str, &str, &str, &str, &str, i64); 7] = [
+        (
+            "typed",
+            "|n: i64| n * 2",
+            "fn LEAF(n: i64) -> i64 { n * 2 }",
+            "5",
+            "x",
+            10,
+        ),
+        (
+            "untyped",
+            "|n| n * 2",
+            "fn LEAF(n: i64) -> i64 { n * 2 }",
+            "5",
+            "x",
+            10,
+        ),
+        (
+            "mut_typed",
+            "|mut n: i64| { n += 100; n }",
+            "fn LEAF(mut n: i64) -> i64 { n += 100; n }",
+            "5",
+            "x",
+            105,
+        ),
+        (
+            "mut_untyped",
+            "|mut n| { n += 100; n }",
+            "fn LEAF(mut n: i64) -> i64 { n += 100; n }",
+            "5",
+            "x",
+            105,
+        ),
+        (
+            "ref_mut",
+            "|n: &mut i64| { *n += 100; *n }",
+            "fn LEAF(n: &mut i64) -> i64 { *n += 100; *n }",
+            "5",
+            "x",
+            105,
+        ),
+        (
+            "tuple_typed",
+            "|(a, b): (i64, i64)| a * 10 + b",
+            "fn LEAF((a, b): (i64, i64)) -> i64 { a * 10 + b }",
+            "(5, 6)",
+            "x.0 * 10 + x.1",
+            56,
+        ),
+        (
+            "tuple_untyped",
+            "|(mut a, b)| { a += 1; a * 10 + b }",
+            "fn LEAF((mut a, b): (i64, i64)) -> i64 { a += 1; a * 10 + b }",
+            "(5, 6)",
+            "x.0 * 10 + x.1",
+            66,
+        ),
+    ];
+    let routes = ["name", "value", "builtin", "host"];
+    let mut src = String::new();
+    let mut want = Vec::new();
+    let mut k = 0;
+    for (form, leaf_cl, leaf_fn, value, key, r) in forms {
+        for as_fn in [false, true] {
+            for depth in 1..=3 {
+                for route in routes {
+                    k += 1;
+                    let leaf = format!("leaf{k}");
+                    if as_fn {
+                        src.push_str(&leaf_fn.replace("LEAF", &leaf));
+                        src.push('\n');
+                    }
+                    let mut body = String::new();
+                    if !as_fn {
+                        body.push_str(&format!("let {leaf} = {leaf_cl}; "));
+                    }
+                    // The first closure in between gives a `&mut` leaf a copy of its own.
+                    let call = if form == "ref_mut" {
+                        format!("{{ let mut c = v; {leaf}(&mut c) }}")
+                    } else {
+                        format!("{leaf}(v)")
+                    };
+                    body.push_str(&format!("let w1 = |v| {call}; "));
+                    for d in 2..=depth {
+                        body.push_str(&format!("let w{d} = |v| w{}(v); ", d - 1));
+                    }
+                    let w = format!("w{depth}");
+                    let key_of = |var: &str| key.replace('x', var);
+                    let run = match route {
+                        "name" => format!("let x = {value}; let r = {w}(x); r * 1000 + {}", key_of("x")),
+                        "value" => format!("let x = {value}; let p = ({w}, 0); let r = (p.0)(x); r * 1000 + {}", key_of("x")),
+                        "builtin" => format!("let xs = vec![{value}]; xs.into_iter().map(|x| {{ let r = {w}(x); r * 1000 + {} }}).sum::<i64>()", key_of("x")),
+                        _ => format!("ui.give({value}, |x| {{ let r = {w}(x); r * 1000 + {} }})", key_of("x")),
+                    };
+                    let f = format!("f{k}");
+                    src.push_str(&format!("pub fn {f}((P)) -> i64 {{ {body}{run} }}\n"));
+                    let key_val = if value == "5" { 5 } else { 56 };
+                    want.push((
+                        f,
+                        format!("{form} fn={as_fn} depth={depth} {route}"),
+                        r * 1000 + key_val,
+                    ));
+                }
+            }
+        }
+    }
+    let e = engine(&src);
+    let mut bad = Vec::new();
+    for (f, what, n) in &want {
+        let got = outcome(&e, f);
+        if got != Ok(HotVal::Int(*n)) {
+            bad.push(format!("{what}: want {n}, got {got:?}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {}:\n{}",
+        bad.len(),
+        want.len(),
+        bad.join("\n")
     );
 }

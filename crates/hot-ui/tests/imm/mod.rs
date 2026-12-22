@@ -259,6 +259,14 @@ impl UiBackend for Imm {
                 }
                 unit
             }
+            "give" => {
+                // `ui.give(value, |v| ..)`: runs the closure in the run on a value (no place).
+                let Some(RtVal::Closure(c)) = args.pop() else {
+                    return Err("`give` expects a value and a closure".into());
+                };
+                let v = args.pop().ok_or("`give` expects a value and a closure")?;
+                ctx.call_closure_in_run(&c, vec![v]).map(Some)
+            }
             "edit" | "edit_in_run" => {
                 let Some(RtVal::Closure(c)) = args.pop() else {
                     return Err("`edit` expects a closure".into());
@@ -323,6 +331,7 @@ impl UiBackend for Imm {
             "bounds",
             "inc",
             "edit_in_run",
+            "give",
         ])
     }
 

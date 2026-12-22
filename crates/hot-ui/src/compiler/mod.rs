@@ -215,6 +215,11 @@ impl Proto {
 }
 
 /// A call to a path: `f(..)`, `Type::new(..)`, `Some(..)`.
+/// In an argument's local (`CallDesc::arg_locals`): the local is a place only when its frame was
+/// given one on this call (an untyped closure parameter passed on bare); a value otherwise,
+/// which the call never writes back.
+pub(crate) const IF_PLACE: u16 = 0x8000;
+
 pub(crate) struct CallDesc {
     pub path: Rc<[String]>,
     /// The local of the same name (a closure in a variable).

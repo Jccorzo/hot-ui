@@ -1020,7 +1020,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             .iter()
             .enumerate()
             .filter(|(_, m)| **m)
-            .filter_map(|(i, _)| arg_locals.get(i).copied().flatten().map(|c| (c, i as u16)))
+            .filter_map(|(i, _)| self.arg_local(arg_locals, i).map(|c| (c, i as u16)))
             .collect();
         self.frames.push(Frame {
             proto,
@@ -1082,6 +1082,24 @@ impl<'a, B: UiBackend> Vm<'a, B> {
     }
 
     /// Pushes a frame for a closure whose arguments are on top of the stack.
+    /// The caller's local argument `i` names for write-back, if it was a place on this call (see
+    /// [`crate::compiler::IF_PLACE`]); called before the callee's frame is pushed.
+    fn arg_local(&self, arg_locals: &[Option<u16>], i: usize) -> Option<u16> {
+        use crate::compiler::IF_PLACE;
+        let raw = arg_locals.get(i).copied().flatten()?;
+        if raw & IF_PLACE == 0 {
+            return Some(raw);
+        }
+        let s = raw & !IF_PLACE;
+        let given = self
+            .frames
+            .last()?
+            .extra
+            .as_ref()
+            .is_some_and(|e| e.given.contains(&s) || e.params.iter().any(|(p, _)| *p == s));
+        given.then_some(s)
+    }
+
     fn push_closure_frame(
         &mut self,
         closure: &HotClosure<B>,
@@ -1189,7 +1207,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         let mut writeback = Vec::new();
         let mut given: Vec<u16> = c.given.to_vec();
         for i in 0..argc {
-            let local = arg_locals.get(i).copied().flatten();
+            let local = self.arg_local(arg_locals, i);
             let place = extra
                 .as_ref()
                 .is_some_and(|e| e.params.iter().any(|(s, _)| usize::from(*s) == i));
