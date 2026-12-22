@@ -5320,9 +5320,21 @@ pub(crate) fn run_fn<B: UiBackend>(
     vm.finish();
     match res {
         Ok(v) => Ok(v),
-        Err(Flow::Err(d)) => Err(d),
+        Err(Flow::Err(d)) => Err(user_named(d)),
         Err(Flow::Suspend(_)) => Err(suspended_outside_task(&file, span)),
     }
+}
+
+/// `d` with each binding the `&mut` alias pass renamed named as the user wrote it.
+fn user_named(mut d: HotDiagnostic) -> HotDiagnostic {
+    use crate::compiler::alias::user_names;
+    if let std::borrow::Cow::Owned(m) = user_names(&d.message) {
+        d.message = m;
+    }
+    if let Some(std::borrow::Cow::Owned(h)) = d.hint.as_deref().map(user_names) {
+        d.hint = Some(h);
+    }
+    d
 }
 
 /// The diagnostic of a host future awaited outside a spawned task (which the VM refuses before
@@ -5411,7 +5423,7 @@ fn closure_run<B: UiBackend>(
             }
             return Ok(v);
         }
-        Err(Flow::Err(d)) => d,
+        Err(Flow::Err(d)) => user_named(d),
         Err(Flow::Suspend(_)) => suspended_outside_task(&module.file, span),
     };
     let line = d.one_line();
@@ -5502,7 +5514,7 @@ pub(crate) fn run_task_step<B: UiBackend>(
     let res = vm.settle(res);
     let out = match res {
         Ok(v) => StepOut::Done(v),
-        Err(Flow::Err(d)) => StepOut::Failed(d),
+        Err(Flow::Err(d)) => StepOut::Failed(user_named(d)),
         Err(Flow::Suspend(fut)) => {
             let mut co = Box::new(Coroutine::empty());
             co.swap(&mut vm);

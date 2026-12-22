@@ -16,7 +16,7 @@
 //! and paths into `std::fs`, `std::process`, `std::net`, `std::env`, `std::io`, `std::os`,
 //! `std::thread` and the clock) with the span of each use.
 
-mod alias;
+pub(crate) mod alias;
 pub(crate) mod codegen;
 mod sandbox;
 

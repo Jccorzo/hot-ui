@@ -316,3 +316,30 @@ fn a_sort_out_of_fuel_leaves_the_list_as_it_was() {
     }
     assert!(done, "the sort never finished within 8000 operations");
 }
+
+/// A binding the `&mut` alias pass renames (it shadows the variable an alias points into) is
+/// named in diagnostics as the user wrote it.
+#[test]
+fn a_renamed_binding_is_named_as_written_in_diagnostics() {
+    for (body, want) in [
+        (
+            "let mut v = vec![1]; let r = &mut v[0]; let v = 3; let k = v(); *r += 1; k",
+            "`v`",
+        ),
+        (
+            "let mut v = vec![1]; let r = &mut v[0]; let v = 5u8; let s = v.nope(); *r += 1; s",
+            "`.nope()`",
+        ),
+        (
+            "let mut v = vec![1]; let r = &mut v[0]; let v = \"a\"; let k = v - 1; *r += 1; k",
+            "subtract",
+        ),
+    ] {
+        let e = engine(&format!("pub fn f({U}) -> i64 {{ {body} }}"));
+        let msg = outcome(&e, "f").unwrap_err();
+        assert!(
+            msg.contains(want) && !msg.contains("__hot"),
+            "{body}: {msg}"
+        );
+    }
+}

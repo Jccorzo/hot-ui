@@ -323,7 +323,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             file: self.ctx.file.to_path_buf(),
             line: span.line,
             col: span.col,
-            message: msg.into(),
+            message: super::alias::user_names(&msg.into()).into_owned(),
             hint: None,
         }
     }

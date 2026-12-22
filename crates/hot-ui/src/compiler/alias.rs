@@ -471,6 +471,40 @@ fn split_some(pat: &PatIr, payload: &ExprIr, binds: &mut Binds) -> Result<PatIr,
     })
 }
 
+/// `msg` with each binding the pass renamed (`__hot_v_3`, see [`Rw::temp`]) named as the user
+/// wrote it (`v`).
+pub(crate) fn user_names(msg: &str) -> std::borrow::Cow<'_, str> {
+    const MARK: &str = "__hot_";
+    if !msg.contains(MARK) {
+        return msg.into();
+    }
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(at) = rest.find(MARK) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + MARK.len()..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(tail.len());
+        let word = &tail[..end];
+        // A renamed binding is `{name}_{n}`; any other temporary stays as it is.
+        match word.rsplit_once('_') {
+            Some((name, n))
+                if !name.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                out.push_str(name)
+            }
+            _ => {
+                out.push_str(MARK);
+                out.push_str(word);
+            }
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 impl Rw {
     /// The list a `&mut` loop (`for x in place.iter_mut()`, `.enumerate()`, `&mut place`)
     /// runs over, when its element `x` is handed out by the body (passed on bare, kept, or
