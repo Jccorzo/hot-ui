@@ -178,7 +178,6 @@ fn min_ops(body: &str, f: &str) -> u32 {
 /// operation, so `loop { v.sort(); .. }` over a 16k list runs one sort per operation, about
 /// 50k sorts in a default render budget (minutes of host time in a debug build).
 #[test]
-#[ignore = "review3: sort/sort_by_key charge no fuel per comparison of scalars; a run is not bounded"]
 fn review3_sort_charges_fuel_for_its_comparisons() {
     let body = r#"
 pub fn base(U) -> i64 { let v: Vec<i64> = (0..4000).map(|i| (i * 7919) % 4000).collect(); v.len() as i64 }
@@ -249,4 +248,58 @@ fn compound_assign_on_a_primitive_reads_the_index_after_the_right_side() {
         "pub fn f(U) -> i64 { let mut v = vec![0, 0]; let mut i = 0; v[i] += { i += 1; 5 }; v[0] * 10 + v[1] }",
         &[("f", 5)],
     );
+}
+
+/// A sort that runs out of operations at any point leaves the list exactly as it was.
+#[test]
+fn a_sort_out_of_fuel_leaves_the_list_as_it_was() {
+    let src =
+        "pub fn f(ui: &mut Ui, xs: &mut Vec<String>) { xs.push(String::from(\"z\")); xs.sort(); }";
+    let start: Vec<HotVal> = (0..300)
+        .map(|i| HotVal::str(format!("k{}", (i * 7919) % 301)))
+        .collect();
+    let mut done = false;
+    for ops in (1..8000).step_by(31) {
+        let limits = EvalLimits::DEFAULT.with_max_render_ops(ops);
+        let mut e = HotEngine::new(limits);
+        e.upsert_module("m", src).expect("upserts");
+        let place = HotPlace::new(HotVal::list(start.clone()));
+        let mut ui = Ui::default();
+        let r = e.call(
+            &Imm::new(),
+            "m",
+            "f",
+            vec![RtVal::Window, RtVal::MutRef(place.clone())],
+            None,
+            Some(&mut ui),
+            &mut (),
+        );
+        let got = place.get();
+        match r {
+            Ok(_) => {
+                let mut want = start.clone();
+                want.push(HotVal::str("z"));
+                let mut want: Vec<String> = want.iter().map(|v| format!("{v:?}")).collect();
+                want.sort();
+                let got: Vec<String> = match got {
+                    HotVal::List(l) => l.iter().map(|v| format!("{v:?}")).collect(),
+                    _ => panic!(),
+                };
+                assert_eq!(got, want);
+                done = true;
+                break;
+            }
+            Err(d) => {
+                assert!(
+                    d.message.contains("operations") || d.message.contains("limit"),
+                    "{}",
+                    d.message
+                );
+                let HotVal::List(l) = got else { panic!() };
+                assert!(l.len() == 300 || l.len() == 301, "{ops}");
+                assert_eq!(&l[..300], &start[..], "{ops}: the list changed");
+            }
+        }
+    }
+    assert!(done, "the sort never finished within 8000 operations");
 }

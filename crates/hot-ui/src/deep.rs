@@ -5,7 +5,9 @@
 //! comparing them visits four million strings. [`eq`] and [`partial_cmp`] decide what
 //! `HotVal`'s `PartialEq` and `PartialOrd` decide, with a frame per open compound value in a
 //! `Vec` (so a value nested thousands deep does not overflow the stack), and count each value
-//! they visit inside a compound against a budget, stopping with [`OutOfOps`] when it is spent.
+//! they visit against a budget (the two compared values themselves included, and a string
+//! one more per [`STR_BYTES_PER_OP`] bytes compared), stopping with [`OutOfOps`] when it is
+//! spent: a sort of scalars costs at least one operation per comparison.
 //! The engine passes the operations its run has left; the trait impls pass no limit.
 
 use std::cmp::Ordering;
@@ -19,6 +21,9 @@ pub(crate) struct OutOfOps;
 
 /// No budget: the trait impls.
 pub(crate) const UNLIMITED: u64 = u64::MAX;
+
+/// The bytes of two strings compared for one operation (past the first).
+pub(crate) const STR_BYTES_PER_OP: usize = 64;
 
 /// A named field of a struct or enum variant.
 type Field = (Rc<str>, HotVal);
@@ -126,6 +131,7 @@ fn items_eq<'v>(same: bool, a: &'v [HotVal], b: &'v [HotVal]) -> Step<'v, bool> 
 /// one from `budget`.
 pub(crate) fn eq(a: &HotVal, b: &HotVal, budget: &mut u64) -> Result<bool, OutOfOps> {
     let mut stack: Vec<Pending<'_>> = Vec::new();
+    spend(a, b, budget)?;
     let mut step = eq_step(a, b);
     loop {
         match step {
@@ -161,7 +167,7 @@ pub(crate) fn eq(a: &HotVal, b: &HotVal, budget: &mut u64) -> Result<bool, OutOf
                 }
             }
         };
-        spend(budget)?;
+        spend(x, y, budget)?;
         step = eq_step(x, y);
     }
 }
@@ -211,6 +217,7 @@ pub(crate) fn partial_cmp(
     budget: &mut u64,
 ) -> Result<Option<Ordering>, OutOfOps> {
     let mut stack: Vec<(&[HotVal], &[HotVal], usize)> = Vec::new();
+    spend(a, b, budget)?;
     let mut step = cmp_step(a, b);
     loop {
         match step {
@@ -237,16 +244,22 @@ pub(crate) fn partial_cmp(
             *next += 1;
             break (&a[*next - 1], &b[*next - 1]);
         };
-        spend(budget)?;
+        spend(x, y, budget)?;
         step = cmp_step(x, y);
     }
 }
 
-fn spend(budget: &mut u64) -> Result<(), OutOfOps> {
-    if *budget == 0 {
+/// One operation for comparing `a` and `b`, more for long strings.
+fn spend(a: &HotVal, b: &HotVal, budget: &mut u64) -> Result<(), OutOfOps> {
+    let cost = match (a, b) {
+        (HotVal::Str(x), HotVal::Str(y)) => 1 + (x.len().min(y.len()) / STR_BYTES_PER_OP) as u64,
+        _ => 1,
+    };
+    if *budget < cost {
+        *budget = 0;
         return Err(OutOfOps);
     }
-    *budget -= 1;
+    *budget -= cost;
     Ok(())
 }
 
@@ -392,14 +405,26 @@ mod tests {
     fn the_walk_stops_when_the_budget_is_spent() {
         let a = HotVal::list(vec![HotVal::str("x"); 100]);
         let b = HotVal::list(vec![HotVal::str("x"); 100]);
-        let mut budget = 100;
+        // The two lists, and each pair of their items.
+        let mut budget = 101;
         assert_eq!(eq(&a, &b, &mut budget), Ok(true));
         assert_eq!(budget, 0);
-        let mut budget = 99;
-        assert_eq!(eq(&a, &b, &mut budget), Err(OutOfOps));
-        let mut budget = 99;
-        assert_eq!(partial_cmp(&a, &b, &mut budget), Err(OutOfOps));
         let mut budget = 100;
+        assert_eq!(eq(&a, &b, &mut budget), Err(OutOfOps));
+        let mut budget = 100;
+        assert_eq!(partial_cmp(&a, &b, &mut budget), Err(OutOfOps));
+        let mut budget = 101;
         assert_eq!(partial_cmp(&a, &b, &mut budget), Ok(Some(Ordering::Equal)));
+        // Scalars cost one; long strings one more per 64 bytes.
+        let mut budget = 1;
+        assert_eq!(eq(&HotVal::Int(1), &HotVal::Int(1), &mut budget), Ok(true));
+        let long = HotVal::str("x".repeat(640));
+        let mut budget = 10;
+        assert_eq!(partial_cmp(&long, &long, &mut budget), Err(OutOfOps));
+        let mut budget = 11;
+        assert_eq!(
+            partial_cmp(&long, &long, &mut budget),
+            Ok(Some(Ordering::Equal))
+        );
     }
 }

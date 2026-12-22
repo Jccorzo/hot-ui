@@ -16,6 +16,7 @@
 
 pub mod coro;
 mod edit;
+pub(crate) use edit::ELEMS_PER_OP;
 pub(crate) mod link;
 pub(crate) mod nested;
 #[doc(hidden)]
@@ -5118,6 +5119,10 @@ impl<'a, B: UiBackend> Runtime<'a, B> for Vm<'a, B> {
 
     fn eq_counted(&mut self, a: &HotVal, b: &HotVal, span: Span) -> EResult<bool> {
         self.walk_counted(span, |n| deep::eq(a, b, n))
+    }
+
+    fn charge(&mut self, ops: u64, span: Span) -> EResult<()> {
+        self.spend(ops, span)
     }
 
     fn invoke_closure_tracking_first(

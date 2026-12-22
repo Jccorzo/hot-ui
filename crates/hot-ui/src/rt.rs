@@ -184,6 +184,9 @@ pub(crate) trait Runtime<'a, B: UiBackend> {
     /// `a == b`, compared part by part, each value visited inside a compound counted as one of
     /// the run's operations; running out is the run's fuel diagnostic at `span`.
     fn eq_counted(&mut self, a: &HotVal, b: &HotVal, span: Span) -> EResult<bool>;
+    /// Counts `ops` of the run's operations (work a builtin does in proportion to a
+    /// collection); running out is the run's fuel diagnostic at `span`.
+    fn charge(&mut self, ops: u64, span: Span) -> EResult<()>;
     /// Runs a closure and also returns the final value of its first parameter (so
     /// `state.update(cx, |n, cx| { *n += 1; })` sees the change to `n`).
     fn invoke_closure_tracking_first(
@@ -1062,6 +1065,10 @@ pub(crate) fn eval_list_method<'a, B: UiBackend, R: Runtime<'a, B> + ?Sized>(
     turbofish: Option<&str>,
     span: Span,
 ) -> EResult<RtVal<B>> {
+    // The work of a method that walks or moves the list, in proportion to its length.
+    if !matches!(method, "len" | "count" | "is_empty") {
+        rt.charge((items.len() / crate::vm::ELEMS_PER_OP) as u64, span)?;
+    }
     match method {
         "len" | "count" => Ok(RtVal::Data(HotVal::Int(items.len() as i64))),
         "is_empty" => Ok(RtVal::Data(HotVal::Bool(items.is_empty()))),

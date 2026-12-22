@@ -86,14 +86,35 @@ fn edit_vec<T>(v: &mut Vec<T>, e: &Edit) -> Result<Vec<T>, String> {
     })
 }
 
+/// The elements a list edit moves (or drops) for one operation: `insert`, `remove`, `drain`,
+/// `reverse`, `truncate` and `clear` cost in proportion to the elements they shift.
+pub(crate) const ELEMS_PER_OP: usize = 16;
+
 /// The order (indexes of `items`) a stable merge sort by `cmp` puts them in. It ends whatever
 /// `cmp` answers (an inconsistent order gives some order, never a panic) and stops at `cmp`'s
-/// first error.
+/// first error. A list already in order, or in strictly reverse order, is found in one pass
+/// (n - 1 comparisons).
 pub(crate) fn sort_order<T, E>(
     items: &[T],
     cmp: &mut dyn FnMut(&T, &T) -> Result<Ordering, E>,
 ) -> Result<Vec<usize>, E> {
     let n = items.len();
+    let (mut up, mut down) = (true, true);
+    for i in 1..n {
+        let o = cmp(&items[i], &items[i - 1])?;
+        up &= o != Ordering::Less;
+        down &= o == Ordering::Less;
+        if !up && !down {
+            break;
+        }
+    }
+    if up {
+        return Ok((0..n).collect());
+    }
+    if down {
+        // No two equal: reversed is stable.
+        return Ok((0..n).rev().collect());
+    }
     let mut a: Vec<usize> = (0..n).collect();
     let mut b = vec![0usize; n];
     let mut width = 1usize;
@@ -353,6 +374,15 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             Ok(e) => e,
             Err(m) => return self.fail(span, m),
         };
+        // The elements the edit moves or drops, counted.
+        let len = self.list_len(at);
+        let moved = match edit {
+            Edit::Clear => len,
+            Edit::Reverse => len,
+            Edit::Truncate(n) | Edit::Remove(n) | Edit::Drain(n, _) => len.saturating_sub(n),
+            Edit::Swap(..) => 0,
+        };
+        self.spend((moved / ELEMS_PER_OP) as u64, span)?;
         let kept = self.nest_receiver(at, &[], span)?;
         let out = match self.stack[at].rt_mut() {
             RtVal::Data(HotVal::List(v)) => {
@@ -419,6 +449,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             );
         }
         self.vm_check_len(len as u128 + 1, span)?;
+        self.spend(((len - i) / ELEMS_PER_OP) as u64, span)?;
         self.alloc(16, span)?;
         let kept = self.nest_receiver(at, std::slice::from_ref(&item), span)?;
         let slot = self.stack[at].rt_mut();
@@ -650,5 +681,77 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         *self.stack[at].rt_mut() = RtVal::Data(HotVal::Str(Rc::from(next)));
         Ok(RtVal::Data(out.unwrap_or(HotVal::Unit)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator (no dependency).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    fn check<T: Ord + Clone + std::fmt::Debug>(items: Vec<T>) {
+        // Tagged with the index, the key alone compared: stability shows in the tags.
+        let tagged: Vec<(T, usize)> = items.into_iter().zip(0..).collect();
+        let mut cmps = 0usize;
+        let order = sort_order::<_, ()>(&tagged, &mut |a, b| {
+            cmps += 1;
+            Ok(a.0.cmp(&b.0))
+        })
+        .unwrap();
+        let got = permute(tagged.clone(), &order);
+        let mut want = tagged.clone();
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got, want);
+        let n = tagged.len();
+        let log = usize::BITS - n.leading_zeros();
+        assert!(cmps <= n * (log as usize + 2), "{cmps} comparisons for {n}");
+    }
+
+    #[test]
+    fn sort_order_matches_slice_sort_by() {
+        let mut r = Lcg(7);
+        for n in [0usize, 1, 2, 3, 5, 8, 17, 100, 257, 1000] {
+            for dups in [2u64, 10, 1_000_000] {
+                let ints: Vec<i64> = (0..n).map(|_| (r.next() % dups) as i64 - 3).collect();
+                let strs: Vec<String> = ints.iter().map(|i| format!("s{}", i * 7)).collect();
+                check(ints.clone());
+                check(strs.clone());
+                let mut sorted = ints.clone();
+                sorted.sort();
+                check(sorted.clone());
+                sorted.reverse();
+                check(sorted);
+                let mut s = strs;
+                s.sort();
+                s.reverse();
+                check(s);
+            }
+        }
+    }
+
+    #[test]
+    fn a_sorted_or_reversed_list_takes_one_pass() {
+        for items in [(0..1000).collect::<Vec<i64>>(), (0..1000).rev().collect()] {
+            let mut cmps = 0;
+            let order = sort_order::<_, ()>(&items, &mut |a, b| {
+                cmps += 1;
+                Ok(a.cmp(b))
+            })
+            .unwrap();
+            assert_eq!(cmps, 999);
+            let got = permute(items, &order);
+            assert!(got.windows(2).all(|w| w[0] <= w[1]));
+        }
     }
 }
