@@ -400,3 +400,50 @@ fn compound_assignment_on_the_state_writes_the_element_the_place_named() {
     assert_eq!(field(&state, "items.1.name"), &HotVal::str("y2"));
     assert_eq!(field(&state, "items.0.name"), &HotVal::str("x"));
 }
+
+/// The length of a range is Rust's `usize`: 0 for an empty or reversed range, up to
+/// `u64::MAX`, wrapped by `as` as Rust wraps it; a length past `u64::MAX` is a diagnostic.
+/// `count()` gives the same without stepping through the range.
+#[test]
+fn range_lengths_are_rusts_usize() {
+    let e = engine(&format!(
+        r#"
+pub fn f({U}) -> String {{
+    format!("{{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}}",
+        (i64::MIN..i64::MAX).len() as i64, (i64::MIN..i64::MAX).len(), (5..1).len(), (5..=1).len(),
+        (0..300).len() as u8, (0..i64::MAX).count(), (3..1).count(), (-5..=5).count())
+}}
+pub fn g({U}) -> usize {{ (i64::MIN..=i64::MAX).len() }}
+"#
+    ));
+    assert_eq!(
+        outcome(&e, "f"),
+        Ok(HotVal::str(
+            "-1 18446744073709551615 0 0 44 9223372036854775807 0 11"
+        ))
+    );
+    assert!(outcome(&e, "g").unwrap_err().contains("too long"));
+}
+
+/// `v[nxt()] += &nxt().to_string()` and `v[nxt()] += &format!(..)` evaluate the place first.
+#[test]
+fn compound_assignment_with_a_reference_or_format_evaluates_the_place_first() {
+    rust_ints(
+        r#"
+fn nxt(c: &mut i64) -> i64 { *c += 1; *c }
+pub fn r(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new(), String::new()]; v[nxt(&mut c) as usize] += &nxt(&mut c).to_string(); if v[1] == "2" { 1 } else { 0 } }
+pub fn f(U) -> i64 { let mut c = 0; let mut v = vec![String::new(), String::new(), String::new()]; v[nxt(&mut c) as usize] += &format!("{}", nxt(&mut c)); if v[1] == "2" { 1 } else { 0 } }
+"#,
+        &[("r", 1), ("f", 1)],
+    );
+}
+
+/// A closure has no `.clone()` in a hot view: a diagnostic, not a copy sharing its state.
+#[test]
+fn cloning_a_closure_is_a_diagnostic() {
+    fails(
+        &format!("pub fn f({U}) -> i64 {{ let mut n = 0; let mut a = move || {{ n += 1; n }}; let mut b = a.clone(); a(); b() }}"),
+        "f",
+        "clone",
+    );
+}

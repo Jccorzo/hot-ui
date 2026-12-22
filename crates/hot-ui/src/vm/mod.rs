@@ -4220,7 +4220,8 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             );
         };
         let e = e + i128::from(inclusive);
-        if method == "len" && args.is_empty() {
+        // `count()` of a range is its length (as Rust's is), without stepping through it.
+        if matches!(method, "len" | "count") && args.is_empty() {
             return match HotVal::from_i128((e - s).max(0)) {
                 Some(n) => Ok(RtVal::Data(n)),
                 None => self.fail(span, "the range is too long for its length to be a number"),
