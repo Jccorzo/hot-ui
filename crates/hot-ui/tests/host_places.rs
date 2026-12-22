@@ -498,12 +498,13 @@ pub fn view(ui: &mut Ui, state: &mut State) -> (f64, f64, f64) {
 /// added later, an interpreted helper).
 #[test]
 fn a_mut_reference_handed_on_bare_is_the_place_everywhere() {
-    let binders: [(&str, &str); 5] = [
+    let binders: [(&str, &str); 6] = [
         ("param", "fn body_{k}(ui: &mut Ui, n: &mut i64) { {ctx} }\npub fn f_{k}(ui: &mut Ui, state: &mut State) { body_{k}(ui, &mut state.count); }"),
         ("alias", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let n = &mut state.count; {ctx} }"),
         ("loop", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let mut cs = vec![state.count]; for n in cs.iter_mut() { {ctx} } state.count = cs[0]; }"),
         ("pattern", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let State { count: n, .. } = state; {ctx} }"),
         ("match", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { match &mut state.count { n => { {ctx} } } }"),
+        ("closure", "pub fn f_{k}(ui: &mut Ui, state: &mut State) { let mut g = |ui: &mut Ui, n| { {ctx} }; g(ui, &mut state.count); }"),
     ];
     let contexts = [
         ("direct", "{sink}"),
@@ -601,4 +602,64 @@ fn a_refused_window_method_is_no_hint_and_its_refusal_names_the_receiver() {
     let e = with("label");
     let d = try_run(&e, "typo").0.expect_err("unknown");
     assert!(d.hint.unwrap_or_default().contains("checkbox"));
+}
+
+/// An untyped closure parameter given a place (`f(&mut x)`, or a place from the host) is that
+/// place: written through `*v`, a field, an index, an editing method, and handed on as it is to
+/// a host function, a helper, another closure, or captured by an inner one; called by name or
+/// as a value. A destructured parameter given a place is a diagnostic.
+#[test]
+fn an_untyped_closure_parameter_given_a_place_is_the_place() {
+    let e = engine(
+        r#"
+fn helper(n: &mut i64) { *n += 100; }
+#[derive(Clone, Debug, Default)]
+pub struct P { pub n: i64 }
+pub fn f(ui: &mut Ui, state: &mut State) -> String {
+    let mut x = 0;
+    let deref = |v| *v += 1;
+    deref(&mut x);
+    let host = |v| bump(v);
+    host(&mut x);
+    let help = |v| helper(v);
+    help(&mut x);
+    let on = |v| { let inner = |w| *w += 1000; inner(v); };
+    on(&mut x);
+    let cap = |v| { let mut h = || bump(v); h(); h(); };
+    cap(&mut x);
+    let pair = (|v| *v += 10000, 0);
+    (pair.0)(&mut x);
+    let mut p = P { n: 1 };
+    let field = |q| q.n += 1;
+    field(&mut p);
+    let mut xs = vec![1, 2];
+    let index = |v| v[0] = 9;
+    index(&mut xs);
+    let push = |v| v.push(3);
+    push(&mut xs);
+    let by_value = |mut v| { v += 1; v };
+    let y = 5;
+    let z = by_value(y);
+    ui.edit(|v| { *v += 5; });
+    ui.edit(|v| { let mut h = || bump(v); h(); });
+    ui.edit_in_run(|v| { *v += 2; bump(v); });
+    let keep = |mut n| { let mut inc = move || { n += 1; n }; inc(); inc() + n * 100 };
+    let k = keep(1);
+    let say = |t| { let mut g = || ui.label(t); g(); };
+    say("hi");
+    format!("{x} {} {xs:?} {y} {z} {k}", p.n)
+}
+pub fn destructured(ui: &mut Ui, state: &mut State) -> i64 {
+    let mut t = (1, 2);
+    let f = |(a, b)| { *a += 1; };
+    f(&mut t);
+    t.0
+}
+"#,
+    );
+    let (out, _, log) = run(&e, "f");
+    assert_eq!(out, HotVal::str("11104 2 [9, 2, 3] 5 6 103"));
+    assert_eq!(log, vec!["edited 6", "edited 2", "edited 4", "hi"]);
+    let d = try_run(&e, "destructured").0.expect_err("refused");
+    assert!(d.message.contains("destructure"), "{d}");
 }

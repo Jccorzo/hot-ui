@@ -259,12 +259,16 @@ impl UiBackend for Imm {
                 }
                 unit
             }
-            "edit" => {
+            "edit" | "edit_in_run" => {
                 let Some(RtVal::Closure(c)) = args.pop() else {
                     return Err("`edit` expects a closure".into());
                 };
                 let p = HotPlace::new(HotVal::Int(1));
-                ctx.call_closure(&c, vec![RtVal::MutRef(p.clone())])?;
+                if method == "edit" {
+                    ctx.call_closure(&c, vec![RtVal::MutRef(p.clone())])?;
+                } else {
+                    ctx.call_closure_in_run(&c, vec![RtVal::MutRef(p.clone())])?;
+                }
                 if let Some(ui) = ctx.window.as_deref_mut() {
                     ui.log.push(format!("edited {:?}", p.get()));
                 }
@@ -318,6 +322,7 @@ impl UiBackend for Imm {
             "scope_quiet",
             "bounds",
             "inc",
+            "edit_in_run",
         ])
     }
 

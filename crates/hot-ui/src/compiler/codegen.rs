@@ -44,7 +44,23 @@ pub(crate) fn compile_fn(ctx: &ModuleCtx<'_>, ir: &HotFnIr) -> R<Proto> {
         .filter(|p| p.by_mut_ref)
         .map(|p| p.name.as_str())
         .collect();
-    g.cells = Rc::new(shared_locals(&body, &mut_names));
+    // A `move` closure capturing an untyped closure parameter moves the `&mut` it may be.
+    let mut closure_names = std::collections::BTreeSet::new();
+    crate::ir::visit_expr(&body, &mut |e| {
+        if let ExprKind::Closure { params, .. } = &e.kind {
+            for p in params.iter() {
+                if let PatIr::Ident { name, sub: None } = p {
+                    closure_names.insert(name.clone());
+                }
+            }
+        }
+    });
+    let refs: Vec<&str> = mut_names
+        .iter()
+        .copied()
+        .chain(closure_names.iter().map(String::as_str))
+        .collect();
+    g.cells = Rc::new(shared_locals(&body, &refs));
     g.flush_calls = hands_out_places(&body) || passes_on(&body, &mut_names);
     g.scopes.push(Vec::new());
     for p in &ir.params {
@@ -148,6 +164,11 @@ struct Gen<'c, 'a> {
     /// The closure's plain parameters: passed on as they are, places when the closure was given
     /// places for them ([`MutTo::IfPlace`]).
     closure_params: Vec<u16>,
+    /// Locals that are a place when the call gave one, known at run time: an untyped closure
+    /// parameter (`|v| ..` called with `&mut x`), or a closure's capture of one.
+    maybe_places: Vec<u16>,
+    /// Closures: for each capture, whether it is a capture of a [`Gen::maybe_places`] local.
+    capture_maybe: Vec<bool>,
     nparams: u16,
     captures: Vec<u16>,
     capture_shared: Vec<bool>,
@@ -228,6 +249,8 @@ impl<'c, 'a> Gen<'c, 'a> {
             mut_params: Vec::new(),
             ref_slots: Vec::new(),
             closure_params: Vec::new(),
+            maybe_places: Vec::new(),
+            capture_maybe: Vec::new(),
             nparams: 0,
             captures: Vec::new(),
             capture_shared: Vec::new(),
@@ -286,6 +309,7 @@ impl<'c, 'a> Gen<'c, 'a> {
             captures: self.captures,
             capture_shared: self.capture_shared,
             capture_owned: self.capture_owned,
+            capture_maybe: self.capture_maybe,
             param_mut_ref: self.param_mut_ref,
             value_calls: self.value_calls,
             first_param_slot: self.first_param_slot,
@@ -1676,7 +1700,9 @@ impl<'c, 'a> Gen<'c, 'a> {
                                 at,
                                 to: MutTo::Local(slot),
                             });
-                        } else if self.closure_params.contains(&slot) {
+                        } else if self.closure_params.contains(&slot)
+                            || self.maybe_places.contains(&slot)
+                        {
                             muts.push(MutArg {
                                 at,
                                 to: MutTo::IfPlace(slot),
@@ -1684,6 +1710,13 @@ impl<'c, 'a> Gen<'c, 'a> {
                         }
                     }
                 }
+            }
+        }
+        // Only a `&mut` argument writes back: a closure's untyped parameter takes the caller's
+        // local back when given one.
+        for (i, l) in arg_locals.iter_mut().enumerate() {
+            if !muts.iter().any(|m| usize::from(m.at) == i) {
+                *l = None;
             }
         }
         Ok((arg_locals, places, muts))
@@ -2246,6 +2279,8 @@ impl<'c, 'a> Gen<'c, 'a> {
                     // Declared `&mut T`: a place, as a function's `&mut` parameter is.
                     if by_mut {
                         g.mut_params.push(slot);
+                    } else {
+                        g.maybe_places.push(slot);
                     }
                     g.scopes[0].push((name.clone(), slot, None));
                     g.mark_cell(name, slot);
@@ -2280,8 +2315,15 @@ impl<'c, 'a> Gen<'c, 'a> {
             }
             let shared = (!moves || is_ref) && self.is_cell(*parent_slot);
             g.capture_shared.push(shared);
+            // A capture of a local that is a place when its call gave one: in a cell, the
+            // enclosing frame's when it is a place, else a copy of the closure's own.
+            let maybe = self.maybe_places.contains(parent_slot) && self.is_cell(*parent_slot);
+            g.capture_maybe.push(maybe);
+            if maybe {
+                g.maybe_places.push(slot);
+            }
             // A copy the closure changes stays changed from one call to the next.
-            let owned = !shared && changed.contains(name);
+            let owned = !shared && (maybe || changed.contains(name));
             g.capture_owned.push(owned);
             if shared || owned {
                 g.slot_cell[slot as usize] = true;

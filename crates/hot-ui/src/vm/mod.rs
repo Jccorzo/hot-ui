@@ -335,6 +335,8 @@ pub(crate) struct VmClosure<B: UiBackend> {
     pub(crate) proto: Rc<Proto>,
     pub(crate) module: Rc<VmModule>,
     captured: RefCell<Vec<Slot<B>>>,
+    /// The slots of its captures that are a place (see [`FrameExtra::given`]).
+    given: Box<[u16]>,
     /// A future (an `async` block): it has been awaited, and cannot run again.
     awaited: Cell<bool>,
     /// How deep the closure nests: one more than its deepest captured value (which it never
@@ -388,6 +390,9 @@ struct FrameExtra {
     /// Parameters passed as places ([`RtVal::MutRef`]): each place gets its parameter's value
     /// when the frame returns.
     params: Vec<(u16, HotPlace)>,
+    /// Untyped closure parameters (and captures of one) that are a place this call: given a
+    /// local of the caller (`f(&mut x)`), written back when the frame returns.
+    given: Vec<u16>,
 }
 
 /// A place a frame handed to a host call, and where in the frame it points.
@@ -1033,6 +1038,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
             Box::new(FrameExtra {
                 pending: Vec::new(),
                 params,
+                given: Vec::new(),
             })
         })
     }
@@ -1139,15 +1145,42 @@ impl<'a, B: UiBackend> Vm<'a, B> {
         }
         self.stack
             .resize_with(base + c.proto.nslots as usize, || Slot::Data(HotVal::Unit));
-        // A parameter `x: &mut T` given a local of the caller writes it back on return.
-        let writeback = c
-            .proto
-            .param_mut_ref
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| **m)
-            .filter_map(|(i, _)| arg_locals.get(i).copied().flatten().map(|l| (l, i as u16)))
-            .collect();
+        // A parameter given a local of the caller (`f(&mut x)`) writes it back on return, and
+        // is a place while the closure runs, typed `x: &mut T` or not. A parameter destructured
+        // in its pattern cannot be one.
+        let mut writeback = Vec::new();
+        let mut given: Vec<u16> = c.given.to_vec();
+        for i in 0..argc {
+            let local = arg_locals.get(i).copied().flatten();
+            let place = extra
+                .as_ref()
+                .is_some_and(|e| e.params.iter().any(|(s, _)| usize::from(*s) == i));
+            if local.is_none() && !place {
+                continue;
+            }
+            if c.proto
+                .slot_names
+                .get(i)
+                .is_some_and(|n| n.starts_with("<arg"))
+            {
+                return self.fail(
+                    span,
+                    "a closure parameter given a `&mut` place cannot be destructured in a hot \
+                     view: name it and use its fields (`|p| p.0 += 1`)",
+                );
+            }
+            if let Some(l) = local {
+                writeback.push((l, i as u16));
+                given.push(i as u16);
+            }
+        }
+        let extra = if given.is_empty() {
+            extra
+        } else {
+            let mut e = extra.unwrap_or_default();
+            e.given = given;
+            Some(e)
+        };
         self.frames.push(Frame {
             proto: c.proto.clone(),
             module: c.module.clone(),
@@ -1933,13 +1966,25 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                         let span = proto.span_at(pc - 1);
                         let child = proto.protos[bx].clone();
                         let mut caps = Vec::with_capacity(child.captures.len());
+                        let mut given = Vec::new();
                         for (k, &s) in child.captures.iter().enumerate() {
+                            let maybe = child.capture_maybe.get(k).copied().unwrap_or(false)
+                                && self.frames[fi].extra.as_ref().is_some_and(|e| {
+                                    e.given.contains(&s) || e.params.iter().any(|(p, _)| *p == s)
+                                });
+                            if maybe {
+                                given.push(child.nparams + k as u16);
+                            }
                             let slot = &mut self.stack[base + s as usize];
                             let shared = child.capture_shared.get(k).copied().unwrap_or(false);
                             let owned = child.capture_owned.get(k).copied().unwrap_or(false);
                             let cap = match slot {
-                                // The closure and this frame share the local.
-                                Slot::Cell(c) if shared => Slot::Cell(c.clone()),
+                                // The closure and this frame share the local (a capture of a
+                                // parameter that is a place this call too).
+                                Slot::Cell(c) if shared || maybe => {
+                                    caps.push(Slot::Cell(c.clone()));
+                                    continue;
+                                }
                                 // A copy of it.
                                 Slot::Cell(c) => Slot::read(c),
                                 _ => match slot.try_clone() {
@@ -1968,6 +2013,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                                 proto: child,
                                 module: module.clone(),
                                 captured: RefCell::new(caps),
+                                given: given.into_boxed_slice(),
                                 awaited: Cell::new(false),
                                 depth,
                             },
@@ -2605,7 +2651,7 @@ impl<'a, B: UiBackend> Vm<'a, B> {
                 let given = self.frames[fi]
                     .extra
                     .as_ref()
-                    .is_some_and(|e| e.params.iter().any(|(s, _)| *s == p));
+                    .is_some_and(|e| e.params.iter().any(|(s, _)| *s == p) || e.given.contains(&p));
                 if !given {
                     continue;
                 }
