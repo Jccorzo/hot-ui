@@ -343,3 +343,52 @@ fn a_renamed_binding_is_named_as_written_in_diagnostics() {
         );
     }
 }
+
+/// A `&mut` loop element handed out of the body is the element whatever place the list is:
+/// a list of a list element (nested loops), an indexed list (`rows[j]`, `j` as at the loop's
+/// start), a range of a list (`&mut v[a..b]`: the element `v[a + i]`), a list behind an alias
+/// or a `&mut` parameter. Each value is what rustc gives (checked with a `Knob` that adds 1).
+#[test]
+fn a_loop_element_handed_out_is_the_element_of_any_list_place() {
+    rust_ints(
+        r#"
+pub struct Row { pub cells: Vec<f64> }
+pub fn nested(U) -> i64 { let mut rows = vec![Row { cells: vec![1.0, 2.0] }, Row { cells: vec![3.0] }]; let mut ks = Vec::new(); for row in rows.iter_mut() { for cell in row.cells.iter_mut() { *cell += 10.0; ks.push(Knob::new(cell)); } } for k in ks { ui.add(k); } (rows[0].cells[0] * 10000.0 + rows[0].cells[1] * 100.0 + rows[1].cells[0]) as i64 }
+pub fn ranged(U) -> i64 { let mut rows = vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]; let mut ks = Vec::new(); let mut a = 1; for row in rows.iter_mut() { for x in &mut row[a..] { a = 0; *x += 10.0; ks.push(Knob::new(x)); } a = 2; } for k in ks { ui.add(k); } let r = &rows; (r[0][0] + r[0][1] * 10.0 + r[0][2] * 100.0 + r[1][0] * 1000.0 + r[1][1] * 10000.0 + r[1][2] * 100000.0) as i64 }
+pub fn indexed(U) -> i64 { let mut rows = vec![vec![1.0, 2.0], vec![3.0]]; let mut ks = Vec::new(); let mut j = 0; for x in rows[j].iter_mut() { j = 1; ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (rows[0][0] * 10000.0 + rows[0][1] * 100.0 + rows[1][0]) as i64 + j }
+pub fn kept(U) -> i64 { let mut rows = vec![vec![1, 2], vec![3]]; let mut hs = Vec::new(); for row in rows.iter_mut() { for (i, x) in row.iter_mut().enumerate() { *x += 10; hs.push(move || *x += 100 * (i as i64 + 1)); } } for mut h in hs { h(); } rows[0][0] * 10000 + rows[0][1] * 100 + rows[1][0] - 1000000 }
+pub fn aliased(U) -> i64 { let mut rows = vec![vec![1.0], vec![2.0, 3.0]]; let mut ks = Vec::new(); let r = &mut rows[1]; for x in r.iter_mut() { ks.push(Knob::new(x)); } for k in ks { ui.add(k); } (rows[0][0] * 100.0 + rows[1][0] * 10.0 + rows[1][1]) as i64 }
+fn knobs(xs: &mut Vec<f64>, ks: &mut Vec<Knob>) { for x in xs.iter_mut() { ks.push(Knob::new(x)); } }
+fn knobs_bare(xs: &mut Vec<f64>, ks: &mut Vec<Knob>) { for x in xs { ks.push(Knob::new(x)); } }
+pub fn param(U) -> i64 { let mut v = vec![1.0, 2.0]; let mut w = vec![5.0]; let mut ks = Vec::new(); knobs(&mut v, &mut ks); knobs_bare(&mut w, &mut ks); for k in ks { ui.add(k); } (v[0] * 100.0 + v[1] * 10.0 + w[0]) as i64 }
+pub fn labeled(U) -> i64 { let mut rows = vec![vec![1.0, 2.0], vec![3.0, 4.0]]; let mut ks = Vec::new(); 'o: for row in rows.iter_mut() { for x in row.iter_mut() { if *x == 2.0 { continue 'o; } let rows = 0; ks.push(Knob::new(x)); ks.len() + rows; } } for k in ks { ui.add(k); } (rows[0][0] * 1000.0 + rows[0][1] * 100.0 + rows[1][0] * 10.0 + rows[1][1]) as i64 }
+"#,
+        &[
+            ("nested", 121314),
+            ("ranged", 1755531),
+            ("indexed", 20304),
+            ("kept", 131313),
+            ("aliased", 134),
+            ("labeled", 2245),
+            ("param", 236),
+        ],
+    );
+}
+
+/// A place handed out over a list element, written after the list changed length (which
+/// Rust forbids while the place lives), is a diagnostic: never a write to the element that
+/// moved into its index.
+#[test]
+fn a_place_into_a_list_that_changed_length_is_a_diagnostic() {
+    let e = engine(&format!(
+        r#"
+pub fn removed({U}) -> i64 {{ let mut v = vec![1.0, 2.0, 3.0]; let mut ks = Vec::new(); for x in v.iter_mut() {{ ks.push(Knob::new(x)); }} v.remove(0); for k in ks {{ ui.add(k); }} v.len() as i64 }}
+pub fn cleared({U}) -> i64 {{ let mut v = vec![1.0, 2.0]; let k = Knob::new(&mut v[1]); v.clear(); ui.add(k); 0 }}
+pub fn pushed({U}) -> i64 {{ let mut v = vec![1.0, 2.0]; let k = Knob::new(&mut v[0]); v.push(3.0); ui.add(k); 0 }}
+"#
+    ));
+    for f in ["removed", "cleared", "pushed"] {
+        let msg = outcome(&e, f).unwrap_err();
+        assert!(msg.contains("changed length"), "{f}: {msg}");
+    }
+}
